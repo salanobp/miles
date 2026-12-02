@@ -639,10 +639,11 @@ def throughput(updates, done, tokens, partial, lossy, gpus, lo, hi, ka):
 def pack_kpis(packs, calls, dropped, lo, hi):
     """The adapter's prefix check per attempt (one 'opd_attempt_pack' line, before any filtering): an attempt with n
     successful calls has max(n - 1, 0) checked transitions; each mismatch starts a new chain at the actual prompt.
-    Coverage, for the attempts packed in the window that no teacher rejection dropped (not the calls ending in the
-    window of the horizon histogram): of their native calls ('calls', those without generated IDs included) the
-    (sample_index, call_index) pairs with an 'opd_teacher_call' line anywhere in the log; a line without call_index
-    pairs with no call and marks its attempt as unpaired."""
+    Coverage, for the attempts packed in the window that the population rule admits ('trained'; the others never
+    reach the teacher, a line without the field is counted apart) and no teacher rejection dropped (not the calls
+    ending in the window of the horizon histogram): of their native calls ('calls', those without generated IDs
+    included) the (sample_index, call_index) pairs with an 'opd_teacher_call' line anywhere in the log; a line without
+    call_index pairs with no call and marks its attempt as unpaired."""
     scored, unpaired = {}, set()
     for c in calls:
         if c.get("call_index") is None:
@@ -662,6 +663,7 @@ def pack_kpis(packs, calls, dropped, lo, hi):
                 "scored_calls": 0,
                 "native_calls": 0,
                 "kept_attempts_with_unpaired_call_lines": 0,
+                "attempts_admission_unknown": 0,
             },
         )
         row["attempts"] += 1
@@ -669,7 +671,8 @@ def pack_kpis(packs, calls, dropped, lo, hi):
         row["mismatches"] += pack["mismatches"]
         row["transitions"] += pack["transitions"]
         row["extra_prefix_tokens"] += pack["extra_prefix_tokens"]
-        if pack["sample_index"] not in dropped:
+        row["attempts_admission_unknown"] += "trained" not in pack
+        if pack["sample_index"] not in dropped and pack.get("trained") is True:
             row["scored_calls"] += len(scored.get(pack["sample_index"], ()))
             row["native_calls"] += pack["calls"]
             row["kept_attempts_with_unpaired_call_lines"] += pack["sample_index"] in unpaired
@@ -681,6 +684,95 @@ def pack_kpis(packs, calls, dropped, lo, hi):
             f"{row.pop('scored_calls')} / {row.pop('native_calls')}"
         )
     return out or "NICHT ERFASST (keine opd_attempt_pack-Zeile im Fenster)"
+
+
+def end_state_kpis(packs, dropped, attempts, processes, complete, lo, hi):
+    """AP-4 population per family and end state (Orchestrator 23:11, Planner 23:18), one unit per source attempt packed
+    (terminal) in the window: attempts and the student IDs generated in their saved calls, split by admission (the
+    population rule's 'trained' and no teacher 4xx up to the end of the data); a line without these AP-4 fields (older
+    schema) is counted apart, never as admitted or as 0 tokens. A sent call without saved IDs (a student 400, or a
+    call still running at the abort) is no proven zero: such attempts are counted, their tokens are a lower bound.
+    Actual training participation (PLAN.md, Trainingspopulation) comes apart from the consumer rows: rows in a rollout
+    with complete rows prove trained targets or a 0, without them it stays open. The timeout share over the terminal
+    attempts with a known end state, not admitted ones included, is a load signal (a configuration that times out
+    more looks faster than it is); attempts still open at the window end come from the lifecycle, unknown without any
+    lifecycle record. Several --log files must be disjoint sources: an identical line in two files counts twice."""
+    fields = {"end_state", "trained", "generated_tokens", "observed"}
+    window = [p for p in packs if lo <= p["t"] < hi]
+    current = [p for p in window if fields <= p.keys()]
+    out = {
+        "attempts_open_at_window_end": (
+            sum(a["start"] < hi and (a["censored"] or a["end"] >= hi) for a in attempts) if attempts else None
+        ),
+        "attempts_without_end_state_fields": len(window) - len(current),
+    }
+    if not any(fields <= p.keys() for p in packs):
+        return {
+            "by_family": "NICHT ERFASST (keine opd_attempt_pack-Zeile mit allen AP-4-Feldern)",
+            **out,
+        }
+    targets = {}
+    for e in (e for p in processes for e in p["train_tokens"] if e["rollout_id"] in complete):
+        targets[e["sample_index"]] = targets.get(e["sample_index"], 0) + sum(b - a for a, b in e["targets"])
+    families = {}
+    for pack in current:
+        row = families.setdefault(
+            pack.get("family") or "?", {"attempts": 0, "generated_tokens": 0, "by_end_state": {}}
+        )
+        kind = "admitted" if pack["trained"] and pack["sample_index"] not in dropped else "not_admitted"
+        counts = row["by_end_state"].setdefault(
+            pack.get("end_state") or "?",
+            {
+                k: dict.fromkeys(
+                    (
+                        "attempts",
+                        "generated_tokens",
+                        "with_unsaved_calls",
+                        "with_trained_targets",
+                        "trained_targets",
+                        "with_zero_targets",
+                        "participation_open",
+                    ),
+                    0,
+                )
+                for k in ("admitted", "not_admitted")
+            },
+        )[kind]
+        for c in (row, counts):
+            c["attempts"] += 1
+            c["generated_tokens"] += pack["generated_tokens"]
+        counts["with_unsaved_calls"] += pack["calls"] > pack["observed"]
+        trained = targets.get(pack["sample_index"])
+        counts[
+            "participation_open" if trained is None else "with_trained_targets" if trained else "with_zero_targets"
+        ] += 1
+        counts["trained_targets"] += trained or 0
+    for row in families.values():
+        row["by_end_state"] = states = dict(sorted(row["by_end_state"].items()))
+        kinds = [v[k] for v in states.values() for k in ("admitted", "not_admitted")]
+        for state in states.values():
+            state["share_of_generated_tokens"] = (
+                (state["admitted"]["generated_tokens"] + state["not_admitted"]["generated_tokens"])
+                / row["generated_tokens"]
+                if row["generated_tokens"]
+                else None
+            )
+        rejected = [v["not_admitted"] for v in states.values()]
+        row["not_admitted_attempts"] = f"{sum(r['attempts'] for r in rejected)} / {row['attempts']}"
+        row["not_admitted_generated_tokens"] = (
+            f"{sum(r['generated_tokens'] for r in rejected)} / {row['generated_tokens']}"
+        )
+        row["attempts_with_trained_targets"] = f"{sum(k['with_trained_targets'] for k in kinds)} / {row['attempts']}"
+        row["participation_open"] = sum(k["participation_open"] for k in kinds)
+    known = [p for p in current if p["end_state"] is not None]
+    return {
+        "by_family": families,
+        "timeout_attempts": f"{sum(p['end_state'] == 'timeout' for p in known)} / {len(known)}"
+        + ("" if known else " (unbestimmt)"),
+        "end_state_known": f"{len(known)} / {len(window)}",
+        "attempts_with_unsaved_calls": sum(p["calls"] > p["observed"] for p in current),
+        **out,
+    }
 
 
 def rejection_kpis(calls, rejections, settled, lo, hi):
@@ -1031,6 +1123,29 @@ def bottlenecks(result):
                 for f, v in packing.items()
             )
         )
+    states = result["end_states"]
+    families = states["by_family"]
+    flags.append(
+        f"Am Fensterende offene Versuche {states['attempts_open_at_window_end']}"
+        + (
+            f"; Timeout-Quote (Lastsignal) über alle terminalen Versuche mit bekanntem Endzustand "
+            f"{states['timeout_attempts']} (Endzustand bekannt {states['end_state_known']}); "
+            + "; ".join(
+                f"{f}: nicht zugelassen {v['not_admitted_attempts']} Versuche, {v['not_admitted_generated_tokens']} "
+                f"Schülertokens; mit trainierten Zielen belegt {v['attempts_with_trained_targets']} "
+                f"({v['participation_open']} offen)"
+                for f, v in families.items()
+            )
+            + (
+                f" (Tokens aus gespeicherten Calls, Untergrenze bei {states['attempts_with_unsaved_calls']} Versuchen "
+                "mit ungespeichertem Call)"
+                if states["attempts_with_unsaved_calls"]
+                else ""
+            )
+            if isinstance(families, dict)
+            else f"; Endzustände {families}"
+        )
+    )
     rejected = result["teacher_rejections"]
     if isinstance(rejected, dict):
         flags.append(
@@ -1180,7 +1295,7 @@ def main():
     # Sidecar, servers and workers keep reporting while a long teacher, sandbox or training call leaves miles silent.
     stamps += [row[0] for row in gpu_rows or []] + [row["unix"] for row in servers if "unix" in row]
     stamps += [t for c in calls for t in (c["t_send"], c["t_parsed"])]
-    stamps += [t for r in rejections for t in (r["t_send"], r["t_done"])]
+    stamps += [t for r in rejections for t in (r["t_send"], r["t_done"])] + [p["t"] for p in packs]
     stamps += [t for rows in requests.values() for r in rows for t in (r["arrive"], r["sent"]) if t]
     stamps += [e["t"] + offset for _, events, offset in timings for e in events if "t" in e]
     if not stamps and not args.window:
@@ -1396,6 +1511,7 @@ def main():
             ka,
         ),
         "prefix_packing": pack_kpis(packs, calls, dropped, lo, hi),
+        "end_states": end_state_kpis(packs, dropped, attempts, processes, rollout_tokens, lo, hi),
         "teacher_rejections": rejection_kpis(calls, rejections, settled, lo, hi),
         "expected_servers": expected,
         "student_feed": student_feed,
@@ -1538,6 +1654,11 @@ def main():
     lines += ["", "## Lehrer-Anfragen", json.dumps(teacher, ensure_ascii=False)]
     lines += ["", f"## Horizont (S = {args.segment_length})", json.dumps(result["horizon"], ensure_ascii=False)]
     lines += ["", "## Präfixpackung je Familie", json.dumps(result["prefix_packing"], ensure_ascii=False)]
+    lines += [
+        "",
+        "## Endzustände je Familie (trainiert / verworfen)",
+        json.dumps(result["end_states"], ensure_ascii=False),
+    ]
     lines += ["", "## Lehrerablehnungen je Familie", json.dumps(result["teacher_rejections"], ensure_ascii=False)]
     lines += ["", "## Erwartete Server"]
     lines += [
