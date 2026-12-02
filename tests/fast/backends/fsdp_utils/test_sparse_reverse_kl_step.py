@@ -236,8 +236,13 @@ def test_the_step_averages_over_every_target_of_every_rank_and_micro_batch(monke
     model = _model(torch.float32)
     params = list(model.parameters())
     actor = _actor(model, trainer_args)
-    monkeypatch.setattr(torch_native_actor.dist, "all_reduce", lambda counts, group: counts.fill_(step_tokens))
-    rank_gradients, logged_kl = [], []
+    rank_counts, rank_gradients, logged_kl = [], [], []
+
+    def all_reduce(counts, group):
+        rank_counts.append(counts.tolist())
+        counts.fill_(step_tokens)
+
+    monkeypatch.setattr(torch_native_actor.dist, "all_reduce", all_reduce)
     for rank in range(2):
         _on_rank(monkeypatch, rank=rank, dp_size=2)
         monkeypatch.setattr(torch_native_actor.dist, "get_rank", lambda rank=rank: rank)
@@ -251,6 +256,8 @@ def test_the_step_averages_over_every_target_of_every_rank_and_micro_batch(monke
         data_iterator, num_microbatches = actor._score_rollout(runner, rollout_data)
         assert num_microbatches == [2]
         actor._forward_backward_steps(runner, data_iterator, num_microbatches, finish_step=finish_step)
+    # each rank counted its own targets, and the removed sample's empty mask once
+    assert rank_counts == [[7 + 1], [4 + 1]] and sum(c for [c] in rank_counts) == step_tokens
     # FSDP's gradient reduction averages over the DP ranks
     gradient = torch.cat([(sum(grads) / 2).flatten() for grads in zip(*rank_gradients, strict=True)])
 
@@ -258,8 +265,13 @@ def test_the_step_averages_over_every_target_of_every_rank_and_micro_batch(monke
     _on_rank(monkeypatch, rank=0, dp_size=1)
     [rollout_data] = _rollout_data_per_rank(samples, 1, trainer_args)
     data_iterator = data_module.DataIterator(rollout_data, micro_batch_size=1)
-    kl = sum(actor._forward(_batch(data_iterator)).sum() for _ in SPECS)
+    batches = [_batch(data_iterator) for _ in SPECS]
+    kl = sum(actor._forward(batch).sum() for batch in batches)
     reference = torch.cat([grad.flatten() for grad in torch.autograd.grad(kl / step_tokens, params)])
+    # a micro-batch without targets still reaches every parameter, so no rank skips FSDP's gradient reduction
+    empty = actor._forward(batches[REMOVED])
+    assert empty.numel() == 0
+    assert all(g is not None and not g.any() for g in torch.autograd.grad(empty.sum(), params, allow_unused=True))
 
     assert reference.norm() > 0
     assert ((gradient - reference).norm() / reference.norm()).item() <= 1e-4
