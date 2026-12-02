@@ -7,10 +7,11 @@ probabilities of every class, the tail included.
 
 import torch
 
-from miles.backends.training_utils.loss.hub.sparse_reverse_kl import SPECIAL_IDS, top512_special_tail_reverse_kl
+from miles.backends.training_utils.loss.hub.sparse_reverse_kl import top512_special_tail_reverse_kl
 
 VOCAB = 248320  # Qwen3.5's, so the real special IDs exist
 TOP = 512
+SPECIAL_IDS = range(248044, 248077)  # the teacher's wire contract, fixed apart from the loss's own constant
 
 
 def _logits() -> tuple[torch.Tensor, torch.Tensor]:
@@ -41,7 +42,7 @@ def _teacher_rows(teacher: torch.Tensor) -> tuple[torch.Tensor, ...]:
     return top_ids.int(), top_logprobs.float(), logprobs[:, list(SPECIAL_IDS)].float(), rest.sum(-1).log().float()
 
 
-def _reference_kl(student: torch.Tensor, teacher: torch.Tensor, reverse: bool = True) -> torch.Tensor:
+def _reference_kl(student: torch.Tensor, teacher: torch.Tensor) -> torch.Tensor:
     kls = []
     for s_row, t_row in zip(student.log_softmax(-1), teacher.log_softmax(-1), strict=True):
         classes = torch.full((VOCAB,), -1)
@@ -51,8 +52,7 @@ def _reference_kl(student: torch.Tensor, teacher: torch.Tensor, reverse: bool = 
         classes[classes < 0] = TOP + len(outside)
         p_s = torch.zeros(TOP + len(outside) + 1, dtype=torch.float64).scatter_add(0, classes, s_row.exp())
         p_t = torch.zeros(TOP + len(outside) + 1, dtype=torch.float64).scatter_add(0, classes, t_row.exp())
-        p, q = (p_s, p_t) if reverse else (p_t, p_s)
-        kls.append((p * (p.log() - q.log())).sum())
+        kls.append((p_s * (p_s.log() - p_t.log())).sum())
     return torch.stack(kls)
 
 
@@ -77,9 +77,7 @@ def test_matches_float64_reference_in_value_and_gradient():
     torch.testing.assert_close(kl.double(), reference.detach(), atol=2e-5, rtol=2e-5)
     torch.testing.assert_close(logits.grad.double(), student64.grad, atol=2e-6, rtol=2e-4)
 
-
-def test_swapped_direction_fails():
-    student, teacher = _logits()
-    kl = top512_special_tail_reverse_kl(student.float(), *_teacher_rows(teacher))
-    forward = _reference_kl(student.float().double(), teacher, reverse=False)
-    assert not torch.allclose(kl[3].double(), forward[3], atol=2e-5, rtol=2e-5)
+    # the trainer hands over bfloat16 logits, which the loss upcasts
+    bf16 = student.bfloat16()
+    kl_bf16 = top512_special_tail_reverse_kl(bf16, *rows)
+    torch.testing.assert_close(kl_bf16.double(), _reference_kl(bf16.double(), teacher), atol=2e-5, rtol=2e-5)
