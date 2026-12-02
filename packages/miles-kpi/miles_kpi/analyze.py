@@ -345,6 +345,18 @@ def teacher_calls(patterns):
     return calls
 
 
+def native_calls(calls):
+    """One entry per native call: the HTTP chunks of a long call suffix share (sample_index, call_index) and the
+    original prompt length, and the call is done with its last chunk. A line without call_index is a call of its own.
+    """
+    out = {}
+    for i, c in enumerate(calls):
+        key = (c.get("sample_index"), c["call_index"]) if c.get("call_index") is not None else i
+        call = out.setdefault(key, dict(c))
+        call["t_done"] = max(call["t_done"], c["t_done"])
+    return list(out.values())
+
+
 def teacher_kpis(calls, by_id, lo, hi, ka):
     """Client view of the teacher calls joined with the teacher's request record (same host clock, meta_info.id).
     A call appears once parsed, so calls still open at the end of the data are missing on the right edge."""
@@ -563,7 +575,8 @@ def horizon_kpis(processes, calls, requests, done, segment, lo, hi, ka):
         return max(1, -(-tokens // segment))
 
     by_family = {}
-    for c in calls:
+    natives = native_calls(calls)
+    for c in natives:
         if lo <= c["t_done"] < hi and c.get("prefix_tokens") is not None:
             counts = by_family.setdefault(c.get("family") or "?", {})
             counts[segments(c["prefix_tokens"])] = counts.get(segments(c["prefix_tokens"]), 0) + 1
@@ -595,8 +608,8 @@ def horizon_kpis(processes, calls, requests, done, segment, lo, hi, ka):
     kept = [s for s in samples if not s["remove_sample"]]
     provided, chains = {}, {}
     calls_of = {}
-    for c in calls:
-        calls_of[c["sample_index"]] = calls_of.get(c["sample_index"], 0) + 1
+    for c in natives:
+        calls_of[c.get("sample_index")] = calls_of.get(c.get("sample_index"), 0) + 1
     for s in kept:
         provided[s["rollout_id"]] = provided.get(s["rollout_id"], 0) + s["target_tokens"]
         attempts = chains.setdefault(family.get(s["sample_index"], "?"), {})
