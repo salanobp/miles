@@ -3,7 +3,8 @@
 python3 -E -s -B sidecar.py --out RUN/kpi --collector ROLLOUT_PIPELINE/tools/compaction_run/kpi_collect.py --owner PID
 
   gpu.csv         nvidia-smi every second for the GPUs in CUDA_VISIBLE_DEVICES (physical indices)
-  servers.jsonl   every sglang.launch_server process of this Slurm step: pid, port, log, selected flags
+  servers.jsonl   every sglang.launch_server process of this Slurm step: pid, port, log, selected flags and its
+                  CUDA_VISIBLE_DEVICES and OPD_ENGINE (no other variable of its environment is kept)
   server-<port>/  the rollout-pipeline server collector for it (process CPU, /metrics, /v1/loads, py-spy,
                   live summary.md every 5 min)
 Stops when --owner exits or on SIGTERM. It only reads /proc and the servers' HTTP endpoints.
@@ -21,6 +22,7 @@ from pathlib import Path
 
 FLAGS = (
     "--model-path",
+    "--host",
     "--port",
     "--dp-size",
     "--tp-size",
@@ -51,8 +53,11 @@ def servers(own_step):
         if not entry.name.isdigit():
             continue
         try:
+            # Only processes of this Slurm step are read any further.
+            if step_of(entry.name) != own_step:
+                continue
             argv = (entry / "cmdline").read_bytes().decode(errors="replace").split("\0")
-            if "sglang.launch_server" not in argv or step_of(entry.name) != own_step:
+            if "sglang.launch_server" not in argv:
                 continue
             ppid = int((entry / "stat").read_text().rsplit(")", 1)[1].split()[1])
             flags = {}
@@ -61,12 +66,20 @@ def servers(own_step):
                 if key in FLAGS:
                     flags[key[2:]] = value or (argv[index + 1] if index + 1 < len(argv) else "")
             log = os.readlink(entry / "fd/1")
+            # Only these two variables are kept; nothing else of a server's environment is read into the output.
+            env = dict(
+                v.decode(errors="replace").split("=", 1)
+                for v in (entry / "environ").read_bytes().split(b"\0")
+                if v.startswith((b"CUDA_VISIBLE_DEVICES=", b"OPD_ENGINE="))
+            )
             found[int(entry.name)] = {
                 "pid": int(entry.name),
                 "ppid": ppid,
                 "port": flags.get("port"),
                 "log": log if log.startswith("/") else "/dev/null",
                 "flags": flags,
+                "cuda_visible_devices": env.get("CUDA_VISIBLE_DEVICES"),
+                "engine": env.get("OPD_ENGINE"),  # the runner's name for a server it starts (lehrer, schueler<j>)
             }
         except (OSError, ValueError, IndexError):
             continue

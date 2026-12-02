@@ -2,8 +2,9 @@
 
 On when ``MILES_KPI_DIR`` is set. Each process appends to ``{MILES_KPI_DIR}/observer/{host}-{pid}.jsonl``
 its role and GPUs, every timer phase (start and end), scalar metrics, sample lifecycles and per-sample
-token counts (rollout manager), engine topology and sandbox reports. Lines are buffered in memory and written by a daemon
-thread, so a slow shared filesystem never blocks the event loop of the reporting process.
+token counts (rollout manager), the target positions each training rank trained on, and the engine topology. Lines
+are buffered in memory and written by a daemon thread, so a slow shared filesystem never blocks the event loop of the
+reporting process. Lines that cannot be written are dropped and counted, never kept without bound.
 """
 
 from __future__ import annotations
@@ -15,10 +16,13 @@ import threading
 import time
 from pathlib import Path
 
+import numpy as np
+
 from miles.utils.observers import Observer
 
 ENABLE_ENV = "MILES_KPI_DIR"
 FLUSH_INTERVAL_S = 2.0
+MAX_BUFFERED_LINES = 100_000
 
 
 class KpiObserver(Observer):
@@ -27,6 +31,7 @@ class KpiObserver(Observer):
         self._lock = threading.Lock()
         self._flush_lock = threading.Lock()  # one writer at a time keeps each batch contiguous
         self._writer: threading.Thread | None = None
+        self._dropped = 0
 
     def enabled(self) -> bool:
         return bool(os.environ.get(ENABLE_ENV))
@@ -59,12 +64,6 @@ class KpiObserver(Observer):
     def engine_topology(self, engines) -> None:
         self._add("topology", {"ts": time.time(), "engines": engines})
 
-    def data_buffer(self, length: int) -> None:
-        self._add("data_buffer", {"ts": time.time(), "length": length})
-
-    def sandbox_report(self, report) -> None:
-        self._add("sandbox", report)
-
     def rollout_samples(self, rollout_id: int, *, evaluation: bool, samples) -> None:
         # Counts only: trained target tokens, the length of the chain and the prompt tokens summed over its calls.
         for sample in samples:
@@ -76,6 +75,7 @@ class KpiObserver(Observer):
                     "rollout_id": rollout_id,
                     "evaluation": evaluation,
                     "sample_index": sample["sample_index"],
+                    "sample_occurrence": sample["sample_occurrence"],
                     "status": sample["status"],
                     "remove_sample": sample["remove_sample"],
                     "tokens": len(sample["tokens"]),
@@ -89,6 +89,25 @@ class KpiObserver(Observer):
                 },
             )
 
+    def train_tokens(self, rollout_id: int, *, rows) -> None:
+        # Counts at the consumer: the sequence positions p this rank trained on (loss mask 1), as [start, end) runs.
+        for row in rows:
+            positions = row["positions"]
+            p = np.sort(positions[row["loss_mask"][positions] > 0]) + (row["total_length"] - row["response_length"])
+            cuts = np.flatnonzero(np.diff(p) != 1) + 1
+            runs = [[int(run[0]), int(run[-1]) + 1] for run in np.split(p, cuts) if len(run)]
+            self._add(
+                "train_tokens",
+                {
+                    "ts": time.time(),
+                    "rollout_id": rollout_id,
+                    "sample_index": row["sample_index"],
+                    "rank": row["rank"],
+                    "total_length": row["total_length"],
+                    "targets": runs,
+                },
+            )
+
     def end_process(self) -> None:
         self._flush()
 
@@ -99,6 +118,9 @@ class KpiObserver(Observer):
     def _add(self, kind: str, payload) -> None:
         line = json.dumps({"ev": kind, **payload}, default=str) + "\n"
         with self._lock:
+            if len(self._lines) >= MAX_BUFFERED_LINES:
+                self._dropped += 1
+                return
             self._lines.append(line)
             if self._writer is None:
                 self._writer = threading.Thread(target=self._write_periodically, daemon=True, name="miles-kpi-writer")
@@ -107,15 +129,14 @@ class KpiObserver(Observer):
     def _write_periodically(self) -> None:
         while True:
             time.sleep(FLUSH_INTERVAL_S)
-            try:
-                self._flush()
-            except OSError:
-                pass  # the lines stay buffered and go out with the next flush
+            self._flush()
 
     def _flush(self) -> None:
         with self._flush_lock:
             with self._lock:
-                lines, self._lines = self._lines, []
+                lines, self._lines, dropped, self._dropped = self._lines, [], self._dropped, 0
+            if dropped:
+                lines.insert(0, json.dumps({"ev": "dropped", "ts": time.time(), "lines": dropped}) + "\n")
             if not lines:
                 return
             path = Path(os.environ[ENABLE_ENV]) / "observer" / f"{socket.gethostname()}-{os.getpid()}.jsonl"
@@ -125,5 +146,4 @@ class KpiObserver(Observer):
                     stream.write("".join(lines))
             except OSError:
                 with self._lock:
-                    self._lines[:0] = lines
-                raise
+                    self._dropped += dropped + len(lines) - bool(dropped)  # counted again in the next flush
