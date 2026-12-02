@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+import torch
 
 from miles.utils.observers import Observer
 
@@ -32,7 +33,6 @@ class KpiObserver(Observer):
         self._flush_lock = threading.Lock()  # one writer at a time keeps each batch contiguous
         self._writer: threading.Thread | None = None
         self._dropped = 0
-        self._rank = -1
 
     def enabled(self) -> bool:
         return bool(os.environ.get(ENABLE_ENV))
@@ -42,7 +42,6 @@ class KpiObserver(Observer):
         return {ENABLE_ENV: os.environ[ENABLE_ENV]}
 
     def start_process(self, process) -> None:
-        self._rank = process["rank"]
         self._add("process", {**process, "ts": time.time(), "pid": os.getpid(), "host": socket.gethostname()})
 
     def phase_start(self, name: str, t0: float) -> None:
@@ -110,9 +109,17 @@ class KpiObserver(Observer):
                 },
             )
         # After the rows in the same ordered buffer: proves this rank's rows of the rollout are all written (a rank
-        # without samples reports 0 rows); a line dropped on the way shows as a 'dropped' row.
+        # without samples reports 0 rows); a line dropped on the way shows as a 'dropped' row. The trainer's own
+        # process group names the ranks that must close the rollout.
         self._add(
-            "train_tokens_done", {"ts": time.time(), "rollout_id": rollout_id, "rank": self._rank, "rows": len(rows)}
+            "train_tokens_done",
+            {
+                "ts": time.time(),
+                "rollout_id": rollout_id,
+                "rank": torch.distributed.get_rank(),
+                "world": torch.distributed.get_world_size(),
+                "rows": len(rows),
+            },
         )
 
     def end_process(self) -> None:

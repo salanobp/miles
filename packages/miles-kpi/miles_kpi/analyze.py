@@ -82,8 +82,6 @@ def load_observer(kpi, ka):
                 proc["open"].pop((row["name"], row["t0"]), None)
             elif kind == "dropped":
                 proc["dropped"] += row["lines"]
-            elif kind == "run":
-                proc["run"] = row
             elif kind in ("metrics", "trajectory", "topology", "sample", "train_tokens", "train_tokens_done"):
                 proc[kind].append(row)
         # A phase still running when the data ends (or hung) is censored at the last observation, never finished.
@@ -558,9 +556,9 @@ def train_updates(processes):
     """Successful optimizer updates, one train/step row each with identity (rollout, step): the step axis alone
     repeats when the steps per rollout vary. Trainer ranks report a rollout's train_tokens only after all its updates,
     so its real loss-mask ones are dated at the completion of its last update. A rollout counts only once every rank of
-    the trainer world (actor_num_nodes x actor_num_gpus_per_node from the driver's run arguments; TP = PP = 1) wrote
-    its closing train_tokens_done line and no train process dropped observer lines; otherwise its known tokens are
-    partial."""
+    the trainer process group (its world size as each rank's train_tokens_done line reports it; TP = PP = 1) wrote its
+    closing train_tokens_done line, with as many rows read as the line reports. Without the file of train rank 0 (the
+    metrics rank that logs train/step) or with dropped trainer lines, updates and tokens are unknown (lossy)."""
     updates = {}
     for proc in processes:
         for row in proc["metrics"]:
@@ -571,17 +569,23 @@ def train_updates(processes):
     for (_, rollout, _), ts in updates.items():
         if rollout is not None:
             done[rollout] = max(done.get(rollout, ts), ts)
-    known, closed = {}, {}
-    for proc in processes:
-        for event in proc["train_tokens"]:
-            known[event["rollout_id"]] = known.get(event["rollout_id"], 0) + sum(b - a for a, b in event["targets"])
-        for event in proc["train_tokens_done"]:
-            known.setdefault(event["rollout_id"], 0)
-            closed.setdefault(event["rollout_id"], set()).add(event["rank"])
-    run = next((proc["run"]["args"] for proc in processes if "run" in proc), {})
-    world = (run.get("actor_num_nodes") or 0) * (run.get("actor_num_gpus_per_node") or 0)
-    lossy = any(proc["dropped"] for proc in processes if proc["role"] == "train")
-    tokens = {r: n for r, n in known.items() if world and not lossy and closed.get(r, set()) >= set(range(world))}
+    known, seen, closed, world, short = {}, {}, {}, {}, set()
+    for event in (e for proc in processes for e in proc["train_tokens"]):
+        known[event["rollout_id"]] = known.get(event["rollout_id"], 0) + sum(b - a for a, b in event["targets"])
+        seen[(event["rollout_id"], event["rank"])] = seen.get((event["rollout_id"], event["rank"]), 0) + 1
+    for event in (e for proc in processes for e in proc["train_tokens_done"]):
+        known.setdefault(event["rollout_id"], 0)
+        closed.setdefault(event["rollout_id"], set()).add(event["rank"])
+        world[event["rollout_id"]] = max(world.get(event["rollout_id"], 0), event["world"])
+        if seen.get((event["rollout_id"], event["rank"]), 0) != event["rows"]:
+            short.add(event["rollout_id"])
+    trainers = [proc for proc in processes if proc["role"] == "train"]
+    lossy = not any(proc["rank"] == 0 for proc in trainers) or any(proc["dropped"] for proc in trainers)
+    tokens = {
+        r: n
+        for r, n in known.items()
+        if not lossy and r in world and r not in short and closed[r] >= set(range(world[r]))
+    }
     partial = {r: n for r, n in known.items() if r not in tokens}
     return updates, done, tokens, partial, lossy
 
@@ -603,8 +607,8 @@ def throughput(updates, done, tokens, partial, lossy, gpus, lo, hi, ka):
         "reserved_gpus": gpus or None,
         "updates_per_rollout": ka.dist(list(per_rollout.values())),
         "exact_per_update": bool(per_rollout) and max(per_rollout.values()) == 1,
-        "optimizer_steps_in_window": sum(lo <= t < hi for t in updates.values()),
-        "rollouts_completed_in_window": len(counted),
+        "optimizer_steps_in_window": None if lossy else sum(lo <= t < hi for t in updates.values()),
+        "rollouts_completed_in_window": None if lossy else len(counted),
         "trained_target_tokens": trained,
         "per_wall_second": None if trained is None else trained / (hi - lo),
         "per_reserved_gpu_second": None if trained is None or not gpus else trained / (hi - lo) / gpus,
@@ -1102,7 +1106,7 @@ def main():
     )
     updates, done, rollout_tokens, partial_tokens, lossy = train_updates(processes)
     checked = {p["sample_index"]: p["mismatches"] for p in packs} if packs else None
-    optimizer_steps = [t for t in updates.values() if lo <= t < hi]
+    optimizer_steps = None if lossy else [t for t in updates.values() if lo <= t < hi]
     by_id = {r["id"]: r for rows in requests.values() for r in rows if r["id"]}
     workers = worker_timing(timings, args.timing, lo, hi, last, ka)
     teacher = teacher_kpis(calls, by_id, checked, lo, hi, ka)
@@ -1199,7 +1203,7 @@ def main():
                 },
                 "trained_target_tokens_at_update_completion": (
                     None
-                    if any(r not in rollout_tokens for r, t in done.items() if c0 <= t < c1)
+                    if lossy or any(r not in rollout_tokens for r, t in done.items() if c0 <= t < c1)
                     else sum(rollout_tokens[r] for r, t in done.items() if c0 <= t < c1)
                 ),
             }
@@ -1211,7 +1215,7 @@ def main():
         "last_observation_unix": last,
         "rollout_cycles_done": len(cycles_done),
         "rollout_cycles_per_hour": len(cycles_done) * 3600 / (hi - lo),
-        "optimizer_steps": len(optimizer_steps),
+        "optimizer_steps": None if lossy else len(optimizer_steps),
         "throughput": throughput(updates, done, rollout_tokens, partial_tokens, lossy, len(visible), lo, hi, ka),
         "native_outcomes": native_outcomes(timings, lo, hi, len(visible)),
         "memory": (
@@ -1226,7 +1230,7 @@ def main():
             if window_memory
             else "NICHT ERFASST (keine memory.jsonl-Probe des Sidecars im Fenster)"
         ),
-        "optimizer_steps_per_hour": len(optimizer_steps) * 3600 / (hi - lo),
+        "optimizer_steps_per_hour": None if lossy else len(optimizer_steps) * 3600 / (hi - lo),
         "cycle_seconds": ka.dist([b - a for a, b in zip(cycles_done, cycles_done[1:], strict=False)]),
         "trainer_rank0": trainer_split(train0, rollout_union, lo, hi) if train0 else {},
         "phases": {name: phase_seconds(p, lo, hi) for name, p in pieces.items()},
@@ -1251,8 +1255,12 @@ def main():
         f"# OPD-KPIs · {args.kpi.parent.name}",
         f"Fenster {datetime.fromtimestamp(lo):%F %T} bis {datetime.fromtimestamp(hi):%T} ({hi - lo:.0f} s). "
         f"Abgeschlossene Rollout-Zyklen {len(cycles_done)} ({result['rollout_cycles_per_hour']:.1f}/h), "
-        f"Optimizer-Schritte {len(optimizer_steps)} ({result['optimizer_steps_per_hour']:.1f}/h), "
-        f"Zyklusdauer Median {fmt(result['cycle_seconds']['median'], '.1f')} s.",
+        + (
+            "Optimizer-Schritte unbekannt (Datei von Trainer-Rang 0 fehlt oder Trainerzeilen verworfen), "
+            if lossy
+            else f"Optimizer-Schritte {len(optimizer_steps)} ({result['optimizer_steps_per_hour']:.1f}/h), "
+        )
+        + f"Zyklusdauer Median {fmt(result['cycle_seconds']['median'], '.1f')} s.",
         "",
         "Gestartete Kontextlimits: "
         + (", ".join(f"{v['role']} {v['flags'].get('context-length', '?')}" for v in server_values.values()) or "?"),
