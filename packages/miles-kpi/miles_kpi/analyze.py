@@ -356,6 +356,20 @@ def teacher_kpis(calls, by_id, lo, hi, ka):
         return {"status": "NO_CALL_IN_WINDOW"}
     joined = [(c, by_id[c.get("request_id")]) for c in done if c.get("request_id") in by_id]
     joined = [(c, r) for c, r in joined if r["server_total"] is not None]
+    # An attempt's next call re-sends the previous call's whole input: what of it the cache lacked was recomputed
+    # (eviction, or a prefix that changed; the chains per attempt in the horizon tell the two apart).
+    attempts, reusable, hit = {}, 0, 0
+    for c in calls:
+        if c.get("sample_index") is not None and c.get("request_id") in by_id:
+            attempts.setdefault(c["sample_index"], []).append(c)
+    for chain in attempts.values():
+        chain.sort(key=lambda c: c["t_send"])
+        for prev, call in zip(chain, chain[1:], strict=False):
+            before, now = by_id[prev["request_id"]], by_id[call["request_id"]]
+            if lo <= call["t_done"] < hi and None not in (before["prompt_tokens"], now["prompt_tokens"]):
+                reuse = min(before["prompt_tokens"], now["prompt_tokens"])
+                reusable += reuse
+                hit += min(now["cached_tokens"] or 0, reuse)
     return {
         "status": "INSTRUMENTED",
         "calls_done_in_window": len(done),
@@ -364,6 +378,7 @@ def teacher_kpis(calls, by_id, lo, hi, ka):
         "share_of_wall_time_with_open_call": union(clipped(overlapping, lo, hi)) / (hi - lo),
         "calls_in_flight": sampled(overlapping, lo, hi, ka),
         "positions": ka.dist([c["positions"] for c in done]),
+        "prefix_tokens": ka.dist([c["prefix_tokens"] for c in done if c.get("prefix_tokens") is not None]),
         "response_megabytes": ka.dist([c["response_bytes"] / 1e6 for c in done]),
         "round_trip_seconds": ka.dist([c["t_done"] - c["t_send"] for c in done]),
         "client_parse_seconds": ka.dist([c["t_parsed"] - c["t_done"] for c in done]),
@@ -375,6 +390,12 @@ def teacher_kpis(calls, by_id, lo, hi, ka):
         "rest_serialization_transfer_seconds": ka.dist(
             [(c["t_done"] - c["t_send"]) - r["server_total"] for c, r in joined]
         ),
+        "prefix_reuse": {
+            "reusable_tokens": reusable,
+            "cached_tokens": hit,
+            "hit_share": hit / reusable if reusable else None,
+            "recomputed_tokens_per_wall_second": (reusable - hit) / (hi - lo),
+        },
     }
 
 
@@ -564,9 +585,18 @@ def horizon_kpis(processes, calls, requests, done, segment, lo, hi, ka):
     out["trained_target_tokens_by_prediction_segment"] = {
         f: dict(sorted(c.items())) for f, c in sorted(trained.items())
     } or "NICHT ERFASST (kein train_tokens mit Update-Abschluss im Fenster)"
+    # p > S is prediction segment 1 or later
+    out["trained_targets_beyond_S_share"] = {
+        f: sum(n for k, n in c.items() if k >= 1) / sum(c.values())
+        for f, c in sorted(trained.items())
+        if sum(c.values())
+    } or "NICHT ERFASST"
     samples = [s for p in processes for s in p["sample"] if not s["evaluation"] and lo <= s["ts"] < hi]
     kept = [s for s in samples if not s["remove_sample"]]
     provided, chains = {}, {}
+    calls_of = {}
+    for c in calls:
+        calls_of[c["sample_index"]] = calls_of.get(c["sample_index"], 0) + 1
     for s in kept:
         provided[s["rollout_id"]] = provided.get(s["rollout_id"], 0) + s["target_tokens"]
         attempts = chains.setdefault(family.get(s["sample_index"], "?"), {})
@@ -582,6 +612,16 @@ def horizon_kpis(processes, calls, requests, done, segment, lo, hi, ka):
                     "chain_tokens": {**ka.dist(tokens), "max": max(tokens)},
                     "over_S": sum(t > segment for t in tokens),
                     "chains_per_attempt": ka.dist([len(v) for v in attempts.values()]),
+                    # one chain per attempt unless a prompt is no exact continuation: each further chain is a mismatch
+                    "attempts_with_split": f"{sum(len(v) > 1 for v in attempts.values())} / {len(attempts)}",
+                    "prefix_mismatches_per_consecutive_call_pair": (
+                        f"{sum(len(v) - 1 for v in attempts.values())} / "
+                        f"{sum(calls_of[i] - 1 for i in attempts if calls_of.get(i))}"
+                        if all(calls_of.get(i) for i in attempts)
+                        else "NICHT ERFASST (Versuche ohne opd_teacher_call)"
+                    ),
+                    # a new chain repeats the context of the full prompt: tokens beyond the longest chain
+                    "extra_trainer_context_tokens": sum(sum(v) - max(v) for v in attempts.values()),
                 }
                 for f, attempts in sorted(chains.items())
                 for tokens in [[t for v in attempts.values() for t in v]]
@@ -606,9 +646,18 @@ def server_kpis(kpi, names, client, lo, hi, ka):
         for r in scrapes:
             if "error" in r:
                 errors[r["error"]] = errors.get(r["error"], 0) + 1
+        # tokens the radix cache really evicted (base_prefix_cache); misses and retracts alone prove no eviction
+        evicted = [
+            sum(v for _, v in metrics["sglang:evicted_tokens_total"])
+            for metrics in (ka.prom(r["text"]) for r in scrapes if "text" in r)
+            if "sglang:evicted_tokens_total" in metrics
+        ]
         value = {
             "role": names[row["port"]],
             "flags": row["flags"],
+            "evicted_tokens_in_window": (
+                evicted[-1] - evicted[0] if len(evicted) >= 2 and evicted[-1] >= evicted[0] else None
+            ),
             "scrapes_ok": f"{sum('text' in r for r in scrapes)} / {len(scrapes)}",
             "scrape_errors": errors,
             "server": server,
@@ -739,10 +788,12 @@ def bottlenecks(result):
             + "; ".join(f"{f}: {c}" for f, c in trained.items())
         )
         for f, chain in horizon["chains_by_family"].items():
-            if chain["over_S"] and not any(k >= 1 for k in trained.get(f, {})):
+            if f not in trained:
+                flags.append(f"Horizont {f}: trainierte Ziele unbekannt (kein train_tokens dieser Familie)")
+            elif not any(k >= 1 for k in trained[f]):
                 flags.append(
-                    f"WARNSIGNAL Horizont {f}: {chain['over_S']} / {chain['chains']} Ketten länger als S, aber kein "
-                    "trainiertes Ziel jenseits von S"
+                    f"{'WARNSIGNAL ' if chain['over_S'] else ''}Horizont {f}: belegt 0 trainierte Ziele jenseits von S, "
+                    f"Segmente ab 1 nicht abgedeckt ({chain['over_S']} / {chain['chains']} Ketten länger als S)"
                 )
     tail = rollout.get("last_10pct_attempts_share_of_rollout_phase", {}).get("median")
     if tail and tail > 0.25:
@@ -767,6 +818,16 @@ def bottlenecks(result):
             f"{teacher['positions_per_wall_second']:.0f} Zielpositionen/s Wanduhr, mindestens ein Aufruf offen in "
             f"{teacher['share_of_wall_time_with_open_call']:.0%} der Zeit"
         )
+        reuse = teacher["prefix_reuse"]
+        evicted = [v["evicted_tokens_in_window"] for v in result["servers"].values() if v["role"].startswith("lehrer")]
+        if reuse["hit_share"] is not None and reuse["hit_share"] < 0.9:
+            flags.append(
+                f"LEHRER-PRÄFIX NEU BERECHNET: nur {reuse['hit_share']:.0%} des wiederverwendbaren Präfixes im Cache, "
+                f"{reuse['recomputed_tokens_per_wall_second']:.0f} Tokens/s bei im Mittel "
+                f"{teacher['calls_in_flight']['mean']:.1f} offenen Aufrufen; verdrängte Tokens laut Zähler {evicted}. "
+                "Mit Verdrängung: Lehrer-Breite senken oder Lehrer-GPUs erhöhen; ohne: Präfixabweichungen prüfen "
+                "(Ketten je Versuch im Horizont)"
+            )
         trip, parse = teacher["round_trip_seconds"]["median"], teacher["client_parse_seconds"]["median"]
         rest = teacher["rest_serialization_transfer_seconds"]["median"]
         if trip and parse and parse > 0.3 * trip:
@@ -1127,7 +1188,8 @@ def main():
             "",
             f"## {value['role']} {arm} ({', '.join(f'{k}={v}' for k, v in value['flags'].items() if k != 'model-path')})",
             f"Decode-Tok/s je DP-Rang {server.get('decode_tok_s_per_gpu')}, Prompt-Tok/s {server.get('prompt_tok_s')}, "
-            f"Cache-Treffer (Zähler) {server.get('prefix_cache_hit_tokenweighted')}, Cache aus Scheduler-Log "
+            f"Cache-Treffer (Zähler) {server.get('prefix_cache_hit_tokenweighted')}, verdrängte Tokens (Zähler) "
+            f"{value['evicted_tokens_in_window']}, Cache aus Scheduler-Log "
             f"{prefill['cached_tokens']} / {prefill['new_tokens'] + prefill['cached_tokens']}.",
         ]
         for rank, ranked in server.get("per_dp_rank", {}).items():
