@@ -642,13 +642,17 @@ def micro_batch_kpis(processes, finished, updates, done, complete, lossy, lo, hi
     """AP-6 fill of the executed micro-batches per update and DP rank (Orchestrator 23:31, Planner 23:32 and 23:40):
     context tokens of the consumed chains / (131072 x executed micro-batches), summed quotient-correctly over the
     window, with the chains per local update, the micro-batches repacking could save at most (above ceil(tokens /
-    131072)) and the rank's actor_train seconds (inside the train phase that reports its rows). Precondition, not in
-    the events: micro_batch_size 1 without dynamic batch size, so each train_tokens row is one executed micro-batch, a
-    locally all-masked chain too; a row above the cap or unequal row counts across the ranks of an update contradict
-    it. Counted are the rollouts with complete rows whose single update completed in the window and was their only
-    planned step (train/step == rollout/step, as miles logs rollout x steps + step; rollout 0 cannot show it); a
-    globally skipped zero step logs no update and stays out. The DP filler rows are not bound yet: as rows they count
-    as chains (fill and chains are upper bounds), without rows the fill is too high."""
+    131072), per rank and so a loose bound: DP ranks run equally many micro-batches) and the rank's actor_train seconds
+    (inside the train phase that reports its rows). The observer gets the whole local shard: a row is one executed
+    micro-batch (a locally all-masked chain too) only with micro_batch_size 1 without dynamic batch size and a shard
+    of exactly global_batch_size / DP rows (get_data_iterator leaves a remainder unconsumed), and the technical DP
+    filler rows belong in the denominator only (PLAN.md, Füllquote im ersten Lauf). Neither is bound in the events
+    yet, so the window fill stays open with its reasons (rows above the cap and unequal row counts across the ranks
+    of an update add to them) and the raw estimate (every row a micro-batch and a chain) stands apart with its
+    absolute counts and the actor_train seconds. Counted are the rollouts with complete rows whose single update
+    completed in the window and was their only planned step (train/step == rollout/step, as miles logs rollout x
+    steps + step; rollout 0 cannot show it, and with wandb_always_use_train_step rollout/step is no rollout id); a
+    globally skipped zero step logs no update and stays out."""
     if lossy:
         return "NICHT ERFASST (Trainerzeilen verworfen oder Datei von Trainer-Rang 0 fehlt)"
     steps = {}
@@ -683,25 +687,33 @@ def micro_batch_kpis(processes, finished, updates, done, complete, lossy, lo, hi
     micro = sum(chains.values())
     saved = sum(chains[k] - math.ceil(tokens[k] / MICRO_BATCH_TOKENS) for k in per)
     over = sum(n > MICRO_BATCH_TOKENS for row in per.values() for n in row["lengths"])
+    unequal = sorted(r for r, rows in closed.items() if len(set(rows.values())) > 1)
+    reasons = [
+        "DP-Füllzeilen nicht gebunden",
+        "Verbrauch aller Zeilen nicht belegt (Shard = global_batch_size / DP und MBS 1 nicht in den Ereignissen)",
+    ]
+    reasons += [f"{over} / {micro} Zeilen über der Kappe"] if over else []
+    reasons += [f"ungleiche Zeilenzahlen der Ränge in Updates {unequal}"] if unequal else []
     return {
-        "precondition": "micro_batch_size 1 ohne dynamische Batchgröße: jede train_tokens-Zeile = eine ausgeführte "
-        "Mikrobatch (nicht aus Ereignissen belegt)",
-        "filler_rows": "OFFEN (Darstellung der DP-Füllzeilen nicht gebunden: als Zeilen zählen sie als Ketten, "
-        "Füllquote und Ketten sind dann Obergrenzen; ohne Zeilen ist die Füllquote zu hoch)",
+        "fill": f"OFFEN ({'; '.join(reasons)})",
+        "raw_estimate": {
+            "assumption": "jede train_tokens-Zeile eine ausgeführte Mikrobatch und eine echte Kette; rollout/step = "
+            "Rollout-ID (wandb_always_use_train_step aus)",
+            "context_tokens": sum(tokens.values()),
+            "rank_micro_batches": micro,
+            "fill": sum(tokens.values()) / (MICRO_BATCH_TOKENS * micro) if micro else None,
+            "fill_per_rank": {rank: n / (MICRO_BATCH_TOKENS * m) for rank, (n, m) in sorted(ranks.items())},
+            "fill_per_rank_and_update": ka.dist([tokens[k] / (MICRO_BATCH_TOKENS * chains[k]) for k in per]),
+            "fill_per_micro_batch": ka.dist([n / MICRO_BATCH_TOKENS for row in per.values() for n in row["lengths"]]),
+            "chains_per_rank_and_update": ka.dist(list(chains.values())),
+            "rank_updates_with_one_chain": f"{sum(m == 1 for m in chains.values())} / {len(chains)}",
+            "micro_batches_saved_by_repacking_at_most": f"{saved} / {micro}",
+            "actor_train_seconds": sum(t for t in seconds if t is not None),
+        },
         "updates_counted": f"{len(single)} / {len(counted)}",
         "rollouts_open": sorted(set(counted) - single),
-        "micro_batches": micro,
-        "fill": sum(tokens.values()) / (MICRO_BATCH_TOKENS * micro) if micro else None,
-        "fill_per_rank": {rank: n / (MICRO_BATCH_TOKENS * m) for rank, (n, m) in sorted(ranks.items())},
-        "fill_per_rank_and_update": ka.dist([tokens[k] / (MICRO_BATCH_TOKENS * chains[k]) for k in per]),
-        "fill_per_micro_batch": ka.dist([n / MICRO_BATCH_TOKENS for row in per.values() for n in row["lengths"]]),
         "micro_batches_over_cap": f"{over} / {micro}",
-        "chains_per_rank_and_update": ka.dist(list(chains.values())),
-        "rank_updates_with_one_chain": f"{sum(m == 1 for m in chains.values())} / {len(chains)}",
-        "micro_batches_saved_by_repacking_at_most": f"{saved} / {micro}",
-        "updates_with_unequal_rows_across_ranks": sorted(
-            r for r, rows in closed.items() if len(set(rows.values())) > 1
-        ),
+        "updates_with_unequal_rows_across_ranks": unequal,
         "actor_train_seconds_per_rank_and_update": ka.dist(seconds),
         "rank_updates_without_train_phase": seconds.count(None),
     }
@@ -1128,18 +1140,18 @@ def bottlenecks(result):
                 "(Checkpoint, Eval, Offload): nicht dem Rollout zugeordnet"
             )
     micro = result["micro_batches"]
-    flags.append(
-        f"Mikrobatch-Füllquote {fmt(micro['fill'], '.3f')} über {micro['micro_batches']} Mikrobatches "
-        f"({micro['updates_counted']} Updates, Mittel je Rang und Update "
-        f"{fmt(micro['fill_per_rank_and_update']['mean'], '.3f')}); Ketten je Rang und Update Median "
-        f"{micro['chains_per_rank_and_update']['median']}, eine Kette {micro['rank_updates_with_one_chain']}; durch "
-        f"Umpacken höchstens {micro['micro_batches_saved_by_repacking_at_most']} Mikrobatches einsparbar; über der "
-        f"Kappe {micro['micro_batches_over_cap']}; actor_train je Rang und Update "
-        f"Median {fmt(micro['actor_train_seconds_per_rank_and_update']['median'], '.2f')} s; Füllzeilen offen, "
-        "Voraussetzung MBS 1"
-        if isinstance(micro, dict)
-        else f"Mikrobatch-Füllquote {micro}"
-    )
+    if isinstance(micro, dict):
+        raw = micro["raw_estimate"]
+        flags.append(
+            f"Mikrobatch-Füllquote {micro['fill']}; Rohschätzung {fmt(raw['fill'], '.3f')} = {raw['context_tokens']} "
+            f"Kontexttokens / (131072 × {raw['rank_micro_batches']} Rang-Mikrobatches) über "
+            f"{micro['updates_counted']} Updates, actor_train {fmt(raw['actor_train_seconds'], '.1f')} s; Ketten "
+            f"je Rang und Update Median {raw['chains_per_rank_and_update']['median']}, eine Kette "
+            f"{raw['rank_updates_with_one_chain']}; durch Umpacken höchstens "
+            f"{raw['micro_batches_saved_by_repacking_at_most']} Mikrobatches je Rang einsparbar"
+        )
+    else:
+        flags.append(f"Mikrobatch-Füllquote {micro}")
     rollout = result["rollout"]
     if rollout.get("slot_seconds_share"):
         share = rollout["slot_seconds_share"]
