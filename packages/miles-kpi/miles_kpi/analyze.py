@@ -69,7 +69,7 @@ def load_observer(kpi, ka):
     processes = []
     for path in sorted((kpi / "observer").glob("*.jsonl")):
         proc = {"file": path.name, "role": "?", "rank": -1, "gpus": [], "phases": [], "open": {}, "dropped": 0}
-        for kind in ("metrics", "trajectory", "topology", "sample", "train_tokens"):
+        for kind in ("metrics", "trajectory", "topology", "sample", "train_tokens", "train_tokens_done"):
             proc[kind] = []
         for row in ka.jsonl(path):
             kind = row.pop("ev", None)
@@ -82,7 +82,9 @@ def load_observer(kpi, ka):
                 proc["open"].pop((row["name"], row["t0"]), None)
             elif kind == "dropped":
                 proc["dropped"] += row["lines"]
-            elif kind in ("metrics", "trajectory", "topology", "sample", "train_tokens"):
+            elif kind == "run":
+                proc["run"] = row
+            elif kind in ("metrics", "trajectory", "topology", "sample", "train_tokens", "train_tokens_done"):
                 proc[kind].append(row)
         # A phase still running when the data ends (or hung) is censored at the last observation, never finished.
         proc["phases"] += [(name, t0, float("inf")) for name, t0 in proc["open"]]
@@ -368,7 +370,7 @@ def native_calls(calls):
     return list(out.values())
 
 
-def teacher_kpis(calls, by_id, split, lo, hi, ka):
+def teacher_kpis(calls, by_id, checked, lo, hi, ka):
     """Client view of the teacher calls joined with the teacher's request record (same host clock, meta_info.id).
     A call appears once parsed, so calls still open at the end of the data are missing on the right edge."""
     if not calls:
@@ -379,30 +381,32 @@ def teacher_kpis(calls, by_id, split, lo, hi, ka):
         return {"status": "NO_CALL_IN_WINDOW"}
     joined = [(c, by_id[c.get("request_id")]) for c in done if c.get("request_id") in by_id]
     joined = [(c, r) for c, r in joined if r["server_total"] is not None]
-    # In an attempt without a prefix mismatch (opd_attempt_pack) each request re-sends the previous one's whole input,
-    # so the part the cache lacked was recomputed. Without the packing check that length is only an upper bound, and a
-    # missing cached_tokens leaves the pair uncovered instead of counting a miss.
-    attempts, reusable, hit, pairs, covered = {}, 0, 0, 0, 0
+    # In an attempt whose own opd_attempt_pack line shows no prefix mismatch each request re-sends the previous one's
+    # whole input, so the part the cache lacked was recomputed; without any pack line that length is only an upper
+    # bound. Pairs come from the client's call list: a pair without both server records or without cached_tokens is
+    # uncovered, never a miss.
+    attempts, reusable, hit, pairs, covered, unchecked = {}, 0, 0, 0, 0, 0
     for c in calls:
-        if (
-            c.get("sample_index") is not None
-            and c.get("request_id") in by_id
-            and c["sample_index"] not in (split or ())
-        ):
+        if c.get("sample_index") is not None:
             attempts.setdefault(c["sample_index"], []).append(c)
-    for chain in attempts.values():
+    for index, chain in attempts.items():
+        if checked is not None and checked.get(index) != 0:
+            unchecked += index not in checked and any(lo <= c["t_done"] < hi for c in chain)
+            continue
         chain.sort(key=lambda c: c["t_send"])
         for prev, call in zip(chain, chain[1:], strict=False):
             if not lo <= call["t_done"] < hi:
                 continue
             pairs += 1
-            before, now = by_id[prev["request_id"]], by_id[call["request_id"]]
-            if None in (before["prompt_tokens"], now["prompt_tokens"], now["cached_tokens"]):
+            before, now = by_id.get(prev.get("request_id")), by_id.get(call.get("request_id"))
+            if None in (before, now) or None in (before["prompt_tokens"], now["prompt_tokens"], now["cached_tokens"]):
                 continue
             covered += 1
             reuse = min(before["prompt_tokens"], now["prompt_tokens"])
             reusable += reuse
             hit += min(now["cached_tokens"], reuse)
+    # server parts and transport only as sums over all calls of the window, else open (the share is in joined)
+    full = len(joined) == len(done)
     queue, prefill = [r["scheduler_queue"] for _, r in joined], [r["prefill"] for _, r in joined]
     # planned call fields: t_headers (status and headers in, body not yet read) and the decoded arrays' bytes
     headers = None if any(c.get("t_headers") is None for c in done) else [c["t_headers"] for c in done]
@@ -428,13 +432,15 @@ def teacher_kpis(calls, by_id, split, lo, hi, ka):
             [(c["t_done"] - c["t_send"]) - r["server_total"] for c, r in joined]
         ),
         # Sums over the calls done in the window (parallel calls add up): bytes and seconds per step, transport and
-        # parse apart from the teacher's own queue and compute; the server parts cover the joined calls only.
+        # parse apart from the teacher's own queue and compute.
         "response_megabytes_total": sum(c["response_bytes"] for c in done) / 1e6,
         "decoded_megabytes_total": None if decoded is None else decoded / 1e6,
         "call_seconds_total": {
-            "server_queue": None if None in queue else sum(queue),
-            "server_prefill": None if None in prefill else sum(prefill),
-            "transport_serialization": sum((c["t_done"] - c["t_send"]) - r["server_total"] for c, r in joined),
+            "server_queue": sum(queue) if full and None not in queue else None,
+            "server_prefill": sum(prefill) if full and None not in prefill else None,
+            "transport_serialization": (
+                sum((c["t_done"] - c["t_send"]) - r["server_total"] for c, r in joined) if full else None
+            ),
             "body_receive": (
                 None if headers is None else sum(c["t_done"] - h for c, h in zip(done, headers, strict=True))
             ),
@@ -442,10 +448,11 @@ def teacher_kpis(calls, by_id, split, lo, hi, ka):
         },
         "prefix_reuse": {
             "basis": (
-                "Versuche ohne Präfixabweichung (opd_attempt_pack)"
-                if split is not None
+                "Versuche mit eigener Packzeile ohne Präfixabweichung (opd_attempt_pack)"
+                if checked is not None
                 else "Obergrenze: Präfixgleichheit unbelegt"
             ),
+            "attempts_without_pack_line_left_out": None if checked is None else unchecked,
             "pairs_with_cache_count": f"{covered} / {pairs}",
             "reusable_tokens": reusable,
             "cached_tokens": hit,
@@ -550,9 +557,10 @@ def native_outcomes(timings, lo, hi, gpus):
 def train_updates(processes):
     """Successful optimizer updates, one train/step row each with identity (rollout, step): the step axis alone
     repeats when the steps per rollout vary. Trainer ranks report a rollout's train_tokens only after all its updates,
-    so its real loss-mask ones are dated at the completion of its last update. A rollout counts only once every train
-    process reported rows for it and no train process dropped observer lines; otherwise its known tokens are partial.
-    """
+    so its real loss-mask ones are dated at the completion of its last update. A rollout counts only once every rank of
+    the trainer world (actor_num_nodes x actor_num_gpus_per_node from the driver's run arguments; TP = PP = 1) wrote
+    its closing train_tokens_done line and no train process dropped observer lines; otherwise its known tokens are
+    partial."""
     updates = {}
     for proc in processes:
         for row in proc["metrics"]:
@@ -563,20 +571,22 @@ def train_updates(processes):
     for (_, rollout, _), ts in updates.items():
         if rollout is not None:
             done[rollout] = max(done.get(rollout, ts), ts)
-    known, ranks = {}, {}
+    known, closed = {}, {}
     for proc in processes:
         for event in proc["train_tokens"]:
             known[event["rollout_id"]] = known.get(event["rollout_id"], 0) + sum(b - a for a, b in event["targets"])
-            ranks.setdefault(event["rollout_id"], set()).add(event["rank"])
-    trainers = [proc for proc in processes if proc["role"] == "train"]
-    expected = {proc["rank"] for proc in trainers}
-    lossy = any(proc["dropped"] for proc in trainers)
-    tokens = {r: n for r, n in known.items() if not lossy and ranks[r] >= expected}
+        for event in proc["train_tokens_done"]:
+            known.setdefault(event["rollout_id"], 0)
+            closed.setdefault(event["rollout_id"], set()).add(event["rank"])
+    run = next((proc["run"]["args"] for proc in processes if "run" in proc), {})
+    world = (run.get("actor_num_nodes") or 0) * (run.get("actor_num_gpus_per_node") or 0)
+    lossy = any(proc["dropped"] for proc in processes if proc["role"] == "train")
+    tokens = {r: n for r, n in known.items() if world and not lossy and closed.get(r, set()) >= set(range(world))}
     partial = {r: n for r, n in known.items() if r not in tokens}
-    return updates, done, tokens, partial
+    return updates, done, tokens, partial, lossy
 
 
-def throughput(updates, done, tokens, partial, gpus, lo, hi, ka):
+def throughput(updates, done, tokens, partial, lossy, gpus, lo, hi, ka):
     """AP-6 counter: real loss-mask ones of the rollouts whose last update completed in the window, per wall second
     and reserved GPU; exact per update only with one update per rollout. The bound variant runs from the first to the
     last such completion, so its tokens and seconds cover the same whole rollouts."""
@@ -585,7 +595,8 @@ def throughput(updates, done, tokens, partial, gpus, lo, hi, ka):
         per_rollout[rollout] = per_rollout.get(rollout, 0) + 1
     counted = sorted(r for r, t in done.items() if lo <= t < hi)
     missing = [r for r in counted if r not in tokens]
-    trained = None if missing or not counted else sum(tokens[r] for r in counted)
+    # no rollout completed in the window is a measured stall (0), unless observer lines were dropped
+    trained = None if missing or lossy else sum(tokens[r] for r in counted)
     ends = sorted(done[r] for r in counted)
     out = {
         "time_reference": "Abschluss des letzten Updates je Rollout (train/step); Tokens = echte Maskeneinsen",
@@ -919,7 +930,7 @@ def bottlenecks(result):
         flags.append(
             f"Lehrerzeilen: {teacher['response_megabytes_total']:.0f} MB im Fenster; Aufrufsekunden Lehrer-Queue "
             f"{fmt(sums['server_queue'], '.0f')} und Lehrer-Prefill {fmt(sums['server_prefill'], '.0f')} (über "
-            f"{teacher['joined_with_server_record']} Aufrufe) gegen Transport {sums['transport_serialization']:.0f} "
+            f"{teacher['joined_with_server_record']} Aufrufe) gegen Transport {fmt(sums['transport_serialization'], '.0f')} "
             f"und Parsen {sums['client_parse']:.0f}; Übergabe Rollout→Trainer Median {fmt(handoff['median'], '.1f')} s "
             f"über {handoff['n']} Zyklen"
         )
@@ -1089,12 +1100,12 @@ def main():
     cycles_done = sorted(
         b for n, a, b in (finished[trainer0["file"]] if trainer0 else []) if n == "train" and lo <= b < hi
     )
-    updates, done, rollout_tokens, partial_tokens = train_updates(processes)
-    split = {p["sample_index"] for p in packs if p["mismatches"]} if packs else None
+    updates, done, rollout_tokens, partial_tokens, lossy = train_updates(processes)
+    checked = {p["sample_index"]: p["mismatches"] for p in packs} if packs else None
     optimizer_steps = [t for t in updates.values() if lo <= t < hi]
     by_id = {r["id"]: r for rows in requests.values() for r in rows if r["id"]}
     workers = worker_timing(timings, args.timing, lo, hi, last, ka)
-    teacher = teacher_kpis(calls, by_id, split, lo, hi, ka)
+    teacher = teacher_kpis(calls, by_id, checked, lo, hi, ka)
     client = {}
     if teacher.get("status") == "INSTRUMENTED":
         for row in servers:
@@ -1125,11 +1136,8 @@ def main():
         }
         student_feed = [f for f in ka.bottlenecks(feed, eval_mode=True) if f.startswith("Zufuhr")]
     cycle_starts = [a for a, _ in rollouts]
-    train_starts = sorted(a for n, a, _ in (finished[trainer0["file"]] if trainer0 else []) if n == "train")
-    host_rows = sorted(
-        (r for path in sorted(args.kpi.glob("host.*/host.jsonl")) for r in ka.jsonl(path)), key=lambda r: r["unix"]
-    )
-    own_step = f"step_{sidecar.get('step_id')}"
+    train_starts = sorted(a for n, a, _ in (trainer0["phases"] if trainer0 else []) if n == "train")
+    memory_rows = list(ka.jsonl(args.kpi / "memory.jsonl")) if (args.kpi / "memory.jsonl").is_file() else []
     manager = pieces.get("rollout_manager", {})
     object_bytes = [
         (row["ts"], v)
@@ -1142,11 +1150,12 @@ def main():
     cycles = []
     for k, (a, b) in enumerate(rollouts):
         stop = cycle_starts[k + 1] if k + 1 < len(cycle_starts) else last
+        following = cycle_starts[k + 1] if k + 1 < len(cycle_starts) else math.inf
         c0, c1 = max(lo, a), min(hi, stop)
         if c1 <= c0:
             continue
-        flow = teacher_kpis(calls, by_id, split, c0, c1, ka) if calls else {}
-        memory = [r for r in host_rows if c0 <= r["unix"] < c1]
+        flow = teacher_kpis(calls, by_id, checked, c0, c1, ka) if calls else {}
+        memory = [r for r in memory_rows if c0 <= r["unix"] < c1]
         objects = [v for t, v in object_bytes if c0 <= t < c1]
         cycles.append(
             {
@@ -1173,19 +1182,21 @@ def main():
                     key: flow.get(key)
                     for key in ("response_megabytes_total", "decoded_megabytes_total", "call_seconds_total")
                 },
-                # rollout timer end to the trainer's next train start: samples report, conversion, split, object-store
-                # put, driver call (fully async: plus the wait for a busy trainer)
-                "handoff_seconds": next((t - b for t in train_starts if t >= b), None),
-                "train_data_pack_seconds": union(clipped(manager.get("train_data_pack", []), c0, c1)),
-                "train_data_put_seconds": union(clipped(manager.get("train_data_put", []), c0, c1)),
-                "train_data_object_megabytes": sum(objects) / 1e6 if objects else None,
-                "host_mem_available_gib_min": min(
-                    (r["mem_kib"]["MemAvailable"] / 2**20 for r in memory), default=None
+                # rollout timer end to the train start inside the same cycle (a running train phase included):
+                # samples report, conversion, split, object-store put, driver call; synchronous cycles only
+                "handoff_seconds": next((t - b for t in train_starts if b <= t < following), None),
+                "train_data_pack_seconds": (
+                    union(clipped(manager["train_data_pack"], c0, c1)) if "train_data_pack" in manager else None
                 ),
-                "own_step_rss_gib_max": max(
-                    (r["steps"][own_step][5] / 2**30 for r in memory if len(r["steps"].get(own_step, ())) >= 6),
-                    default=None,
+                "train_data_put_seconds": (
+                    union(clipped(manager["train_data_put"], c0, c1)) if "train_data_put" in manager else None
                 ),
+                # Ray's local metadata may know only some objects: an unknown size leaves the cell open
+                "train_data_object_megabytes": None if not objects or None in objects else sum(objects) / 1e6,
+                "host_mem_available_gib_min": min((r["mem_available_kib"] / 2**20 for r in memory), default=None),
+                "own_step_gib_max": {
+                    key: max((r["step_bytes"][key] / 2**30 for r in memory), default=None) for key in ("anon", "shmem")
+                },
                 "trained_target_tokens_at_update_completion": (
                     None
                     if any(r not in rollout_tokens for r, t in done.items() if c0 <= t < c1)
@@ -1193,6 +1204,7 @@ def main():
                 ),
             }
         )
+    window_memory = [r for r in memory_rows if lo <= r["unix"] < hi]
     result = {
         "window_unix": [lo, hi],
         "window_seconds": hi - lo,
@@ -1200,9 +1212,20 @@ def main():
         "rollout_cycles_done": len(cycles_done),
         "rollout_cycles_per_hour": len(cycles_done) * 3600 / (hi - lo),
         "optimizer_steps": len(optimizer_steps),
-        "throughput": throughput(updates, done, rollout_tokens, partial_tokens, len(visible), lo, hi, ka),
+        "throughput": throughput(updates, done, rollout_tokens, partial_tokens, lossy, len(visible), lo, hi, ka),
         "native_outcomes": native_outcomes(timings, lo, hi, len(visible)),
-        "hosts": ka.hosts(args.kpi.parent, lo, hi) or "NICHT ERFASST (kein <lauf>/kpi/host.*/host.jsonl mit 2 Proben)",
+        "memory": (
+            {
+                "samples": len(window_memory),
+                "host_mem_available_gib_min": min(r["mem_available_kib"] for r in window_memory) / 2**20,
+                "own_step_gib_max": {
+                    key: max(r["step_bytes"][key] for r in window_memory) / 2**30 for key in ("anon", "shmem", "file")
+                },
+                "own_step_cgroup_peak_gib": max(r["step_peak_bytes"] for r in window_memory) / 2**30,
+            }
+            if window_memory
+            else "NICHT ERFASST (keine memory.jsonl-Probe des Sidecars im Fenster)"
+        ),
         "optimizer_steps_per_hour": len(optimizer_steps) * 3600 / (hi - lo),
         "cycle_seconds": ka.dist([b - a for a, b in zip(cycles_done, cycles_done[1:], strict=False)]),
         "trainer_rank0": trainer_split(train0, rollout_union, lo, hi) if train0 else {},
@@ -1281,11 +1304,12 @@ def main():
     lines += [
         "",
         "## Weg der Lehrerzeilen je Rollout-Zyklus (Aufrufsekunden summiert über parallele Aufrufe; Transport = "
-        "Rundlauf minus Serverzeit, mit Serialisierung und Warteschlangen; Übergabe = Rollout-Ende bis Trainingsbeginn)",
-        "| Zyklus | HTTP MB | Lehrer-Queue s | Lehrer-Prefill s | Transport s | davon Body-Empfang s | Parsen s "
+        "Rundlauf minus Serverzeit, mit Serialisierung und Warteschlangen; Body-Empfang ab Header, kann Serverarbeit "
+        "überlappen; Übergabe = Rollout-Ende bis Trainingsbeginn im selben Zyklus; leer = nicht vollständig gemessen)",
+        "| Zyklus | HTTP MB | Lehrer-Queue s | Lehrer-Prefill s | Transport s | Body-Empfang s | Parsen und Prüfung s "
         "| dekodiert MB | Pack s | Put s | Objekt MB | Übergabe s | Datenübernahme Trainer s | Host frei min GiB "
-        "| eigener Step RSS max GiB |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| eigener Step anon max GiB | eigener Step shmem max GiB |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for c in cycles:
         t, sums = c["teacher"], c["teacher"]["call_seconds_total"] or {}
@@ -1295,10 +1319,11 @@ def main():
                 fmt(sums.get(k), ".1f")
                 for k in ("server_queue", "server_prefill", "transport_serialization", "body_receive", "client_parse")
             )
-            + f" | {fmt(t['decoded_megabytes_total'], '.0f')} | {c['train_data_pack_seconds']:.1f} | "
-            f"{c['train_data_put_seconds']:.1f} | {fmt(c['train_data_object_megabytes'], '.0f')} | "
+            + f" | {fmt(t['decoded_megabytes_total'], '.0f')} | {fmt(c['train_data_pack_seconds'], '.1f')} | "
+            f"{fmt(c['train_data_put_seconds'], '.1f')} | {fmt(c['train_data_object_megabytes'], '.0f')} | "
             f"{fmt(c['handoff_seconds'], '.1f')} | {fmt((c['trainer_rank0'] or {}).get('Training: Datenübernahme'), '.1f')} | "
-            f"{fmt(c['host_mem_available_gib_min'], '.0f')} | {fmt(c['own_step_rss_gib_max'], '.1f')} |"
+            f"{fmt(c['host_mem_available_gib_min'], '.0f')} | {fmt(c['own_step_gib_max']['anon'], '.1f')} | "
+            f"{fmt(c['own_step_gib_max']['shmem'], '.1f')} |"
         )
     lines += [
         "",

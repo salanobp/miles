@@ -48,6 +48,20 @@ def step_of(pid):
     return match.group() if match else path
 
 
+def step_memory(own_step):
+    """The node's MemAvailable and this Slurm step's own cgroup memory (anon, shmem with Ray's object store, file
+    cache, peak); no other process, step or job is read."""
+    meminfo = dict(line.split(":", 1) for line in Path("/proc/meminfo").read_text().splitlines())
+    cgroup = Path("/sys/fs/cgroup" + own_step)
+    stat = dict(line.split() for line in (cgroup / "memory.stat").read_text().splitlines())
+    return {
+        "unix": time.time(),
+        "mem_available_kib": int(meminfo["MemAvailable"].split()[0]),
+        "step_bytes": {key: int(stat[key]) for key in ("anon", "shmem", "file")},
+        "step_peak_bytes": int((cgroup / "memory.peak").read_text()),
+    }
+
+
 def servers(own_step):
     found = {}
     for entry in Path("/proc").iterdir():
@@ -139,26 +153,13 @@ def main():
             },
             stream,
         )
-    # host CPU, memory and the Slurm steps' cgroup memory and RSS every 5 s
-    children.append(
-        subprocess.Popen(
-            [
-                sys.executable,
-                "-E",
-                "-s",
-                "-B",
-                str(args.collector),
-                "host",
-                "--output",
-                str(args.out / f"host.{os.uname().nodename.split('.')[0]}"),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-    )
     seen = set()
     while not stop and alive(args.owner):
+        try:
+            with (args.out / "memory.jsonl").open("a") as stream:
+                stream.write(json.dumps(step_memory(own_step)) + "\n")
+        except (OSError, ValueError, KeyError):
+            pass
         for pid, row in servers(own_step).items():
             if pid in seen:
                 continue
