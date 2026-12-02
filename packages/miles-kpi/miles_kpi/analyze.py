@@ -15,6 +15,7 @@ import argparse
 import bisect
 import glob
 import json
+import math
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -182,7 +183,8 @@ def rollout_kpis(attempts, rollouts, lo, hi, ka):
         return {"status": "NOT_INSTRUMENTED" if not attempts else "NO_ATTEMPT_IN_WINDOW"}
     seconds = {"Warten auf Slot": 0.0, "Schüler-Generierung": 0.0, "Werkzeuge/Sandbox": 0.0, "Rest im Versuch": 0.0}
     for a in overlapping:
-        slot = a["slot"] if a["slot"] is not None else a["start"]
+        # attempt_start precedes the semaphore: without a grant the attempt queued until it ended (or the data did)
+        slot = a["slot"] if a["slot"] is not None else a["end"]
         gen = union(clipped(a["gen"], lo, hi))
         busy = union(clipped(a["gen"] + a["tool"], lo, hi))
         seconds["Warten auf Slot"] += union(clipped([(a["start"], slot)], lo, hi))
@@ -204,7 +206,7 @@ def rollout_kpis(attempts, rollouts, lo, hi, ka):
         "attempts_censored": sum(a["censored"] for a in overlapping),
         "slot_seconds": seconds,
         "slot_seconds_share": {k: v / total for k, v in seconds.items()} if total else None,
-        "active_attempts": sampled([(a["slot"] or a["start"], a["end"]) for a in overlapping], lo, hi, ka),
+        "active_attempts": sampled([(a["slot"], a["end"]) for a in overlapping if a["slot"] is not None], lo, hi, ka),
         "generations_in_flight": sampled([s for a in overlapping for s in a["gen"]], lo, hi, ka),
         "tools_in_flight": sampled([s for a in overlapping for s in a["tool"]], lo, hi, ka),
         "attempts_ended_in_window": len(ended),
@@ -267,20 +269,29 @@ def gpu_groups(processes, servers, names, visible):
     }
 
 
-def gpu_kpis(kpi, groups, labels, lo, hi):
+def gpu_samples(kpi):
+    """nvidia-smi rows of the sidecar: (unix, index, util %, memory.used MiB or None)."""
     path = kpi / "gpu.csv"
     if not path.is_file():
+        return None
+    rows = []
+    for line in path.read_text().splitlines():
+        try:
+            stamp, index, util, memory = (part.strip() for part in line.split(",")[:4])
+            at = datetime.strptime(stamp, "%Y/%m/%d %H:%M:%S.%f").timestamp()
+            rows.append((at, int(index), int(util), int(memory) if memory.isdigit() else None))
+        except ValueError:
+            continue
+    return rows
+
+
+def gpu_kpis(rows, groups, labels, lo, hi):
+    if rows is None:
         return {"status": "NOT_INSTRUMENTED"}
     starts = [t0 for t0, _, _ in labels]
     longest = max((t1 - t0 for t0, t1, _ in labels), default=0)
     per = {}
-    for line in path.read_text().splitlines():
-        try:
-            stamp, index, util = (part.strip() for part in line.split(",")[:3])
-            at = datetime.strptime(stamp, "%Y/%m/%d %H:%M:%S.%f").timestamp()
-            util = int(util)
-        except ValueError:
-            continue
+    for at, index, util, memory in rows:
         if not lo <= at <= hi:
             continue
         label = "sonst"
@@ -291,21 +302,24 @@ def gpu_kpis(kpi, groups, labels, lo, hi):
             if at < t1:
                 label = name
                 break
-        per.setdefault(int(index), []).append((label, util))
+        per.setdefault(index, []).append((label, util, memory))
     out = {}
     for group, gpus in {**groups["groups"], "nicht zugeordnet": groups["unassigned_visible_devices"]}.items():
         samples = [s for gpu in gpus for s in per.get(gpu, [])]
         if not samples:
             continue
         by_label = {}
-        for label, util in samples:
+        for label, util, _ in samples:
             by_label.setdefault(label, []).append(util)
+        memory = [m for _, _, m in samples if m is not None]
         out[group] = {
             "gpus": sorted(gpus),
             "gpus_without_samples": sorted(g for g in gpus if g not in per),
             "samples": len(samples),
-            "idle_share": sum(u == 0 for _, u in samples) / len(samples),
-            "mean_util_pct": sum(u for _, u in samples) / len(samples),
+            "idle_share": sum(u == 0 for _, u, _ in samples) / len(samples),
+            "mean_util_pct": sum(u for _, u, _ in samples) / len(samples),
+            # the maximum of the 1 s samples, not the allocator peak between them
+            "observed_peak_memory_mib": max(memory, default=None),
             "by_step_phase": {
                 k: {
                     "share_of_samples": len(v) / len(samples),
@@ -364,17 +378,23 @@ def teacher_kpis(calls, by_id, lo, hi, ka):
     }
 
 
-def worker_timing(patterns, lo, hi, last, ka):
+def timing_files(patterns, ka):
+    """(path, events, unix offset) of each attempt timing.jsonl with its header."""
+    out = []
+    for path in sorted({Path(p) for pattern in patterns for p in glob.glob(pattern, recursive=True)}):
+        events = list(ka.jsonl(path))
+        if events and {"unix_time", "monotonic"} <= set(events[0]):
+            out.append((path, events, events[0]["unix_time"] - events[0]["monotonic"]))
+    return out
+
+
+def worker_timing(timings, patterns, lo, hi, last, ka):
     """Exclusive phase seconds and stocks (open model HTTP calls, verifiers, busy attempt processes) of the
     rollout-pipeline attempt processes, from their timing.jsonl. Spans of attempts without result.json are open
     until the last observation; those of a finished attempt without an end event are left out."""
     phases, spans, workers, files = {}, {name: [] for name in WORKER_SPANS}, [], 0
-    for path in sorted({Path(p) for pattern in patterns for p in glob.glob(pattern, recursive=True)}):
-        events = list(ka.jsonl(path))
-        if not events or not {"unix_time", "monotonic"} <= set(events[0]):
-            continue
+    for path, events, offset in timings:
         files += 1
-        offset = events[0]["unix_time"] - events[0]["monotonic"]
         running = not (path.parent / "result.json").is_file()
         ends = {e["end"]: e["t"] + offset for e in events if "end" in e}
         for e in events:
@@ -399,10 +419,122 @@ def worker_timing(patterns, lo, hi, last, ka):
     }
 
 
-def horizon_kpis(processes, calls, requests, segment, lo, hi, ka):
+def native_outcomes(timings, lo, hi, gpus):
+    """Native results beside the attempt timing.jsonl, by rollout-pipeline live_kpis' rule: finished when result.json
+    was persisted, valid if completed and not stopped, `correct` boolean, validation eligible and no quarantine. While
+    a finished attempt lacks its validation or its persist time the rate stays missing, never a lower count."""
+    from live_kpis import result_time
+
+    out = {}
+    for path, _, _ in timings:
+        attempt = path.parent
+        if not (attempt / "result.json").is_file() or not (attempt / "start.json").is_file():
+            continue
+        row = out.setdefault(
+            json.loads((attempt / "start.json").read_text())["dataset"],
+            {
+                "finished": 0,
+                "native_valid": 0,
+                "missing_validation": 0,
+                "missing_result_timestamp": 0,
+                "by_status": {},
+            },
+        )
+        at, _ = result_time(attempt)
+        if at is None:
+            row["missing_result_timestamp"] += 1
+            continue
+        if not lo <= at < hi:
+            continue
+        value = json.loads((attempt / "result.json").read_text())
+        audit = (
+            json.loads((attempt / "validation.json").read_text()) if (attempt / "validation.json").is_file() else None
+        )
+        stopped = value.get("measurement_stopped") is True or value.get("aborted_by_round_end") is True
+        row["finished"] += 1
+        row["by_status"][value["status"]] = row["by_status"].get(value["status"], 0) + 1
+        row["missing_validation"] += audit is None
+        row["native_valid"] += bool(
+            audit is not None
+            and not stopped
+            and value["status"] == "completed"
+            and type(value.get("correct")) is bool
+            and audit.get("eligible") is True
+            and not (attempt / "quarantine.json").exists()
+        )
+    for row in out.values():
+        complete = gpus and not row["missing_validation"] and not row["missing_result_timestamp"]
+        row["native_valid_per_reserved_gpu_hour"] = (
+            row["native_valid"] / (gpus * (hi - lo) / 3600) if complete else None
+        )
+    return out or "NICHT ERFASST (kein natives result.json neben den timing.jsonl)"
+
+
+def train_updates(processes):
+    """Successful optimizer updates, one train/step row each with identity (rollout, step): the step axis alone
+    repeats when the steps per rollout vary. Trainer ranks report a rollout's train_tokens only after all its updates,
+    so its real loss-mask ones are dated at the completion of its last update."""
+    updates = {}
+    for proc in processes:
+        for row in proc["metrics"]:
+            if row["step_key"].endswith("train/step") and row["step"] is not None:
+                rollout = next((v for k, v in row["metrics"].items() if k.endswith("rollout/step")), None)
+                updates[(row["step_key"], None if rollout is None else int(rollout), row["step"])] = row["ts"]
+    done = {}
+    for (_, rollout, _), ts in updates.items():
+        if rollout is not None:
+            done[rollout] = max(done.get(rollout, ts), ts)
+    tokens = {}
+    for proc in processes:
+        for event in proc["train_tokens"]:
+            tokens[event["rollout_id"]] = tokens.get(event["rollout_id"], 0) + sum(b - a for a, b in event["targets"])
+    return updates, done, tokens
+
+
+def throughput(updates, done, tokens, gpus, lo, hi, ka):
+    """AP-6 counter: real loss-mask ones of the rollouts whose last update completed in the window, per wall second
+    and reserved GPU; exact per update only with one update per rollout. The bound variant runs from the first to the
+    last such completion, so its tokens and seconds cover the same whole rollouts."""
+    per_rollout = {}
+    for _, rollout, _ in updates:
+        per_rollout[rollout] = per_rollout.get(rollout, 0) + 1
+    counted = sorted(r for r, t in done.items() if lo <= t < hi)
+    trained = sum(tokens.get(r, 0) for r in counted)
+    ends = sorted(done[r] for r in counted)
+    out = {
+        "time_reference": "Abschluss des letzten Updates je Rollout (train/step); Tokens = echte Maskeneinsen",
+        "reserved_gpus": gpus or None,
+        "updates_per_rollout": ka.dist(list(per_rollout.values())),
+        "exact_per_update": bool(per_rollout) and max(per_rollout.values()) == 1,
+        "optimizer_steps_in_window": sum(lo <= t < hi for t in updates.values()),
+        "rollouts_completed_in_window": len(counted),
+        "trained_target_tokens": trained,
+        "per_wall_second": trained / (hi - lo),
+        "per_reserved_gpu_second": trained / (hi - lo) / gpus if gpus else None,
+        "rollouts_without_update": sorted(r for r in tokens if r not in done),
+        "rollouts_without_train_tokens": [r for r in counted if r not in tokens],
+    }
+    if len(ends) < 2:
+        out["bound"] = "NICHT AUSWERTBAR (weniger als 2 abgeschlossene Rollout-Updates im Fenster)"
+        return out
+    bound = sum(tokens.get(r, 0) for r in counted if ends[0] < done[r])
+    seconds = ends[-1] - ends[0]
+    out["bound"] = {
+        "window_unix": [ends[0], ends[-1]],
+        "rollouts": len(ends) - 1,
+        "optimizer_steps": sum(ends[0] < t <= ends[-1] for t in updates.values()),
+        "trained_target_tokens": bound,
+        "per_wall_second": bound / seconds,
+        "per_reserved_gpu_second": bound / seconds / gpus if gpus else None,
+    }
+    return out
+
+
+def horizon_kpis(processes, calls, requests, done, segment, lo, hi, ka):
     """Observed horizons per family: real calls by the segment count of their active prefix, trained target tokens
-    by prediction segment (target p sees p tokens, its predictor is p - 1, segment (p - 1) // S), and tokens summed
-    over the compaction windows of one attempt, which never form one chain."""
+    by prediction segment (target p sees p tokens, its predictor is p - 1, segment (p - 1) // S; p absolute in the
+    trained chain, prompt and tool results included), dated at their rollout's update completion, and the full chain
+    lengths. Several chains of one attempt (a broken prefix) are counted, never added up into one length."""
     family = {c["sample_index"]: c["family"] for c in calls if c.get("family")}
     out = {"S": segment}
 
@@ -422,7 +554,8 @@ def horizon_kpis(processes, calls, requests, segment, lo, hi, ka):
                 counts[segments(r["prompt_tokens"])] = counts.get(segments(r["prompt_tokens"]), 0) + 1
         out[f"server_requests_by_prompt_segments {name}"] = dict(sorted(counts.items()))
     trained = {}
-    for event in (e for p in processes for e in p["train_tokens"] if lo <= e["ts"] < hi):
+    consumed = [e for p in processes for e in p["train_tokens"] if lo <= done.get(e["rollout_id"], hi) < hi]
+    for event in consumed:
         counts = trained.setdefault(family.get(event["sample_index"], "?"), {})
         for start, stop in event["targets"]:
             for k in range((start - 1) // segment, (stop - 2) // segment + 1):
@@ -430,33 +563,31 @@ def horizon_kpis(processes, calls, requests, segment, lo, hi, ka):
                 counts[k] = counts.get(k, 0) + n
     out["trained_target_tokens_by_prediction_segment"] = {
         f: dict(sorted(c.items())) for f, c in sorted(trained.items())
-    } or "NICHT ERFASST (kein train_tokens im Fenster)"
+    } or "NICHT ERFASST (kein train_tokens mit Update-Abschluss im Fenster)"
     samples = [s for p in processes for s in p["sample"] if not s["evaluation"] and lo <= s["ts"] < hi]
     kept = [s for s in samples if not s["remove_sample"]]
-    provided, windows, summed = {}, {}, {}
+    provided, chains = {}, {}
     for s in kept:
         provided[s["rollout_id"]] = provided.get(s["rollout_id"], 0) + s["target_tokens"]
-        windows.setdefault(s["sample_index"], []).append(s)
-    for event in (e for p in processes for e in p["train_tokens"] if lo <= e["ts"] < hi):
-        # every trainer row counts: one attempt index carries several windows and context-parallel slices
-        summed[event["sample_index"]] = summed.get(event["sample_index"], 0) + sum(b - a for a, b in event["targets"])
+        attempts = chains.setdefault(family.get(s["sample_index"], "?"), {})
+        attempts.setdefault(s["sample_index"], []).append(s["tokens"])
     out.update(
         {
             "samples_provided": len(samples),
             "samples_removed": len(samples) - len(kept),
             "provided_target_tokens_per_rollout": dict(sorted(provided.items())),
-            "chain_tokens_per_sample": {
-                **ka.dist([s["tokens"] for s in kept]),
-                "max": max((s["tokens"] for s in kept), default=None),
-                "over_S": f"{sum(s['tokens'] > segment for s in kept)} / {len(kept)}",
+            "chains_by_family": {
+                f: {
+                    "chains": len(tokens),
+                    "chain_tokens": {**ka.dist(tokens), "max": max(tokens)},
+                    "over_S": sum(t > segment for t in tokens),
+                    "chains_per_attempt": ka.dist([len(v) for v in attempts.values()]),
+                }
+                for f, attempts in sorted(chains.items())
+                for tokens in [[t for v in attempts.values() for t in v]]
             },
-            "windows_per_attempt": ka.dist([len(v) for v in windows.values()]),
-            "chain_tokens_summed_over_windows_per_attempt": ka.dist(
-                [sum(s["tokens"] for s in v) for v in windows.values()]
-            ),
-            "trained_targets_summed_over_windows_per_attempt": ka.dist(list(summed.values())),
-            # Every call re-sends its prefix, so this sum is no chain length and never compared with S.
-            "prompt_tokens_summed_over_calls_per_sample": ka.dist(
+            # Every call re-sends its prefix: server work, no attempt length, never compared with S.
+            "teacher_prompt_tokens_summed_over_calls_per_sample": ka.dist(
                 [s["prompt_tokens_over_calls"] for s in kept if s["prompt_tokens_over_calls"]]
             ),
         }
@@ -524,6 +655,7 @@ def request_rows(kpi, ka):
                     "cached_tokens": rec.get("cached_tokens"),
                     "completion_tokens": rec.get("completion_tokens"),
                     "tokenize_dispatch": disp - arrive if disp else None,
+                    "to_scheduler_queue": (fwd - queue) - disp if fwd and queue is not None and disp else None,
                     "scheduler_queue": queue,
                     "prefill": (
                         rec["prefill_finished_time"] - fwd if fwd and rec.get("prefill_finished_time") else None
@@ -541,6 +673,7 @@ def request_path(rows, lo, hi, ka):
     rows = [r for r in rows if lo <= r["arrive"] < hi]
     stages = (
         "tokenize_dispatch",
+        "to_scheduler_queue",
         "scheduler_queue",
         "prefill",
         "arrival_to_first_token",
@@ -605,11 +738,12 @@ def bottlenecks(result):
             f"Trainierte Ziel-Tokens je Vorhersagesegment (S={horizon['S']}): "
             + "; ".join(f"{f}: {c}" for f, c in trained.items())
         )
-        if all(set(c) <= {0} for c in trained.values()):
-            flags.append(
-                "Kein trainiertes Ziel mit mehr als S sichtbaren Tokens: unter W=S erwartbar, State-Übertrag über "
-                "Segmente wird in diesem Lauf nicht trainiert"
-            )
+        for f, chain in horizon["chains_by_family"].items():
+            if chain["over_S"] and not any(k >= 1 for k in trained.get(f, {})):
+                flags.append(
+                    f"WARNSIGNAL Horizont {f}: {chain['over_S']} / {chain['chains']} Ketten länger als S, aber kein "
+                    "trainiertes Ziel jenseits von S"
+                )
     tail = rollout.get("last_10pct_attempts_share_of_rollout_phase", {}).get("median")
     if tail and tail > 0.25:
         flags.append(f"NACHZÜGLER: die letzten 10 % der Versuche belegen im Median {tail:.0%} der Rollout-Phase")
@@ -666,6 +800,16 @@ def bottlenecks(result):
                 flags.append(f"WARNSIGNAL Länge: mittlere Antwortlänge {a:.0f} → {b:.0f} Tokens")
             if key.endswith("truncated_ratio") and b > 0.3:
                 flags.append(f"Abschneidequote {b:.0%} im letzten Drittel (Budget, kein Durchsatzengpass)")
+    flow = result["throughput"]
+    if flow["rollouts_without_update"] or flow["rollouts_without_train_tokens"]:
+        flags.append(
+            f"AP-6-ZÄHLER UNVOLLSTÄNDIG: Rollouts mit Tokens ohne Update {flow['rollouts_without_update']}, "
+            f"mit Update ohne train_tokens {flow['rollouts_without_train_tokens']}"
+        )
+    if result["window_unix"][1] - result["last_observation_unix"] > 60:
+        flags.append(
+            f"Daten enden {result['window_unix'][1] - result['last_observation_unix']:.0f} s vor dem Fensterende"
+        )
     if result["observer_lines_dropped"]:
         flags.append(
             f"Observer hat {result['observer_lines_dropped']} Zeilen verworfen (Schreibfehler oder Puffer voll)"
@@ -706,8 +850,18 @@ def main():
     import kpi_analyze as ka
 
     processes = load_observer(args.kpi, ka)
+    gpu_rows = gpu_samples(args.kpi)
+    servers = list(ka.jsonl(args.kpi / "servers.jsonl"))
+    calls = teacher_calls(args.log)
+    requests = request_rows(args.kpi, ka)
+    timings = timing_files(args.timing, ka)
     stamps = [t for p in processes for _, a, b in p["phases"] for t in (a, b) if t != float("inf")]
     stamps += [e["ts"] for p in processes for e in p["trajectory"] + p["sample"] + p["train_tokens"] + p["metrics"]]
+    # Sidecar, servers and workers keep reporting while a long teacher, sandbox or training call leaves miles silent.
+    stamps += [row[0] for row in gpu_rows or []] + [row["unix"] for row in servers if "unix" in row]
+    stamps += [t for c in calls for t in (c["t_send"], c["t_parsed"])]
+    stamps += [t for rows in requests.values() for r in rows for t in (r["arrive"], r["sent"]) if t]
+    stamps += [e["t"] + offset for _, events, offset in timings for e in events if "t" in e]
     if not stamps and not args.window:
         raise SystemExit("no observer data and no --window")
     last = max(stamps) if stamps else args.window[1]
@@ -718,7 +872,16 @@ def main():
     rollouts = sorted(
         (a, b) for p in processes if p["role"] == "rollout_manager" for n, a, b in p["phases"] if n == "rollout"
     )
-    lo, hi = args.window or ((rollouts[0][0] if rollouts else min(stamps)), last)
+    # the default half-open window keeps an event at the last observation
+    lo, hi = args.window or ((rollouts[0][0] if rollouts else min(stamps)), math.nextafter(last, math.inf))
+    if last <= lo and not args.window:
+        status = {"status": "MESSDAUER FEHLT: erst ein Zeitpunkt beobachtet", "first_unix": lo, "last_unix": last}
+        (args.kpi / "analysis.json").write_text(json.dumps(status) + "\n")
+        (args.kpi / "summary.md").write_text(f"# OPD-KPIs · {args.kpi.parent.name}\n{status['status']}\n")
+        print(status["status"])
+        return
+    if hi <= lo:
+        raise SystemExit("empty --window")
     rollout_union = merged(rollouts)
     trainer0 = next((p for p in processes if p["role"] == "train" and p["rank"] == 0 and p["phases"]), None)
     pieces = {}
@@ -729,11 +892,15 @@ def main():
     train0 = pieces.get("train rank 0", {})
     sidecar = json.loads((args.kpi / "sidecar.json").read_text()) if (args.kpi / "sidecar.json").is_file() else {}
     visible = {int(g) for g in sidecar.get("cuda_visible_devices", "").split(",") if g.strip().isdigit()}
-    servers = list(ka.jsonl(args.kpi / "servers.jsonl"))
     topology_ports = {
         e["addr"].rsplit(":", 1)[-1].strip("/") for p in processes for t in p["topology"] for e in t["engines"]
     }
     names = {port: "Schüler-Engine (miles)" for port in topology_ports}
+    # the runner's start list (role gpu port pid) names servers the sidecar might have missed
+    started = args.kpi.parent / "servers.txt"
+    for line in started.read_text().splitlines() if started.is_file() else []:
+        if len(line.split()) == 4:
+            names[line.split()[2]] = line.split()[0]
     for row in servers:
         # OPD_ENGINE names a server the runner started itself (lehrer, schueler<j>).
         names[row["port"]] = row.get("engine") or names.get(row["port"]) or f"Server :{row['port']}"
@@ -751,16 +918,10 @@ def main():
     cycles_done = sorted(
         b for n, a, b in (finished[trainer0["file"]] if trainer0 else []) if n == "train" and lo <= b < hi
     )
-    optimizer_steps = {
-        (row["step_key"], row["step"])
-        for p in processes
-        for row in p["metrics"]
-        if row["step_key"].endswith("train/step") and row["step"] is not None and lo <= row["ts"] < hi
-    }
-    calls = teacher_calls(args.log)
-    requests = request_rows(args.kpi, ka)
+    updates, done, rollout_tokens = train_updates(processes)
+    optimizer_steps = [t for t in updates.values() if lo <= t < hi]
     by_id = {r["id"]: r for rows in requests.values() for r in rows if r["id"]}
-    workers = worker_timing(args.timing, lo, hi, last, ka)
+    workers = worker_timing(timings, args.timing, lo, hi, last, ka)
     teacher = teacher_kpis(calls, by_id, lo, hi, ka)
     client = {}
     if teacher.get("status") == "INSTRUMENTED":
@@ -820,12 +981,8 @@ def main():
                     key: flow.get(key, {}).get("median")
                     for key in ("server_prefill_seconds", "round_trip_seconds", "client_parse_seconds")
                 },
-                "trained_target_tokens": sum(
-                    stop_ - start_
-                    for p in processes
-                    for e in p["train_tokens"]
-                    if c0 <= e["ts"] < c1
-                    for start_, stop_ in e["targets"]
+                "trained_target_tokens_at_update_completion": sum(
+                    rollout_tokens.get(r, 0) for r, t in done.items() if c0 <= t < c1
                 ),
             }
         )
@@ -836,6 +993,8 @@ def main():
         "rollout_cycles_done": len(cycles_done),
         "rollout_cycles_per_hour": len(cycles_done) * 3600 / (hi - lo),
         "optimizer_steps": len(optimizer_steps),
+        "throughput": throughput(updates, done, rollout_tokens, len(visible), lo, hi, ka),
+        "native_outcomes": native_outcomes(timings, lo, hi, len(visible)),
         "optimizer_steps_per_hour": len(optimizer_steps) * 3600 / (hi - lo),
         "cycle_seconds": ka.dist([b - a for a, b in zip(cycles_done, cycles_done[1:], strict=False)]),
         "trainer_rank0": trainer_split(train0, rollout_union, lo, hi) if train0 else {},
@@ -843,10 +1002,10 @@ def main():
         "cycles": cycles,
         "rollout": rollout_kpis(attempts, [r for r in rollouts if lo <= r[1] <= hi], lo, hi, ka),
         "devices": devices,
-        "gpus": gpu_kpis(args.kpi, devices, labels, lo, hi),
+        "gpus": gpu_kpis(gpu_rows, devices, labels, lo, hi),
         "teacher": teacher,
         "worker_timing": workers,
-        "horizon": horizon_kpis(processes, calls, requests, args.segment_length, lo, hi, ka),
+        "horizon": horizon_kpis(processes, calls, requests, done, args.segment_length, lo, hi, ka),
         "expected_servers": expected,
         "student_feed": student_feed,
         "servers": server_values,
@@ -861,6 +1020,15 @@ def main():
         f"Abgeschlossene Rollout-Zyklen {len(cycles_done)} ({result['rollout_cycles_per_hour']:.1f}/h), "
         f"Optimizer-Schritte {len(optimizer_steps)} ({result['optimizer_steps_per_hour']:.1f}/h), "
         f"Zyklusdauer Median {fmt(result['cycle_seconds']['median'], '.1f')} s.",
+        "",
+        "Gestartete Kontextlimits: "
+        + (", ".join(f"{v['role']} {v['flags'].get('context-length', '?')}" for v in server_values.values()) or "?"),
+        "",
+        "## Durchsatz (AP-6-Zähler)",
+        json.dumps(result["throughput"], ensure_ascii=False),
+        "",
+        "## Native Abschlüsse je Familie",
+        json.dumps(result["native_outcomes"], ensure_ascii=False),
         "",
         "## Engpass-Zusammenfassung",
     ]
@@ -879,7 +1047,8 @@ def main():
         "",
         "## Je Rollout-Zyklus (Sekunden im Fenster; Trainer-Rang 0 exklusiv; Lehrer über abgeschlossene Aufrufe)",
         "| Zyklus | Dauer | Rollout | Warten während Rollout | Training | Gewichtssync | Warten sonst | Lehrer-Aufrufe "
-        "| Lehrer MB/s | Zielpos./s | Lehrer offen | Prefill Median | Rundlauf Median | Parse Median | trainierte Ziel-Tokens |",
+        "| Lehrer MB/s | Zielpos./s | Lehrer offen | Prefill Median | Rundlauf Median | Parse Median "
+        "| trainierte Ziel-Tokens (am Update-Abschluss) |",
         "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for c in cycles:
@@ -894,7 +1063,7 @@ def main():
             + f" | {fmt(t['calls_done_in_window'], 'd')} | {fmt(t['megabytes_per_wall_second'], '.1f')} | "
             f"{fmt(t['positions_per_wall_second'], '.0f')} | {fmt(t['share_of_wall_time_with_open_call'], '.0%')} | "
             f"{fmt(t['server_prefill_seconds'], '.2f')} | {fmt(t['round_trip_seconds'], '.2f')} | "
-            f"{fmt(t['client_parse_seconds'], '.2f')} | {c['trained_target_tokens']} |"
+            f"{fmt(t['client_parse_seconds'], '.2f')} | {c['trained_target_tokens_at_update_completion']} |"
         )
     lines += [
         "",
@@ -904,7 +1073,8 @@ def main():
     for group, value in result["gpus"].get("groups", {}).items():
         lines.append(
             f"- {group} {value['gpus']} ({len(value['gpus'])} GPUs, ohne Proben {value['gpus_without_samples']}): "
-            f"Auslastung {value['mean_util_pct']:.0f} %, Leerlauf {value['idle_share']:.0%}; je Schrittphase "
+            f"Auslastung {value['mean_util_pct']:.0f} %, Leerlauf {value['idle_share']:.0%}, beobachteter "
+            f"Spitzenspeicher {value['observed_peak_memory_mib']} MiB; je Schrittphase "
             + ", ".join(
                 f"{k}: {v['mean_util_pct']:.0f} % / Leerlauf {v['idle_share']:.0%}"
                 for k, v in value["by_step_phase"].items()

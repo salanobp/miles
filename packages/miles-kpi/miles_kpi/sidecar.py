@@ -31,6 +31,7 @@ FLAGS = (
     "--max-running-requests",
     "--chunked-prefill-size",
     "--state-passing-segment-length",
+    "--context-length",
     "--attention-backend",
     "--export-metrics-to-file-dir",
     "--base-gpu-id",
