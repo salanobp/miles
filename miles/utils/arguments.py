@@ -2076,6 +2076,7 @@ def miles_validate_args(args):
         args.sglang_config is not None and args.prefill_num_servers is not None
     ), "sglang_config and prefill_num_servers are mutually exclusive. Use server_groups in the YAML config instead."
 
+    assert args.opd_teacher_concurrency >= 1, "--opd-teacher-concurrency must be positive"
     if args.loss_type == "sparse_reverse_kl":
         assert args.train_backend == "fsdp" and args.calculate_per_token_loss, (
             "--loss-type sparse_reverse_kl is computed in the FSDP actor's forward and averaged over the step's "

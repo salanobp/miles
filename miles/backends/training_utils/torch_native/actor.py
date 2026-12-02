@@ -347,11 +347,20 @@ class TorchNativeTrainRayActor(TrainRayActor):
         finish_step: Callable[[int, list[dict]], None],
     ) -> None:
         args = self.args
-        num_step_tokens = _count_step_loss_tokens(data_iterator, num_microbatches)
+        num_step_tokens = _count_step_loss_tokens(args, data_iterator, num_microbatches)
+        # only the sparse reverse KL counts no token for a sample without targets
+        empty_steps = num_step_tokens.eq(0).tolist()
         data_iterator.reset()
         keys = TRAIN_KEYS + SAMPLING_MASK_KEYS if args.use_sampling_support_replay else TRAIN_KEYS
 
         for step_id, microbatches in enumerate(num_microbatches):
+            if empty_steps[step_id]:
+                # no rank holds a target: no update, as AdamW and the scheduler move the weights on a zero gradient too
+                if dist.get_rank() == 0:
+                    logger.warning(f"actor_train step {step_id}: no rank holds a loss token, step skipped")
+                for _ in range(microbatches):
+                    data_iterator.get_next(["loss_masks"])
+                continue
             runner.zero_grad()
             progress = tqdm(range(microbatches), desc="actor_train", disable=dist.get_rank() != 0)
             batches = self._fetch_batches(self.prof.iterate_train_actor(progress), data_iterator, keys)
@@ -393,7 +402,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
         return WeightUpdateOutput(weight_version=self._published_weight_version, failed_cell_ids=())
 
 
-def _count_step_loss_tokens(data_iterator: DataIterator, num_microbatches: list[int]) -> torch.Tensor:
+def _count_step_loss_tokens(args, data_iterator: DataIterator, num_microbatches: list[int]) -> torch.Tensor:
     """Each step's loss-token count summed over DP, needed before backward to normalize the per-token loss."""
     data_iterator.reset()
     local_counts = []
@@ -401,7 +410,7 @@ def _count_step_loss_tokens(data_iterator: DataIterator, num_microbatches: list[
         step_loss_masks = []
         for _ in range(microbatches):
             step_loss_masks.extend(data_iterator.get_next(["loss_masks"])["loss_masks"])
-        local_counts.append(count_loss_tokens(step_loss_masks))
+        local_counts.append(count_loss_tokens(args, step_loss_masks))
     # PaddedRows keeps loss masks on the host, and the DP group reduces device tensors
     counts = torch.stack(local_counts).to(platforms.current_platform.current_device())
     dist.all_reduce(counts, group=get_parallel_state().intra_dp.group)

@@ -100,3 +100,13 @@ class OnPolicyDistillationRolloutOnlyConfig(BaseConfig):
             )
         ),
     ] = "opd_teacher"
+    opd_teacher_concurrency: A[
+        int,
+        Arg(
+            help=(
+                "Attempts each rollout process scores at once against the teacher under "
+                "--custom-rm-path miles.rollout.opd_sparse_teacher.reward_func; an attempt's calls go "
+                "one after another, so each reuses the previous one's prefix."
+            )
+        ),
+    ] = 8

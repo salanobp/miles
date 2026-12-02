@@ -6,12 +6,14 @@ sample's loss-mask ones. Each call is one prefill of ``tokens[:end]`` on the tea
 by the rollout pipeline's ``tools/vollbestand_logits/prefix-runtime.py``, which returns for every target its Top-512
 logprobs, the logprobs of the special IDs and, in their repeated last slot, the logprob of the rest of the vocabulary.
 The rows land on the sample in loss-mask order and the reward is 0: the trainer distills against the rows. Every
-answered request logs one ``opd_teacher_call {json}`` line; a call the teacher rejects as too long fails its whole
-attempt, which is then not trained.
+answered request logs one ``opd_teacher_call {json}`` line. A request the teacher answers with a 4xx, such as one
+longer than its context, logs one ``opd_teacher_rejection {json}`` line and fails its whole attempt, which is then not
+trained; a 5xx, a timeout or a lost connection is retried and, once the tries are spent, fails the rollout.
 """
 
 import asyncio
 import base64
+import functools
 import json
 import logging
 import time
@@ -24,6 +26,7 @@ import orjson
 
 from miles.backends.training_utils.loss.hub.sparse_reverse_kl import SPECIAL_IDS, TOP_K
 from miles.rollout.on_policy_distillation import _teacher_url_for_sample
+from miles.utils.retry_utils import retry
 from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
@@ -35,19 +38,24 @@ EMPTY_ROWS = (
     np.empty((0, TOP_K), np.float32),
     np.empty((0, len(TAIL_SLOT)), np.float32),
 )
-# SGLang's two length rejections: the tokenizer manager's context check and the scheduler's input length check
-LENGTH_REJECTIONS = (b"is longer than the model's context length", b"exceeds the maximum allowed length")
-# attempts scored at once; an attempt's calls go one after another, so each reuses the previous one's prefix
-TEACHER_SLOTS = asyncio.Semaphore(16)
+# tries of a request that meets a 5xx, a timeout or a lost connection
+TEACHER_TRIES = 6
+
+
+@functools.cache
+def _teacher_slots(concurrency: int) -> asyncio.Semaphore:
+    """This process's attempts scored at once; an attempt's calls go one after another, so each reuses the previous
+    one's prefix."""
+    return asyncio.Semaphore(concurrency)
 
 
 async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: Any) -> float | list[float]:
     # the samples one generate call returns arrive together: the chains of one attempt
     chains = sample if isinstance(sample, list) else [sample]
-    async with TEACHER_SLOTS:
+    async with _teacher_slots(args.opd_teacher_concurrency):
         for chain in chains:
             if not await _score_chain(args, chain):
-                # a teacher length rejection is a technical failure of the whole attempt: none of its chains trains
+                # a teacher 4xx is a technical failure of the whole attempt: none of its chains trains
                 for chain in chains:
                     chain.status, chain.remove_sample = Sample.Status.FAILED, True
                     chain.teacher_top_ids, chain.teacher_top_log_probs, chain.teacher_extra_log_probs = EMPTY_ROWS
@@ -56,7 +64,7 @@ async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: 
 
 
 async def _score_chain(args: Namespace, sample: Sample) -> bool:
-    """Sets the sample's teacher rows in loss-mask order; False if the teacher rejects a call as too long."""
+    """Sets the sample's teacher rows in loss-mask order; False if the teacher rejects a call with a 4xx."""
     prompt_length = len(sample.tokens) - sample.response_length
     targets = [prompt_length + j for j, mask in enumerate(sample.loss_mask) if mask]
     calls = sample.metadata["opd_calls"]
@@ -78,7 +86,7 @@ async def _score_call(
     args: Namespace, sample: Sample, call_index: int, start: int, end: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     """The teacher rows of the targets ``tokens[start:end]``: Top-512 IDs and logprobs, special and tail logprobs;
-    None if the teacher rejects the call as longer than its context."""
+    None if the teacher rejects the call with a 4xx."""
     attempt = sample.lineage.source_sample_index
     tokens = sample.tokens[:end]
     payload = {
@@ -94,24 +102,42 @@ async def _score_call(
         # one prefix cache namespace per attempt
         "cache_salt": str(attempt),
     }
-    t_send = time.time()
     timeout = aiohttp.ClientTimeout(total=args.sglang_router_request_timeout_secs)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(
-            _teacher_url_for_sample(args, sample),
-            data=orjson.dumps(payload),
-            headers={"Content-Type": "application/json"},
-        ) as response:
-            t_headers = time.time()
-            body = await response.read()
-            t_done = time.time()
-            if response.status == 400 and any(rejection in body for rejection in LENGTH_REJECTIONS):
-                logger.warning(
-                    "opd_teacher_length_rejection %s",
-                    json.dumps({"sample_index": attempt, "call_index": call_index, "tokens": end}),
-                )
-                return None
-            response.raise_for_status()
+
+    async def request(_try: int) -> tuple[aiohttp.ClientResponse, bytes, float, float, float]:
+        t_send = time.time()
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.post(
+                _teacher_url_for_sample(args, sample),
+                data=orjson.dumps(payload),
+                headers={"Content-Type": "application/json"},
+            ) as response:
+                t_headers = time.time()
+                body = await response.read()
+                # a 5xx is retried, a 4xx is the request's own
+                if response.status >= 500:
+                    response.raise_for_status()
+                return response, body, t_send, t_headers, time.time()
+
+    response, body, t_send, t_headers, t_done = await retry(request, max_attempts=TEACHER_TRIES)
+    if response.status >= 400:
+        logger.warning(
+            "opd_teacher_rejection %s",
+            json.dumps(
+                {
+                    "sample_index": attempt,
+                    "family": sample.metadata.get("family"),
+                    "call_index": call_index,
+                    "status": response.status,
+                    "reason": response.reason,
+                    "tokens": end,
+                    "response_bytes": len(body),
+                    "t_send": t_send,
+                    "t_done": t_done,
+                }
+            ),
+        )
+        return None
 
     meta = orjson.loads(body)["meta_info"]
     first, *labels = meta["input_token_logprobs"]
@@ -137,7 +163,8 @@ async def _score_call(
         + (np.exp(extra_logprobs[:, :-1].astype(np.float64)) * outside_top).sum(axis=1)
         + np.exp(extra_logprobs[:, -1].astype(np.float64))
     )
-    if (error := float(np.abs(mass - 1).max())) > 1e-5:
+    # written so that a NaN anywhere in a row fails it as well
+    if not (error := float(np.abs(mass - 1).max())) <= 1e-5:
         raise ValueError(f"attempt {attempt} call {call_index}: teacher rows miss probability mass ({error})")
 
     logger.info(

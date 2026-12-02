@@ -532,7 +532,7 @@ def sparse_reverse_kl_loss_function(
     KL against its teacher row in place of the logits; the loss is their sum, which ``loss_function`` divides by the
     step's target count."""
     loss = logits.sum()
-    return loss, {"sparse_reverse_kl": loss.clone().detach()}
+    return loss, {"sparse_reverse_kl": loss.detach()}
 
 
 def get_loss_function(args: Namespace, loss_fn: str | None = None) -> LossFunction:

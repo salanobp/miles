@@ -151,9 +151,11 @@ def compute_advantages_and_returns(
     rollout_data["returns"] = returns
 
 
-def count_loss_tokens(loss_masks: list[torch.Tensor]) -> torch.Tensor:
-    """The per-token loss normalizer: supervised tokens, with a fully masked sample counting as one."""
-    return sum(torch.clamp_min(loss_mask.sum(), 1) for loss_mask in loss_masks)
+def count_loss_tokens(args: Namespace, loss_masks: list[torch.Tensor]) -> torch.Tensor:
+    """The per-token loss normalizer: supervised tokens, with a fully masked sample counting as one; the sparse
+    reverse KL counts its real targets only."""
+    empty_sample = 0 if args.loss_type == "sparse_reverse_kl" else 1
+    return sum(torch.clamp_min(loss_mask.sum(), empty_sample) for loss_mask in loss_masks)
 
 
 def loss_function(
@@ -195,7 +197,7 @@ def loss_function(
           Tinker losses may also return "per_datum" outputs.
     """
     parallel_state = get_parallel_state()
-    num_tokens = count_loss_tokens(batch["loss_masks"])
+    num_tokens = count_loss_tokens(args, batch["loss_masks"])
     num_samples = len(batch["response_lengths"])
 
     # built on first use: a loss on padded rows reduces with its own row divisors and never needs it

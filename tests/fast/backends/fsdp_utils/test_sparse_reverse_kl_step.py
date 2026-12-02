@@ -1,9 +1,10 @@
 """``--loss-type sparse_reverse_kl`` on CPU along its production path.
 
-A sample's teacher rows travel through the rollout conversion, the DP split, Ray's serialization and the trainer's
-batch to the FSDP actor's forward, which returns each target row's reverse KL from a blockwise projection of only the
-hidden rows that predict a target. The step averages over every target of every rank and micro-batch. The teacher
-scorer decodes the wire format of a local stand-in for the patched SGLang and logs one KPI line per request.
+A sample's teacher rows travel through the rollout conversion, the DP split, a pickle round trip standing in for
+ray.put/get and the trainer's batch to the FSDP actor's forward, which returns each target row's reverse KL from a
+blockwise projection of only the hidden rows that predict a target. The step averages over every target of every rank
+and micro-batch. The teacher scorer decodes the wire format of a local stand-in for the patched SGLang, logs one KPI
+line per answered request and one per 4xx, which fails its attempt.
 """
 
 import asyncio
@@ -14,8 +15,10 @@ import logging
 import pickle
 from argparse import Namespace
 
+import aiohttp
 import numpy as np
 import orjson
+import pytest
 import torch
 from aiohttp import web
 from tests.fast.backends.training_utils.loss.test_sparse_reverse_kl import _reference_kl, _teacher_rows
@@ -33,6 +36,7 @@ from miles.backends.fsdp_utils.adaptations.specs import resolve_arch_adapter
 from miles.backends.training_utils import parallel as parallel_module
 from miles.backends.training_utils.data import rollout as data_module
 from miles.backends.training_utils.loss.hub import sparse_reverse_kl
+from miles.backends.training_utils.metrics import log_utils
 from miles.backends.training_utils.parallel import GroupInfo, ParallelState
 from miles.backends.training_utils.torch_native import actor as torch_native_actor
 from miles.ray.rollout.train_data_conversion import (
@@ -104,8 +108,9 @@ def _on_rank(monkeypatch, rank: int, dp_size: int) -> None:
 
 
 def _rollout_data_per_rank(samples: list[Sample], dp_size: int, trainer_args) -> list[dict]:
-    """Each DP rank's rollout data: the production conversion and DP split, Ray's pickling of each shard, and the
-    trainer's preparation of it."""
+    """Each DP rank's rollout data: the production conversion and DP split, a pickle round trip of each shard standing
+    in for ray.put/get (the real transfer and its object sizes belong to the integration run), and the trainer's
+    preparation of it."""
     args = make_args(n_samples_per_prompt=1, balance_data=False, rewards_normalization=False)
     train_data = convert_samples_to_train_data(
         args,
@@ -227,16 +232,17 @@ def test_the_forward_scores_only_target_rows_against_a_float64_reference(monkeyp
 
 def test_the_step_averages_over_every_target_of_every_rank_and_micro_batch(monkeypatch):
     """Two ranks with unequal target counts, one micro-batch without any target: the DP-averaged gradient and the
-    logged KL of the step are those of the summed reverse KL of every target over the step's DP-total count; a real
-    optimizer step then changes the student."""
+    logged KL of the step are those of the summed reverse KL of every target over the step's DP-total target count; a
+    real optimizer step then changes the student."""
     samples, _ = _samples()
-    # the DP-total count: the targets, and one for the removed sample's empty mask
-    step_tokens = sum(sum(mask) for i, (_, mask) in enumerate(SPECS) if i != REMOVED) + 1
+    # the DP-total count: the real targets only
+    step_tokens = sum(sum(mask) for i, (_, mask) in enumerate(SPECS) if i != REMOVED)
+    assert step_tokens == 7 + 5
     trainer_args = _trainer_args(micro_batch_size=1)
     model = _model(torch.float32)
     params = list(model.parameters())
     actor = _actor(model, trainer_args)
-    rank_counts, rank_gradients, logged_kl = [], [], []
+    rank_counts, rank_gradients, rank_logs = [], [], []
 
     def all_reduce(counts, group):
         rank_counts.append(counts.tolist())
@@ -250,14 +256,14 @@ def test_the_step_averages_over_every_target_of_every_rank_and_micro_batch(monke
 
         def finish_step(step_id, losses_reduced):
             rank_gradients.append([p.grad.clone() for p in params])
-            logged_kl.extend(log["values"][1].item() for log in losses_reduced)
+            rank_logs.extend(losses_reduced)
 
         runner = actor._step_runner()
         data_iterator, num_microbatches = actor._score_rollout(runner, rollout_data)
         assert num_microbatches == [2]
         actor._forward_backward_steps(runner, data_iterator, num_microbatches, finish_step=finish_step)
-    # each rank counted its own targets, and the removed sample's empty mask once
-    assert rank_counts == [[7 + 1], [4 + 1]] and sum(c for [c] in rank_counts) == step_tokens
+    # each rank counted its own targets: samples 0 and 2 (removed), samples 1 and 3
+    assert rank_counts == [[7], [5]]
     # FSDP's gradient reduction averages over the DP ranks
     gradient = torch.cat([(sum(grads) / 2).flatten() for grads in zip(*rank_gradients, strict=True)])
 
@@ -275,7 +281,12 @@ def test_the_step_averages_over_every_target_of_every_rank_and_micro_batch(monke
 
     assert reference.norm() > 0
     assert ((gradient - reference).norm() / reference.norm()).item() <= 1e-4
-    assert abs(sum(logged_kl) - kl.item()) / step_tokens <= 2e-5
+    # the logging path: every micro-batch's count, summed over both ranks as the DP all-reduce does, is the target
+    # count, and the logged KL is the mean over the targets
+    assert sum(log["values"][0].item() for log in rank_logs) == step_tokens
+    monkeypatch.setattr(log_utils.MultiPGUtil, "all_reduce", lambda values, groups, op: None)
+    logged = log_utils.aggregate_train_losses(rank_logs)
+    assert abs(logged["sparse_reverse_kl"] - kl.item() / step_tokens) <= 2e-6
 
     before = [p.detach().clone() for p in params]
     for p, grad in zip(params, gradient.split([p.numel() for p in params]), strict=True):
@@ -284,10 +295,36 @@ def test_the_step_averages_over_every_target_of_every_rank_and_micro_batch(monke
     assert any(not torch.equal(p, old) for p, old in zip(params, before, strict=True))
 
 
+def test_a_step_without_any_target_on_any_rank_is_skipped(monkeypatch):
+    """A step whose samples were all removed has no target on any rank: it runs no forward, no backward and no
+    optimizer step, and the rollout's next step trains on its own samples."""
+    samples, _ = _samples()
+    for sample in samples[:2]:
+        sample.remove_sample = True
+    trainer_args = _trainer_args(micro_batch_size=1, global_batch_size=2)
+    actor = _actor(_model(torch.float32), trainer_args)
+    _on_rank(monkeypatch, rank=0, dp_size=1)
+    monkeypatch.setattr(torch_native_actor.dist, "get_rank", lambda: 0)
+    monkeypatch.setattr(torch_native_actor.dist, "all_reduce", lambda counts, group: None)
+    [rollout_data] = _rollout_data_per_rank(samples, 1, trainer_args)
+    steps = []
+
+    runner = actor._step_runner()
+    data_iterator, num_microbatches = actor._score_rollout(runner, rollout_data)
+    assert num_microbatches == [2, 2]
+    actor._forward_backward_steps(
+        runner, data_iterator, num_microbatches, finish_step=lambda step_id, logs: steps.append((step_id, logs))
+    )
+    # step 0 holds the removed samples 0 and 1; step 1 the removed sample 2 and sample 3 with its single target
+    [(step_id, logs)] = steps
+    assert step_id == 1
+    values = torch.stack([log["values"] for log in logs])
+    assert values[:, 0].sum().item() == 1 and values.isfinite().all()
+
+
 # ----------------------------- teacher scorer -----------------------------
 
 ATTEMPT = 7
-LENGTH_REJECTION = "The input (131072 tokens) is longer than the model's context length (131072 tokens)."
 
 
 def _wire_response(request: dict, teacher_by_position: dict[int, torch.Tensor], request_id: str) -> dict:
@@ -312,16 +349,30 @@ def _wire_response(request: dict, teacher_by_position: dict[int, torch.Tensor], 
     }
 
 
-def _score(chains: list[Sample], teacher_by_position: dict[int, torch.Tensor], reject_end: int | None = None):
-    """``reward_func`` on one attempt's chains against a local stand-in teacher; the requests it received."""
-    requests = []
+def _score(
+    chains: list[Sample],
+    teacher_by_position: dict[int, torch.Tensor],
+    statuses: dict[int, list[int]] | None = None,
+    nan_end: int | None = None,
+):
+    """``reward_func`` on one attempt's chains against a local stand-in teacher; the requests it received. A request of
+    ``end`` input tokens is answered with the next status left in ``statuses[end]``, and ``nan_end``'s answer carries a
+    NaN Top-512 logprob."""
+    requests, statuses = [], statuses or {}
 
     async def generate(http_request):
         request = orjson.loads(await http_request.read())
         requests.append(request)
-        if len(request["input_ids"]) == reject_end:
-            return web.json_response({"error": {"message": LENGTH_REJECTION}}, status=400)
-        return web.json_response(_wire_response(request, teacher_by_position, f"req-{len(requests)}"))
+        end = len(request["input_ids"])
+        if statuses.get(end):
+            return web.json_response({"error": {"message": "stand-in"}}, status=statuses[end].pop(0))
+        answer = _wire_response(request, teacher_by_position, f"req-{len(requests)}")
+        if end == nan_end:
+            meta = answer["meta_info"]
+            values = np.frombuffer(base64.b64decode(meta["input_top_logprobs_val_flat_b64"]), "<f4").copy()
+            values[1] = np.nan
+            meta["input_top_logprobs_val_flat_b64"] = base64.b64encode(values.tobytes()).decode()
+        return web.json_response(answer)
 
     async def run():
         app = web.Application(client_max_size=2**30)
@@ -335,6 +386,7 @@ def _score(chains: list[Sample], teacher_by_position: dict[int, torch.Tensor], r
             rm_url=f"http://127.0.0.1:{port}/generate",
             opd_teacher_urls=None,
             opd_teacher_key="opd_teacher",
+            opd_teacher_concurrency=8,
             sglang_router_request_timeout_secs=60,
         )
         try:
@@ -410,12 +462,41 @@ def test_the_scorer_decodes_each_calls_rows_in_mask_order_and_logs_one_line_per_
     assert all(line["t_send"] <= line["t_headers"] <= line["t_done"] <= line["t_parsed"] for line in lines)
 
 
-def test_a_teacher_length_rejection_fails_the_whole_attempt():
+def test_a_teacher_4xx_fails_the_whole_attempt_and_a_5xx_is_retried(caplog):
     chains, teacher_by_position = _attempt()
-    # the first chain is scored in full before the second chain's call is rejected
-    rewards, requests = _score(chains, teacher_by_position, reject_end=9)
+    # the first chain's second call meets a 503 and is sent again; the second chain's call is rejected
+    with caplog.at_level(logging.INFO, logger=opd_sparse_teacher.__name__):
+        rewards, requests = _score(chains, teacher_by_position, statuses={14: [503], 9: [400]})
 
-    assert rewards == [0.0, 0.0] and len(requests) == 3
+    assert rewards == [0.0, 0.0] and [len(r["input_ids"]) for r in requests] == [8, 14, 14, 9]
     for chain in chains:
         assert chain.status == Sample.Status.FAILED and chain.remove_sample
         assert chain.teacher_top_ids.shape == (0, 512) and chain.teacher_extra_log_probs.shape == (0, 34)
+    [line] = [
+        json.loads(r.getMessage().split(" ", 1)[1])
+        for r in caplog.records
+        if r.getMessage().startswith("opd_teacher_rejection ")
+    ]
+    assert {key: line[key] for key in ("sample_index", "family", "call_index", "status", "reason", "tokens")} == {
+        "sample_index": ATTEMPT,
+        "family": "r2e_gym",
+        "call_index": 3,
+        "status": 400,
+        "reason": "Bad Request",
+        "tokens": 9,
+    }
+    assert line["response_bytes"] > 0 and line["t_send"] <= line["t_done"]
+
+
+def test_a_5xx_left_after_every_try_fails_the_rollout(monkeypatch):
+    monkeypatch.setattr(opd_sparse_teacher, "TEACHER_TRIES", 2)
+    chains, teacher_by_position = _attempt()
+    with pytest.raises(aiohttp.ClientResponseError) as error:
+        _score(chains, teacher_by_position, statuses={8: [503, 503]})
+    assert error.value.status == 503
+
+
+def test_a_teacher_row_with_a_nan_never_reaches_the_trainer():
+    chains, teacher_by_position = _attempt()
+    with pytest.raises(ValueError, match="probability mass"):
+        _score(chains, teacher_by_position, nan_end=8)
