@@ -576,7 +576,8 @@ def train_updates(processes):
     for event in (e for proc in processes for e in proc["train_tokens_done"]):
         known.setdefault(event["rollout_id"], 0)
         closed.setdefault(event["rollout_id"], set()).add(event["rank"])
-        world[event["rollout_id"]] = max(world.get(event["rollout_id"], 0), event["world"])
+        # closing lines written before the world size was recorded leave the rollout unknown
+        world[event["rollout_id"]] = max(world.get(event["rollout_id"], 0), event.get("world") or 0)
         if seen.get((event["rollout_id"], event["rank"]), 0) != event["rows"]:
             short.add(event["rollout_id"])
     trainers = [proc for proc in processes if proc["role"] == "train"]
@@ -584,7 +585,7 @@ def train_updates(processes):
     tokens = {
         r: n
         for r, n in known.items()
-        if not lossy and r in world and r not in short and closed[r] >= set(range(world[r]))
+        if not lossy and world.get(r) and r not in short and closed[r] >= set(range(world[r]))
     }
     partial = {r: n for r, n in known.items() if r not in tokens}
     return updates, done, tokens, partial, lossy
@@ -1213,8 +1214,8 @@ def main():
         "window_unix": [lo, hi],
         "window_seconds": hi - lo,
         "last_observation_unix": last,
-        "rollout_cycles_done": len(cycles_done),
-        "rollout_cycles_per_hour": len(cycles_done) * 3600 / (hi - lo),
+        "rollout_cycles_done": None if lossy else len(cycles_done),
+        "rollout_cycles_per_hour": None if lossy else len(cycles_done) * 3600 / (hi - lo),
         "optimizer_steps": None if lossy else len(optimizer_steps),
         "throughput": throughput(updates, done, rollout_tokens, partial_tokens, lossy, len(visible), lo, hi, ka),
         "native_outcomes": native_outcomes(timings, lo, hi, len(visible)),
@@ -1254,11 +1255,12 @@ def main():
     lines = [
         f"# OPD-KPIs · {args.kpi.parent.name}",
         f"Fenster {datetime.fromtimestamp(lo):%F %T} bis {datetime.fromtimestamp(hi):%T} ({hi - lo:.0f} s). "
-        f"Abgeschlossene Rollout-Zyklen {len(cycles_done)} ({result['rollout_cycles_per_hour']:.1f}/h), "
         + (
-            "Optimizer-Schritte unbekannt (Datei von Trainer-Rang 0 fehlt oder Trainerzeilen verworfen), "
+            "Abgeschlossene Rollout-Zyklen und Optimizer-Schritte unbekannt (Datei von Trainer-Rang 0 fehlt oder "
+            "Trainerzeilen verworfen), "
             if lossy
-            else f"Optimizer-Schritte {len(optimizer_steps)} ({result['optimizer_steps_per_hour']:.1f}/h), "
+            else f"Abgeschlossene Rollout-Zyklen {len(cycles_done)} ({result['rollout_cycles_per_hour']:.1f}/h), "
+            f"Optimizer-Schritte {len(optimizer_steps)} ({result['optimizer_steps_per_hour']:.1f}/h), "
         )
         + f"Zyklusdauer Median {fmt(result['cycle_seconds']['median'], '.1f')} s.",
         "",
