@@ -494,7 +494,10 @@ def worker_timing(timings, patterns, lo, hi, last, ka):
         "status": "INSTRUMENTED",
         "attempt_files": files,
         "exclusive_seconds": phases,
-        "share_of_spanned_seconds": {k: v / total for k, v in sorted(phases.items(), key=lambda kv: -kv[1])},
+        # a window without exclusive worker seconds has no shares; the stocks still count
+        "share_of_spanned_seconds": (
+            {k: v / total for k, v in sorted(phases.items(), key=lambda kv: -kv[1])} if total else {}
+        ),
         "stocks": {label: sampled(spans[name], lo, hi, ka) for name, label in WORKER_SPANS.items()},
         "busy_attempt_processes": sampled(workers, lo, hi, ka),
         "capacity": "NICHT ERFASST: der Adapter meldet weder Worker- noch Verifier-Poolgröße",
@@ -723,13 +726,13 @@ def rejection_kpis(calls, rejections, settled, lo, hi):
     return out
 
 
-def horizon_kpis(processes, calls, rejections, requests, done, complete, exact, segment, lo, hi, ka):
+def horizon_kpis(processes, calls, rejections, requests, done, complete, lossy, segment, lo, hi, ka):
     """Observed horizons per family: real calls by the segment count of their active prefix, trained target tokens
     by prediction segment (target p sees p tokens, its predictor is p - 1, segment (p - 1) // S; p absolute in the
     trained chain, prompt and tool results included), dated at their rollout's update completion, and the full chain
     lengths. Several chains of one attempt (a broken prefix) are counted, never added up into one length. The family
-    map keeps every teacher line; scored calls leave out attempts a teacher rejection dropped. 'exact' says whether
-    the primary trained count of the window is known (no dropped lines, every rollout completed in it complete)."""
+    map keeps every teacher line; scored calls leave out attempts a teacher rejection dropped. 'lossy' (dropped
+    trainer lines or no metrics rank) makes the primary count and the dating of rollouts by their last step unknown."""
     family = {c["sample_index"]: c["family"] for c in [*calls, *rejections] if c.get("family")}
     dropped = {r["sample_index"] for r in rejections}
     out = {"S": segment}
@@ -782,12 +785,17 @@ def horizon_kpis(processes, calls, rejections, requests, done, complete, exact, 
             for f in sorted({family.get(s, "?") for s in dropped})
         }
 
+    exact = not lossy and all(r in complete for r, t in done.items() if lo <= t < hi)
     out["trained_target_tokens_of_dropped_attempts"] = (
         None
         if dropped and (not exact or any(e["targets"] and e["sample_index"] not in family for e in consumed))
         else dropped_targets(consumed)
     )
-    out["trained_target_tokens_of_dropped_attempts_at_least"] = dropped_targets(observed)
+    # a lost step line may date a rollout before its real last update: no window bound then, only the whole data's
+    out["trained_target_tokens_of_dropped_attempts_at_least"] = None if lossy else dropped_targets(observed)
+    out["trained_target_tokens_of_dropped_attempts_whole_data_at_least"] = dropped_targets(
+        [e for p in processes for e in p["train_tokens"]]
+    )
     out["rollouts_left_out_incomplete"] = sorted(
         {e["rollout_id"] for p in processes for e in p["train_tokens"] if e["rollout_id"] not in complete}
     )
@@ -966,7 +974,10 @@ def bottlenecks(result):
     if workers.get("status") == "INSTRUMENTED":
         flags.append(
             "Worker-Phasen (Anteil gespannter Versuchszeit): "
-            + ", ".join(f"{k} {v:.0%}" for k, v in list(workers["share_of_spanned_seconds"].items())[:4])
+            + (
+                ", ".join(f"{k} {v:.0%}" for k, v in list(workers["share_of_spanned_seconds"].items())[:4])
+                or "kein Worker-Zeitanteil im Fenster"
+            )
         )
         flags.append(
             "Worker-Bestände (Mittel): "
@@ -987,15 +998,24 @@ def bottlenecks(result):
                 flags.append(
                     f"{'WARNSIGNAL ' if chain['over_S'] else ''}Horizont {f}: belegt 0 trainierte Ziele jenseits von S, "
                     f"Segmente ab 1 nicht abgedeckt ({chain['over_S']} / {chain['chains']} Ketten länger als S)"
+                    + (
+                        f"; gilt nur für vollständige Rollouts, ausgelassen {horizon['rollouts_left_out_incomplete']}"
+                        if horizon["rollouts_left_out_incomplete"]
+                        else ""
+                    )
                 )
-    lost, least = (
-        horizon[k]
-        for k in ("trained_target_tokens_of_dropped_attempts", "trained_target_tokens_of_dropped_attempts_at_least")
+    lost, least, whole = (
+        horizon[f"trained_target_tokens_of_dropped_attempts{k}"] for k in ("", "_at_least", "_whole_data_at_least")
     )
-    if any(least.values()):
+    if any(whole.values()):
+        window = (
+            lost
+            if lost is not None
+            else "zeitlich nicht belegt (Schrittzeilen verworfen)" if least is None else f"mindestens {least}"
+        )
         flags.append(
-            f"WIDERSPRUCH zum 4xx-Vertrag: mindestens {least} trainierte Ziel-Tokens verworfener Versuche (Soll 0)"
-            + (", Gesamtwert unbekannt" if lost is None else "")
+            f"WIDERSPRUCH zum 4xx-Vertrag (Soll 0): trainierte Ziel-Tokens verworfener Versuche in allen Daten "
+            f"mindestens {whole}, im Fenster {window}"
         )
     elif lost is None:
         flags.append(
@@ -1369,7 +1389,7 @@ def main():
             requests,
             done,
             rollout_tokens,
-            not lossy and all(r in rollout_tokens for r, t in done.items() if lo <= t < hi),
+            lossy,
             args.segment_length,
             lo,
             hi,
