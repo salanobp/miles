@@ -696,13 +696,16 @@ def end_state_kpis(packs, dropped, attempts, processes, complete, lo, hi):
     with complete rows prove trained targets or a 0, without them it stays open. The timeout share over the terminal
     attempts with a known end state, not admitted ones included, is a load signal (a configuration that times out
     more looks faster than it is); attempts still open at the window end come from the lifecycle, unknown without any
-    lifecycle record. Several --log files must be disjoint sources: an identical line in two files counts twice."""
+    lifecycle record and only preliminary once the rollout manager dropped observer lines (a lost start or end shifts
+    the count). Several --log files must be disjoint sources: an identical line in two files counts twice."""
     fields = {"end_state", "trained", "generated_tokens", "observed"}
     window = [p for p in packs if lo <= p["t"] < hi]
     current = [p for p in window if fields <= p.keys()]
+    lost = sum(p["dropped"] for p in processes if p["role"] == "rollout_manager")
+    open_ = sum(a["start"] < hi and (a["censored"] or a["end"] >= hi) for a in attempts) if attempts else None
     out = {
         "attempts_open_at_window_end": (
-            sum(a["start"] < hi and (a["censored"] or a["end"] >= hi) for a in attempts) if attempts else None
+            f"{open_} (vorläufig: Rollout-Manager verwarf {lost} Observer-Zeilen)" if lost and attempts else open_
         ),
         "attempts_without_end_state_fields": len(window) - len(current),
     }
@@ -1656,7 +1659,7 @@ def main():
     lines += ["", "## Präfixpackung je Familie", json.dumps(result["prefix_packing"], ensure_ascii=False)]
     lines += [
         "",
-        "## Endzustände je Familie (trainiert / verworfen)",
+        "## Endzustände je Familie (Zulassung / belegte Trainingsbeteiligung)",
         json.dumps(result["end_states"], ensure_ascii=False),
     ]
     lines += ["", "## Lehrerablehnungen je Familie", json.dumps(result["teacher_rejections"], ensure_ascii=False)]
