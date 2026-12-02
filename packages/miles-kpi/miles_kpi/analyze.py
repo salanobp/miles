@@ -384,7 +384,8 @@ def teacher_kpis(calls, by_id, checked, lo, hi, ka):
     # In an attempt whose own opd_attempt_pack line shows no prefix mismatch each request re-sends the previous one's
     # whole input, so the part the cache lacked was recomputed; without any pack line that length is only an upper
     # bound. Pairs come from the client's call list: a pair without both server records or without cached_tokens is
-    # uncovered, never a miss.
+    # uncovered, never a miss. Only neighbor calls (i, i + 1) are compared (AP-4 review R1), so a pair across an
+    # unobserved native call is no pair, like one of a mismatched attempt.
     attempts, reusable, hit, pairs, covered, unchecked = {}, 0, 0, 0, 0, 0
     for c in calls:
         if c.get("sample_index") is not None:
@@ -396,6 +397,11 @@ def teacher_kpis(calls, by_id, checked, lo, hi, ka):
         chain.sort(key=lambda c: c["t_send"])
         for prev, call in zip(chain, chain[1:], strict=False):
             if not lo <= call["t_done"] < hi:
+                continue
+            if (
+                None not in (prev.get("call_index"), call.get("call_index"))
+                and call["call_index"] > prev["call_index"] + 1
+            ):
                 continue
             pairs += 1
             before, now = by_id.get(prev.get("request_id")), by_id.get(call.get("request_id"))
@@ -448,7 +454,7 @@ def teacher_kpis(calls, by_id, checked, lo, hi, ka):
         },
         "prefix_reuse": {
             "basis": (
-                "Versuche mit eigener Packzeile ohne Präfixabweichung (opd_attempt_pack)"
+                "Versuche mit eigener Packzeile ohne Präfixabweichung (opd_attempt_pack), Paare nur benachbarter Calls"
                 if checked is not None
                 else "Obergrenze: Präfixgleichheit unbelegt"
             ),
@@ -749,8 +755,9 @@ def micro_batch_kpis(processes, finished, updates, done, complete, lossy, lo, hi
 
 
 def pack_kpis(packs, calls, dropped, lo, hi):
-    """The adapter's prefix check per attempt (one 'opd_attempt_pack' line, before any filtering): an attempt with n
-    successful calls has max(n - 1, 0) checked transitions; each mismatch starts a new chain at the actual prompt.
+    """The adapter's prefix check per attempt (one 'opd_attempt_pack' line, before any filtering): the checked
+    transitions are the neighbor calls (i, i + 1) with complete native IDs on both sides (AP-4 review R1), n - 1 only
+    for n consecutively observed calls; each mismatch starts a new chain at the actual prompt.
     Coverage, for the attempts packed in the window that the population rule admits ('trained'; the others never
     reach the teacher, a line without the field is counted apart) and no teacher rejection dropped (not the calls
     ending in the window of the horizon histogram): of their native calls ('calls', those without generated IDs
