@@ -723,12 +723,13 @@ def rejection_kpis(calls, rejections, settled, lo, hi):
     return out
 
 
-def horizon_kpis(processes, calls, rejections, requests, done, complete, segment, lo, hi, ka):
+def horizon_kpis(processes, calls, rejections, requests, done, complete, exact, segment, lo, hi, ka):
     """Observed horizons per family: real calls by the segment count of their active prefix, trained target tokens
     by prediction segment (target p sees p tokens, its predictor is p - 1, segment (p - 1) // S; p absolute in the
     trained chain, prompt and tool results included), dated at their rollout's update completion, and the full chain
     lengths. Several chains of one attempt (a broken prefix) are counted, never added up into one length. The family
-    map keeps every teacher line; scored calls leave out attempts a teacher rejection dropped."""
+    map keeps every teacher line; scored calls leave out attempts a teacher rejection dropped. 'exact' says whether
+    the primary trained count of the window is known (no dropped lines, every rollout completed in it complete)."""
     family = {c["sample_index"]: c["family"] for c in [*calls, *rejections] if c.get("family")}
     dropped = {r["sample_index"] for r in rejections}
     out = {"S": segment}
@@ -754,13 +755,9 @@ def horizon_kpis(processes, calls, rejections, requests, done, complete, segment
                 counts[segments(r["prompt_tokens"])] = counts.get(segments(r["prompt_tokens"]), 0) + 1
         out[f"server_requests_by_prompt_segments {name}"] = dict(sorted(counts.items()))
     trained = {}
+    observed = [e for p in processes for e in p["train_tokens"] if lo <= done.get(e["rollout_id"], hi) < hi]
     # only rollouts with complete consumer rows; the others are listed, never counted partly
-    consumed = [
-        e
-        for p in processes
-        for e in p["train_tokens"]
-        if e["rollout_id"] in complete and lo <= done.get(e["rollout_id"], hi) < hi
-    ]
+    consumed = [e for e in observed if e["rollout_id"] in complete]
     for event in consumed:
         counts = trained.setdefault(family.get(event["sample_index"], "?"), {})
         for start, stop in event["targets"]:
@@ -770,21 +767,27 @@ def horizon_kpis(processes, calls, rejections, requests, done, complete, segment
     out["trained_target_tokens_by_prediction_segment"] = {
         f: dict(sorted(c.items())) for f, c in sorted(trained.items())
     } or "NICHT ERFASST (kein vollständiger Rollout mit Update-Abschluss im Fenster)"
+
     # a dropped attempt trains with an all-zero mask: its trained targets should be 0, counted apart and never
-    # subtracted; unknown once a consumed row with targets has no teacher line to join its sample_index to
-    out["trained_target_tokens_of_dropped_attempts"] = (
-        None
-        if dropped and any(e["targets"] and e["sample_index"] not in family for e in consumed)
-        else {
+    # subtracted. Every observed row of a dropped attempt is a sure lower bound; the exact value is unknown when the
+    # primary count is, or once a consumed row with targets has no teacher line to join its sample_index to.
+    def dropped_targets(rows):
+        return {
             f: sum(
                 b - a
-                for e in consumed
+                for e in rows
                 if e["sample_index"] in dropped and family.get(e["sample_index"], "?") == f
                 for a, b in e["targets"]
             )
             for f in sorted({family.get(s, "?") for s in dropped})
         }
+
+    out["trained_target_tokens_of_dropped_attempts"] = (
+        None
+        if dropped and (not exact or any(e["targets"] and e["sample_index"] not in family for e in consumed))
+        else dropped_targets(consumed)
     )
+    out["trained_target_tokens_of_dropped_attempts_at_least"] = dropped_targets(observed)
     out["rollouts_left_out_incomplete"] = sorted(
         {e["rollout_id"] for p in processes for e in p["train_tokens"] if e["rollout_id"] not in complete}
     )
@@ -977,11 +980,6 @@ def bottlenecks(result):
             f"Trainierte Ziel-Tokens je Vorhersagesegment (S={horizon['S']}): "
             + "; ".join(f"{f}: {c}" for f, c in trained.items())
         )
-    lost = horizon["trained_target_tokens_of_dropped_attempts"]
-    if lost is None:
-        flags.append("Trainierte Ziel-Tokens verworfener Versuche unbekannt (Trainerzeile ohne Lehrerzeile)")
-    elif any(lost.values()):
-        flags.append(f"WIDERSPRUCH zum 4xx-Vertrag: trainierte Ziel-Tokens verworfener Versuche {lost} (Soll 0)")
         for f, chain in horizon["chains_by_family"].items():
             if f not in trained:
                 flags.append(f"Horizont {f}: trainierte Ziele unbekannt (kein train_tokens dieser Familie)")
@@ -990,6 +988,20 @@ def bottlenecks(result):
                     f"{'WARNSIGNAL ' if chain['over_S'] else ''}Horizont {f}: belegt 0 trainierte Ziele jenseits von S, "
                     f"Segmente ab 1 nicht abgedeckt ({chain['over_S']} / {chain['chains']} Ketten länger als S)"
                 )
+    lost, least = (
+        horizon[k]
+        for k in ("trained_target_tokens_of_dropped_attempts", "trained_target_tokens_of_dropped_attempts_at_least")
+    )
+    if any(least.values()):
+        flags.append(
+            f"WIDERSPRUCH zum 4xx-Vertrag: mindestens {least} trainierte Ziel-Tokens verworfener Versuche (Soll 0)"
+            + (", Gesamtwert unbekannt" if lost is None else "")
+        )
+    elif lost is None:
+        flags.append(
+            "Trainierte Ziel-Tokens verworfener Versuche unbekannt (Trainerdaten unvollständig oder Trainerzeile ohne "
+            "Lehrerzeile)"
+        )
     packing = result["prefix_packing"]
     if isinstance(packing, dict):
         flags.append(
@@ -1351,7 +1363,17 @@ def main():
         "teacher": teacher,
         "worker_timing": workers,
         "horizon": horizon_kpis(
-            processes, calls, rejections, requests, done, rollout_tokens, args.segment_length, lo, hi, ka
+            processes,
+            calls,
+            rejections,
+            requests,
+            done,
+            rollout_tokens,
+            not lossy and all(r in rollout_tokens for r, t in done.items() if lo <= t < hi),
+            args.segment_length,
+            lo,
+            hi,
+            ka,
         ),
         "prefix_packing": pack_kpis(packs, calls, dropped, lo, hi),
         "teacher_rejections": rejection_kpis(calls, rejections, settled, lo, hi),
