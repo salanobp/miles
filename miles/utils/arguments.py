@@ -2076,6 +2076,12 @@ def miles_validate_args(args):
         args.sglang_config is not None and args.prefill_num_servers is not None
     ), "sglang_config and prefill_num_servers are mutually exclusive. Use server_groups in the YAML config instead."
 
+    if args.loss_type == "sparse_reverse_kl":
+        assert args.train_backend == "fsdp" and args.calculate_per_token_loss, (
+            "--loss-type sparse_reverse_kl is computed in the FSDP actor's forward and averaged over the step's "
+            "target tokens: it needs --train-backend fsdp and --calculate-per-token-loss"
+        )
+
     if args.qkv_format == "bshd":
         assert args.train_backend == "megatron", "bshd format is only supported for megatron backend."
         assert (

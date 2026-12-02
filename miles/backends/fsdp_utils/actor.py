@@ -3,6 +3,7 @@ import os
 from contextlib import contextmanager, nullcontext
 from functools import partial
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -10,9 +11,14 @@ from miles.backends.fsdp_utils import checkpoint
 from miles.backends.fsdp_utils.adaptations import routing_replay
 from miles.backends.fsdp_utils.config import FsdpArgsNamespace
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
+from miles.backends.training_utils.loss.hub.sparse_reverse_kl import (
+    SPECIAL_IDS,
+    TOP_K,
+    blockwise_top512_special_tail_reverse_kl,
+)
 from miles.backends.training_utils.metrics import train_token_reporter
 from miles.backends.training_utils.parallel import get_parallel_state, set_parallel_state
-from miles.backends.training_utils.torch_native.actor import TorchNativeTrainRayActor
+from miles.backends.training_utils.torch_native.actor import TEACHER_ROW_KEYS, TorchNativeTrainRayActor
 from miles.backends.training_utils.torch_native.step_runner import LinearStepRunner, StepMetrics
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
@@ -363,7 +369,25 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         replaying = routing_replay_manager.stage == routing_replay.REPLAY_BACKWARD
         replay_stage = routing_replay.stage(routing_replay.REPLAY_FORWARD) if replaying else nullcontext()
         with replay_stage, precision_forward_context(self.precision_policy):
-            return self.model(**model_args).logits
+            if self.args.loss_type != "sparse_reverse_kl":
+                return self.model(**model_args).logits
+            # HF hands the output layer only the hidden rows that predict a target (row p - 1 predicts token p); for
+            # this forward it returns their reverse KL against the teacher rows, a block at a time, not their logits
+            rows = batch["input_loss_masks"][0].nonzero().squeeze(-1)
+            top_ids, top_logprobs, extra_logprobs = (
+                torch.from_numpy(np.concatenate(batch[key])).view(-1, width).to(rows.device)
+                for key, width in zip(TEACHER_ROW_KEYS, (TOP_K, TOP_K, len(SPECIAL_IDS) + 1), strict=True)
+            )
+            if top_ids.size(0) != rows.numel():
+                raise ValueError(f"{top_ids.size(0)} teacher rows for {rows.numel()} target tokens")
+            head = self.model.get_output_embeddings()
+            head.forward = lambda hidden: blockwise_top512_special_tail_reverse_kl(
+                hidden[0], head.weight, top_ids, top_logprobs, extra_logprobs
+            )
+            try:
+                return self.model(**model_args, logits_to_keep=rows - 1).logits
+            finally:
+                del head.forward
 
     def _zero_grad(self) -> None:
         self.optimizer.zero_grad(set_to_none=True)

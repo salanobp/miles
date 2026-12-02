@@ -359,7 +359,9 @@ class TestRolloutTimerNaming:
             asyncio.gather(executor.get(0, trainer_model_id="a"), executor.get(0, trainer_model_id="b")), timeout=5
         )
 
-        assert sorted(Timer().log_dict()) == ["a/rollout", "b/rollout"]
+        assert sorted(Timer().log_dict()) == [
+            f"{model}/{name}" for model in "ab" for name in ("rollout", "train_data_pack", "train_data_put")
+        ]
         assert sorted(logged) == ["a", "b"]
 
     async def test_a_single_policy_run_keeps_the_timer_and_metric_names_it_had(self, monkeypatch):
@@ -376,7 +378,7 @@ class TestRolloutTimerNaming:
 
         await executor.get(0)
 
-        assert list(Timer().log_dict()) == ["rollout"]
+        assert list(Timer().log_dict()) == ["rollout", "train_data_pack", "train_data_put"]
         assert logged == [None]
 
 

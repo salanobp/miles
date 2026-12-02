@@ -37,6 +37,9 @@ ROLLOUT_DATA_TENSOR_DTYPES = {
     "rollout_sampling_mask_offsets": "int64",
     "teacher_log_probs": "float32",
     "opd_reverse_kl": "float32",
+    "teacher_top_ids": "int32",
+    "teacher_top_log_probs": "float32",
+    "teacher_extra_log_probs": "float32",
     "rollout_routed_experts": "int32",
     "rollout_indexer_topk": "int32",
 }
@@ -226,6 +229,13 @@ def convert_samples_to_train_data(
 
     if samples[0].opd_reverse_kl is not None:
         train_data["opd_reverse_kl"] = [sample.opd_reverse_kl for sample in samples]
+
+    if samples[0].teacher_top_ids is not None:
+        # flat rows, one per loss-mask one: a removed sample's mask is all zeros, so it ships none
+        for key in ("teacher_top_ids", "teacher_top_log_probs", "teacher_extra_log_probs"):
+            train_data[key] = [
+                getattr(sample, key)[: 0 if sample.remove_sample else None].reshape(-1) for sample in samples
+            ]
 
     x = metadata.get("dynamic_global_batch_size")
     assert args.use_dynamic_global_batch_size == (x is not None)
@@ -533,6 +543,9 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
             "prompt",
             "teacher_log_probs",
             "opd_reverse_kl",
+            "teacher_top_ids",
+            "teacher_top_log_probs",
+            "teacher_extra_log_probs",
             "seq_witness_ids",
             "weight_versions",
             "adapter_slots",

@@ -7,6 +7,8 @@ from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, TypeVar
 
+from ray.experimental import get_local_object_locations
+
 from miles.ray.rollout.debug_data import (
     RolloutDataInjectionUtil,
     drop_conversations_not_dumped,
@@ -54,12 +56,14 @@ from miles.utils.http_utils import init_http_client
 from miles.utils.init_once import InitOnce, InitState, init_once
 from miles.utils.logging_utils import configure_logger
 from miles.utils.metric_checker import MetricChecker
+from miles.utils.metric_utils import compute_rollout_step, namespace_metrics
 from miles.utils.misc import call_agent_preflight_hook
 from miles.utils.output_store.config import connect_output_store, output_store_backend_config, sweep_output_store
 from miles.utils.output_store.dropped import store_refs_of, take_dropped_refs
 from miles.utils.output_store.plan import StorePlanError
 from miles.utils.simple_checkpointer import atomic_save_folder
 from miles.utils.timer import timer
+from miles.utils.tracking_utils import tracking
 from miles.utils.tracking_utils.tracking import init_tracking
 from miles.utils.weight_version import assert_samples_weight_version_sane, assert_weight_version_is_published
 from miles.utils.workers.rpc.common.metadata import DedicatedRpcLoopWorker
@@ -250,26 +254,47 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         # The dp schedule and a custom convert may leave rows out of the train data: collect from the samples.
         self._unreleased_store_refs[rollout_id] = store_refs_of(data) | take_dropped_refs()
 
+        # several policies may hand over at once, each under its own timer names
+        timer_prefix = "" if trainer_model_id is None else f"{trainer_model_id}/"
         with SampleOwnershipRecorder.suppress_drop_logging() if replay is not None else nullcontext():
-            train_data = convert_samples_to_train_data(
-                self.args,
-                data,
-                metadata=metadata,
-                custom_convert_samples_to_train_data_func=self.custom_convert_samples_to_train_data_func,
-                custom_reward_post_process_func=self.custom_reward_post_process_func,
-            )
+            with timer(f"{timer_prefix}train_data_pack"):
+                train_data = convert_samples_to_train_data(
+                    self.args,
+                    data,
+                    metadata=metadata,
+                    custom_convert_samples_to_train_data_func=self.custom_convert_samples_to_train_data_func,
+                    custom_reward_post_process_func=self.custom_reward_post_process_func,
+                )
+                if not self.args.delay_split_train_data_by_dp:
+                    shards = split_train_data_by_dp(
+                        self.args, train_data, self._train_parallel_configs_of_model_id[trainer_model_id]
+                    )
             sample_indices = train_data.get("sample_indices")
             store = object_store.get_instance()
             # Off the loop: the fully-async producer keeps generating on it.
-            if self.args.delay_split_train_data_by_dp:
-                data_ref = await asyncio.to_thread(store.put, value=train_data, value_spec=ROLLOUT_DATA_VALUE_SPEC)
-            else:
-                shards = split_train_data_by_dp(
-                    self.args, train_data, self._train_parallel_configs_of_model_id[trainer_model_id]
+            with timer(f"{timer_prefix}train_data_put"):
+                if self.args.delay_split_train_data_by_dp:
+                    data_ref = await asyncio.to_thread(store.put, value=train_data, value_spec=ROLLOUT_DATA_VALUE_SPEC)
+                else:
+                    data_ref = await asyncio.to_thread(
+                        lambda: [store.put(value=shard, value_spec=ROLLOUT_DATA_VALUE_SPEC) for shard in shards]
+                    )
+            if isinstance(store, object_store.RayObjectStore):
+                # the stored objects' sizes, from the owner's own Ray metadata: no extra get; a size Ray does not know
+                # leaves their sum unknown
+                refs = data_ref if isinstance(data_ref, list) else [data_ref]
+                locations = get_local_object_locations([ref.payload for ref in refs])
+                sizes = [locations.get(ref.payload, {}).get("object_size") for ref in refs]
+                metrics = {"rollout/train_data_objects": len(refs)}
+                if None not in sizes:
+                    metrics["rollout/train_data_object_bytes"] = sum(sizes)
+                log_dict, step_key = namespace_metrics(
+                    metrics,
+                    trainer_model_id=trainer_model_id,
+                    step_name="rollout/step",
+                    step=compute_rollout_step(self.args, rollout_id),
                 )
-                data_ref = await asyncio.to_thread(
-                    lambda: [store.put(value=shard, value_spec=ROLLOUT_DATA_VALUE_SPEC) for shard in shards]
-                )
+                tracking.log(self.args, log_dict, step_key=step_key)
             return RolloutDataPack(sample_indices=sample_indices, data_ref=data_ref)
 
     async def release(self, rollout_id: int) -> None:

@@ -61,6 +61,7 @@ FORWARD_ONLY_KEYS = [
     "max_seq_lens",
 ]
 ROLLOUT_TOPK_KEYS = ["rollout_topk_token_ids", "rollout_topk_lengths", "rollout_topk_log_probs"]
+TEACHER_ROW_KEYS = ["teacher_top_ids", "teacher_top_log_probs", "teacher_extra_log_probs"]
 TRAIN_KEYS = FORWARD_ONLY_KEYS + [
     "log_probs",
     "advantages",
@@ -68,6 +69,7 @@ TRAIN_KEYS = FORWARD_ONLY_KEYS + [
     "ref_log_probs",
     "rollout_log_probs",
     *ROLLOUT_TOPK_KEYS,
+    *TEACHER_ROW_KEYS,
 ]
 SAMPLING_MASK_KEYS = ["rollout_sampling_mask_ids", "rollout_sampling_mask_offsets"]
 
@@ -170,15 +172,16 @@ class TorchNativeTrainRayActor(TrainRayActor):
             self.wake_up()
 
         with inverse_timer("train_wait"), timer("train"):
-            rollout_data, store_get_result = get_rollout_data(
-                args=self.args,
-                rollout_data_ref=rollout_data_ref,
-                output_store=self.output_store,
-                witness_info=None,
-                train_parallel_config=self.train_parallel_config,
-                sample_device=response_layout_type(self.args).sample_device,
-                token_space_processor=self.token_space_processor,
-            )
+            with timer("train_data_fetch"):
+                rollout_data, store_get_result = get_rollout_data(
+                    args=self.args,
+                    rollout_data_ref=rollout_data_ref,
+                    output_store=self.output_store,
+                    witness_info=None,
+                    train_parallel_config=self.train_parallel_config,
+                    sample_device=response_layout_type(self.args).sample_device,
+                    token_space_processor=self.token_space_processor,
+                )
             with store_get_result:
                 if self.args.debug_rollout_only:
                     return TrainStepOutput(outcome=TrainStepOutcome.NORMAL)
@@ -248,6 +251,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
             align=self.align_token_side_channel,
         )
         data_iterator = data_iterators[0]
+        # the sparse reverse KL scores the current student inside its training forward
+        if self.args.loss_type == "sparse_reverse_kl":
+            return data_iterator, num_microbatches
 
         if self.ref_runner is not None:
             with routing_replay.stage(routing_replay.FALLTHROUGH), self._ref_context():

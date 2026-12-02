@@ -105,10 +105,11 @@ class AlgoConfig(BaseConfig):
     loss_type: A[
         str,
         Arg(
-            choices=["policy_loss", "sft_loss", "custom_loss", "score_centering"],
+            choices=["policy_loss", "sft_loss", "custom_loss", "score_centering", "sparse_reverse_kl"],
             help=(
                 "Choose loss type, currently support ppo policy_loss or sft_loss, "
-                "if custom_loss is set, we will use the function path from `--custom-loss-function-path`."
+                "if custom_loss is set, we will use the function path from `--custom-loss-function-path`. "
+                "sparse_reverse_kl distills from the teacher rows of miles.rollout.opd_sparse_teacher (FSDP only)."
             ),
         ),
     ] = "policy_loss"

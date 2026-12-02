@@ -1,0 +1,409 @@
+"""``--loss-type sparse_reverse_kl`` on CPU along its production path.
+
+A sample's teacher rows travel through the rollout conversion, the DP split, Ray's serialization and the trainer's
+batch to the FSDP actor's forward, which returns each target row's reverse KL from a blockwise projection of only the
+hidden rows that predict a target. The step averages over every target of every rank and micro-batch. The teacher
+scorer decodes the wire format of a local stand-in for the patched SGLang and logs one KPI line per request.
+"""
+
+import asyncio
+import base64
+import inspect
+import json
+import logging
+import pickle
+from argparse import Namespace
+
+import numpy as np
+import orjson
+import torch
+from aiohttp import web
+from tests.fast.backends.training_utils.loss.test_sparse_reverse_kl import _reference_kl, _teacher_rows
+from tests.fast.fixtures.args_fixtures import make_trainer_args
+from tests.fast.ray.rollout.conftest import make_args, make_sample
+from tests.fast.train_parallel_config_utils import make_train_parallel_config
+from transformers import Qwen3_5TextConfig
+from transformers.models.qwen3_5 import modeling_qwen3_5
+from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
+
+from miles import platforms
+from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
+from miles.backends.fsdp_utils.adaptations.precision import PrecisionPolicy
+from miles.backends.fsdp_utils.adaptations.specs import resolve_arch_adapter
+from miles.backends.training_utils import parallel as parallel_module
+from miles.backends.training_utils.data import rollout as data_module
+from miles.backends.training_utils.loss.hub import sparse_reverse_kl
+from miles.backends.training_utils.parallel import GroupInfo, ParallelState
+from miles.backends.training_utils.torch_native import actor as torch_native_actor
+from miles.ray.rollout.train_data_conversion import (
+    convert_samples_to_train_data,
+    process_rollout_data_shard,
+    split_train_data_by_dp,
+)
+from miles.rollout import opd_sparse_teacher
+from miles.utils.profile_utils import TrainProfiler
+from miles.utils.types import Sample, SampleLineage
+
+VOCAB = 248320  # Qwen3.5's, so the real special IDs exist
+SEGMENT = 4
+# prompt length and response loss mask per sample: two calls around a masked tool output, with targets at the segment
+# starts 8 and 12; one call; a sample removed from training; a single target. Two DP ranks hold samples 0, 2 and 1, 3:
+# unequal target counts
+SPECS = [(5, [1, 1, 1, 1, 0, 0, 1, 1, 1]), (3, [1, 1, 1, 1]), (4, [1, 1, 0]), (2, [1])]
+REMOVED = 2
+
+
+def _samples() -> tuple[list[Sample], list[torch.Tensor]]:
+    """The samples with their teacher rows, and each one's full float64 teacher logits per target."""
+    g = torch.Generator().manual_seed(0)
+    samples, teachers = [], []
+    for index, (prompt, mask) in enumerate(SPECS):
+        tokens = torch.randint(1, VOCAB, (prompt + len(mask),), generator=g)
+        targets = [prompt + j for j, one in enumerate(mask) if one]
+        teacher = 2 * torch.randn(len(targets), VOCAB, generator=g, dtype=torch.float64)
+        teacher[torch.arange(len(targets)), tokens[targets]] += 30  # each row's first Top-512 ID is its target
+        top_ids, top_logprobs, specials, tail = _teacher_rows(teacher)
+        sample = make_sample(
+            index=index, tokens=tokens.tolist(), response_length=len(mask), loss_mask=list(mask), reward=0.0
+        )
+        sample.remove_sample = index == REMOVED
+        sample.teacher_top_ids, sample.teacher_top_log_probs = top_ids.numpy(), top_logprobs.numpy()
+        sample.teacher_extra_log_probs = torch.cat([specials, tail[:, None]], dim=1).numpy()
+        samples.append(sample)
+        teachers.append(teacher)
+    return samples, teachers
+
+
+def _trainer_args(micro_batch_size: int, global_batch_size: int = len(SPECS)):
+    return make_trainer_args(
+        train_backend="fsdp",
+        loss_type="sparse_reverse_kl",
+        calculate_per_token_loss=True,
+        state_passing_segment_length=SEGMENT,
+        micro_batch_size=micro_batch_size,
+        global_batch_size=global_batch_size,
+        qkv_format="thd",
+        data_pad_size_multiplier=8,
+        use_pytorch_profiler=False,
+        record_memory_history=False,
+    )
+
+
+def _on_rank(monkeypatch, rank: int, dp_size: int) -> None:
+    """This process as DP rank ``rank`` of ``dp_size`` on the CPU."""
+    trivial = GroupInfo(rank=0, size=1, group=None)
+    dp = GroupInfo(rank=rank, size=dp_size, group=None)
+    state = ParallelState(
+        intra_dp=dp, intra_dp_cp=dp, cp=trivial, tp=trivial, pp=trivial, ep=trivial, etp=trivial, indep_dp=trivial
+    )
+    monkeypatch.setattr(parallel_module, "_parallel_state", state)
+    monkeypatch.setattr(platforms.current_platform, "current_device", lambda: torch.device("cpu"))
+    # the installed causal-conv1d and FLA kernels need CUDA: HF's torch reference paths stand in
+    for name in ("causal_conv1d_fn", "torch_chunk_gated_delta_rule"):
+        monkeypatch.setattr(modeling_qwen3_5, name, inspect.unwrap(getattr(modeling_qwen3_5, name)))
+
+
+def _rollout_data_per_rank(samples: list[Sample], dp_size: int, trainer_args) -> list[dict]:
+    """Each DP rank's rollout data: the production conversion and DP split, Ray's pickling of each shard, and the
+    trainer's preparation of it."""
+    args = make_args(n_samples_per_prompt=1, balance_data=False, rewards_normalization=False)
+    train_data = convert_samples_to_train_data(
+        args,
+        samples,
+        metadata={},
+        custom_convert_samples_to_train_data_func=None,
+        custom_reward_post_process_func=None,
+    )
+    shards = split_train_data_by_dp(
+        args=args, data=train_data, train_parallel_config=make_train_parallel_config(dp_size=dp_size)
+    )
+    return [
+        data_module.prepare_rollout_data(
+            trainer_args,
+            process_rollout_data_shard(trainer_args, pickle.loads(pickle.dumps(shard, protocol=5))),
+            sample_device=torch.device("cpu"),
+        )
+        for shard in shards
+    ]
+
+
+def _model(dtype: torch.dtype) -> Qwen3_5ForCausalLM:
+    torch.manual_seed(0)
+    config = Qwen3_5TextConfig(
+        vocab_size=VOCAB,
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=2,
+        layer_types=["linear_attention", "full_attention"],
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=4,
+        linear_value_head_dim=4,
+        tie_word_embeddings=True,
+    )
+    return Qwen3_5ForCausalLM._from_config(config, attn_implementation="sdpa", dtype=dtype)
+
+
+def _actor(model: Qwen3_5ForCausalLM, trainer_args) -> FSDPTrainRayActor:
+    actor = object.__new__(FSDPTrainRayActor)
+    actor.args = trainer_args
+    actor.model = model
+    actor.model_parts = [model]
+    actor.output_store = None
+    actor.ref_runner = None
+    actor.prof = TrainProfiler(trainer_args)
+    actor.precision_policy = PrecisionPolicy(param_dtype=model.dtype, reduce_dtype=torch.float32)
+    actor.arch_adapter = resolve_arch_adapter(model.config)
+    actor.arch_adapter.patch_model(model, trainer_args)
+    actor.optimizer = torch.optim.AdamW(model.parameters(), lr=1e-2)
+    return actor
+
+
+def _batch(data_iterator: data_module.DataIterator) -> dict:
+    return data_module.get_batch(
+        data_iterator,
+        torch_native_actor.TRAIN_KEYS,
+        pad_multiplier=8,
+        qkv_format="thd",
+        get_position_ids=True,
+    )
+
+
+def test_teacher_rows_reach_each_rank_with_their_targets(monkeypatch):
+    samples, _ = _samples()
+    _on_rank(monkeypatch, rank=0, dp_size=2)
+    trainer_args = _trainer_args(micro_batch_size=2)
+
+    for rank, rollout_data in enumerate(_rollout_data_per_rank(samples, 2, trainer_args)):
+        held = samples[rank::2]  # balance_data off: the split strides
+        for key in torch_native_actor.TEACHER_ROW_KEYS:
+            for value, sample in zip(rollout_data[key], held, strict=True):
+                rows = getattr(sample, key)[: 0 if sample.remove_sample else None]
+                assert value.dtype == rows.dtype and value.tobytes() == rows.tobytes()
+        assert [tokens.tolist() for tokens in rollout_data["tokens"]] == [sample.tokens for sample in held]
+        masks = [[0] * sample.response_length if sample.remove_sample else sample.loss_mask for sample in held]
+        assert [mask.tolist() for mask in rollout_data["loss_masks"]] == masks
+
+        batch = _batch(data_module.DataIterator(rollout_data, micro_batch_size=2))
+        targets = batch["input_loss_masks"][0].nonzero().squeeze(-1)
+        top_ids = np.concatenate(batch["teacher_top_ids"]).reshape(-1, sparse_reverse_kl.TOP_K)
+        assert top_ids[:, 0].tolist() == batch["tokens"][0, targets].tolist()
+
+
+def test_the_forward_scores_only_target_rows_against_a_float64_reference(monkeypatch):
+    """The actor's forward against every logit of the same float64 forward: each target's row p - 1, including the
+    targets at segment starts, scored by the class-grouped float64 KL; the masked positions carry no loss."""
+    samples, teachers = _samples()
+    _on_rank(monkeypatch, rank=0, dp_size=1)
+    monkeypatch.setattr(sparse_reverse_kl, "TARGET_BLOCK_ROWS", 4)  # several blocks, the last one ragged
+    trainer_args = _trainer_args(micro_batch_size=len(SPECS))
+    [rollout_data] = _rollout_data_per_rank(samples, 1, trainer_args)
+    batch = _batch(data_module.DataIterator(rollout_data, micro_batch_size=len(SPECS)))
+    targets = batch["input_loss_masks"][0].nonzero().squeeze(-1)
+    assert targets.numel() == sum(sum(mask) for i, (_, mask) in enumerate(SPECS) if i != REMOVED)
+
+    model, reference_model = _model(torch.float64), _model(torch.float64)
+    actor, reference_actor = _actor(model, trainer_args), _actor(reference_model, trainer_args)
+    kl = actor._forward(batch)
+    kl.sum().backward()
+    head = model.get_output_embeddings()
+    assert "forward" not in vars(head)  # the override is gone after the forward
+
+    logits = reference_model(**reference_actor._get_model_inputs_args(batch)).logits[0, targets - 1]
+    teacher = torch.cat([teacher for i, teacher in enumerate(teachers) if i != REMOVED])
+    reference = _reference_kl(logits, teacher)
+    reference.sum().backward()
+
+    # the KL runs in float32 whatever the model's dtype
+    torch.testing.assert_close(kl, reference.detach(), atol=2e-5, rtol=2e-5, check_dtype=False)
+    grad = torch.cat([p.grad.flatten() for p in model.parameters()])
+    reference_grad = torch.cat([p.grad.flatten() for p in reference_model.parameters()])
+    assert reference_grad.norm() > 0
+    assert ((grad - reference_grad).norm() / reference_grad.norm()).item() <= 1e-4
+
+
+def test_the_step_averages_over_every_target_of_every_rank_and_micro_batch(monkeypatch):
+    """Two ranks with unequal target counts, one micro-batch without any target: the DP-averaged gradient and the
+    logged KL of the step are those of the summed reverse KL of every target over the step's DP-total count; a real
+    optimizer step then changes the student."""
+    samples, _ = _samples()
+    # the DP-total count: the targets, and one for the removed sample's empty mask
+    step_tokens = sum(sum(mask) for i, (_, mask) in enumerate(SPECS) if i != REMOVED) + 1
+    trainer_args = _trainer_args(micro_batch_size=1)
+    model = _model(torch.float32)
+    params = list(model.parameters())
+    actor = _actor(model, trainer_args)
+    monkeypatch.setattr(torch_native_actor.dist, "all_reduce", lambda counts, group: counts.fill_(step_tokens))
+    rank_gradients, logged_kl = [], []
+    for rank in range(2):
+        _on_rank(monkeypatch, rank=rank, dp_size=2)
+        monkeypatch.setattr(torch_native_actor.dist, "get_rank", lambda rank=rank: rank)
+        rollout_data = _rollout_data_per_rank(samples, 2, trainer_args)[rank]
+
+        def finish_step(step_id, losses_reduced):
+            rank_gradients.append([p.grad.clone() for p in params])
+            logged_kl.extend(log["values"][1].item() for log in losses_reduced)
+
+        runner = actor._step_runner()
+        data_iterator, num_microbatches = actor._score_rollout(runner, rollout_data)
+        assert num_microbatches == [2]
+        actor._forward_backward_steps(runner, data_iterator, num_microbatches, finish_step=finish_step)
+    # FSDP's gradient reduction averages over the DP ranks
+    gradient = torch.cat([(sum(grads) / 2).flatten() for grads in zip(*rank_gradients, strict=True)])
+
+    # the reference: each sample's forward on its own, summed over all targets
+    _on_rank(monkeypatch, rank=0, dp_size=1)
+    [rollout_data] = _rollout_data_per_rank(samples, 1, trainer_args)
+    data_iterator = data_module.DataIterator(rollout_data, micro_batch_size=1)
+    kl = sum(actor._forward(_batch(data_iterator)).sum() for _ in SPECS)
+    reference = torch.cat([grad.flatten() for grad in torch.autograd.grad(kl / step_tokens, params)])
+
+    assert reference.norm() > 0
+    assert ((gradient - reference).norm() / reference.norm()).item() <= 1e-4
+    assert abs(sum(logged_kl) - kl.item()) / step_tokens <= 2e-5
+
+    before = [p.detach().clone() for p in params]
+    for p, grad in zip(params, gradient.split([p.numel() for p in params]), strict=True):
+        p.grad = grad.view_as(p)
+    actor.optimizer.step()
+    assert any(not torch.equal(p, old) for p, old in zip(params, before, strict=True))
+
+
+# ----------------------------- teacher scorer -----------------------------
+
+ATTEMPT = 7
+LENGTH_REJECTION = "The input (131072 tokens) is longer than the model's context length (131072 tokens)."
+
+
+def _wire_response(request: dict, teacher_by_position: dict[int, torch.Tensor], request_id: str) -> dict:
+    """What the patched SGLang returns for a prefill whose targets follow ``logprob_start_len``."""
+    tokens, start = request["input_ids"], request["logprob_start_len"] + 1
+    rows = _teacher_rows(torch.stack([teacher_by_position[p] for p in range(start, len(tokens))]))
+    top_ids, top_logprobs, specials, tail = (row.numpy() for row in rows)
+    tail_slot = request["token_ids_logprob"]
+    extra = np.concatenate([specials, tail[:, None]], axis=1)
+    return {
+        "meta_info": {
+            "id": request_id,
+            "input_token_logprobs": [[None, tokens[start - 1], None]]
+            + [[0.0, token, None] for token in tokens[start:]],
+            "input_top_logprobs_shape": list(top_ids.shape),
+            "input_top_logprobs_null_prefix": 1,
+            "input_top_logprobs_idx_flat_b64": base64.b64encode(top_ids.astype("<i4").tobytes()).decode(),
+            "input_top_logprobs_val_flat_b64": base64.b64encode(top_logprobs.astype("<f4").tobytes()).decode(),
+            "input_token_ids_logprobs": [None]
+            + [[[float(value), token, None] for value, token in zip(row, tail_slot, strict=True)] for row in extra],
+        }
+    }
+
+
+def _score(chains: list[Sample], teacher_by_position: dict[int, torch.Tensor], reject_end: int | None = None):
+    """``reward_func`` on one attempt's chains against a local stand-in teacher; the requests it received."""
+    requests = []
+
+    async def generate(http_request):
+        request = orjson.loads(await http_request.read())
+        requests.append(request)
+        if len(request["input_ids"]) == reject_end:
+            return web.json_response({"error": {"message": LENGTH_REJECTION}}, status=400)
+        return web.json_response(_wire_response(request, teacher_by_position, f"req-{len(requests)}"))
+
+    async def run():
+        app = web.Application(client_max_size=2**30)
+        app.router.add_post("/generate", generate)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        port = site._server.sockets[0].getsockname()[1]
+        args = Namespace(
+            rm_url=f"http://127.0.0.1:{port}/generate",
+            opd_teacher_urls=None,
+            opd_teacher_key="opd_teacher",
+            sglang_router_request_timeout_secs=60,
+        )
+        try:
+            return await opd_sparse_teacher.reward_func(args, chains)
+        finally:
+            await runner.cleanup()
+
+    return asyncio.run(run()), requests
+
+
+def _attempt() -> tuple[list[Sample], dict[int, torch.Tensor]]:
+    """One attempt as two chains: calls 0 and 1 in the first, call 3 in a new chain after a prefix rewrite."""
+    g = torch.Generator().manual_seed(1)
+    chains = []
+    for output_index, (length, mask, calls) in enumerate(
+        [(14, [1, 1, 1, 0, 0, 1, 1, 1, 1], [[0, 5, 8], [1, 10, 14]]), (9, [1, 1, 1], [[3, 6, 9]])]
+    ):
+        sample = make_sample(
+            index=10 + output_index,
+            tokens=torch.randint(1, VOCAB, (length,), generator=g).tolist(),
+            response_length=len(mask),
+            loss_mask=mask,
+            reward=None,
+        )
+        sample.metadata = {"opd_calls": calls, "family": "r2e_gym"}
+        sample.lineage = SampleLineage(source_sample_index=ATTEMPT, output_index=output_index, output_count=2)
+        chains.append(sample)
+    # one teacher distribution per target; the two chains never share a target position here
+    teacher_by_position = {p: 2 * torch.randn(VOCAB, generator=g, dtype=torch.float64) for p in range(14)}
+    return chains, teacher_by_position
+
+
+def test_the_scorer_decodes_each_calls_rows_in_mask_order_and_logs_one_line_per_request(caplog):
+    chains, teacher_by_position = _attempt()
+    with caplog.at_level(logging.INFO, logger=opd_sparse_teacher.__name__):
+        rewards, requests = _score(chains, teacher_by_position)
+
+    assert rewards == [0.0, 0.0]
+    # each call: its full prefix up to its last generated token, scored from the position before its first
+    assert [(len(r["input_ids"]), r["logprob_start_len"], r["cache_salt"]) for r in requests] == [
+        (8, 4, "7"),
+        (14, 9, "7"),
+        (9, 5, "7"),
+    ]
+    for chain in chains:
+        targets = [p for _, start, end in chain.metadata["opd_calls"] for p in range(start, end)]
+        top_ids, top_logprobs, specials, tail = (
+            row.numpy() for row in _teacher_rows(torch.stack([teacher_by_position[p] for p in targets]))
+        )
+        assert chain.teacher_top_ids.tobytes() == top_ids.astype("<i4").tobytes()
+        assert chain.teacher_top_log_probs.tobytes() == top_logprobs.astype("<f4").tobytes()
+        extra = np.concatenate([specials, tail[:, None]], axis=1).astype("<f4")
+        assert chain.teacher_extra_log_probs.tobytes() == extra.tobytes()
+        assert not chain.remove_sample
+
+    lines = [
+        json.loads(r.getMessage().split(" ", 1)[1])
+        for r in caplog.records
+        if r.getMessage().startswith("opd_teacher_call ")
+    ]
+    assert [
+        (line["sample_index"], line["call_index"], line["prefix_tokens"], line["positions"]) for line in lines
+    ] == [
+        (ATTEMPT, 0, 5, 3),
+        (ATTEMPT, 1, 10, 4),
+        (ATTEMPT, 3, 6, 3),
+    ]
+    assert [line["request_id"] for line in lines] == ["req-1", "req-2", "req-3"]
+    assert all(
+        line["family"] == "r2e_gym" and line["decoded_bytes"] == line["positions"] * 4 * (512 + 512 + 34)
+        for line in lines
+    )
+    assert all(line["t_send"] <= line["t_headers"] <= line["t_done"] <= line["t_parsed"] for line in lines)
+
+
+def test_a_teacher_length_rejection_fails_the_whole_attempt():
+    chains, teacher_by_position = _attempt()
+    # the first chain is scored in full before the second chain's call is rejected
+    rewards, requests = _score(chains, teacher_by_position, reject_end=9)
+
+    assert rewards == [0.0, 0.0] and len(requests) == 3
+    for chain in chains:
+        assert chain.status == Sample.Status.FAILED and chain.remove_sample
+        assert chain.teacher_top_ids.shape == (0, 512) and chain.teacher_extra_log_probs.shape == (0, 34)

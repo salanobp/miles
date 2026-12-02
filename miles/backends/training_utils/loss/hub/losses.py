@@ -522,6 +522,19 @@ def sft_loss_function(
     )
 
 
+def sparse_reverse_kl_loss_function(
+    args: Namespace,
+    batch: RolloutBatch,
+    logits: torch.Tensor,
+    sum_of_sample_mean: Callable[[torch.Tensor], torch.Tensor],
+) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
+    """Under ``--loss-type sparse_reverse_kl`` the FSDP actor's output layer already returns each target row's reverse
+    KL against its teacher row in place of the logits; the loss is their sum, which ``loss_function`` divides by the
+    step's target count."""
+    loss = logits.sum()
+    return loss, {"sparse_reverse_kl": loss.clone().detach()}
+
+
 def get_loss_function(args: Namespace, loss_fn: str | None = None) -> LossFunction:
     if loss_fn is not None:
         from miles.backends.training_utils.loss.hub.tinker_losses import TINKER_LOSS_FUNCTIONS
@@ -536,6 +549,8 @@ def get_loss_function(args: Namespace, loss_fn: str | None = None) -> LossFuncti
             return value_loss_function
         case "sft_loss":
             return sft_loss_function
+        case "sparse_reverse_kl":
+            return sparse_reverse_kl_loss_function
         case "custom_loss":
             return load_function(args.custom_loss_function_path)
         case _:

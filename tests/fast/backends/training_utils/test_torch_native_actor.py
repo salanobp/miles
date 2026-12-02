@@ -66,6 +66,7 @@ class _Provider(TorchNativeTrainRayActor):
             ci_test=False,
             use_sampling_support_replay=False,
             save_debug_train_data=None,
+            loss_type="policy_loss",
         )
         self.model_parts = [MagicMock()]
         self.optimizers = [object()]
