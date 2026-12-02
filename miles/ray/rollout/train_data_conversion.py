@@ -51,6 +51,7 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "response_lengths": ValueSpec(codec="ndarray", dtype="int64"),
     "rewards": ValueSpec(codec="ndarray", dtype="float32"),
     "truncated": ValueSpec(codec="ndarray", dtype="int64"),
+    "opd_filler": ValueSpec(codec="ndarray", dtype="int64"),
     "round_number": ValueSpec(codec="ndarray", dtype="int64"),
     "sample_indices": ValueSpec(codec="ndarray", dtype="int64"),
     "lineage_source_sample_indices": ValueSpec(codec="ndarray", dtype="int64"),
@@ -71,6 +72,47 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "micro_batch_indices": ValueSpec(codec="auto"),
     "num_rollouts": ValueSpec(codec="auto"),
 }
+
+
+# per-sample keys, each DP shard takes its partition's rows
+SHARD_SAMPLE_KEYS = [
+    "tokens",
+    "multimodal_train_inputs",
+    "multimodal_inputs",
+    "response_lengths",
+    "rewards",
+    "truncated",
+    "loss_masks",
+    "round_number",
+    "sample_indices",
+    "lineage_source_sample_indices",
+    "lineage_output_indices",
+    "lineage_output_counts",
+    "rollout_ids",
+    "rollout_mask_sums",
+    "rollout_log_probs",
+    "rollout_topk_token_ids",
+    "rollout_topk_lengths",
+    "rollout_topk_log_probs",
+    "rollout_sampling_mask_ids",
+    "rollout_sampling_mask_offsets",
+    "rollout_routed_experts",
+    "rollout_indexer_topk",
+    "rollout_store_plan",
+    "prompt",
+    "teacher_log_probs",
+    "opd_reverse_kl",
+    "teacher_top_ids",
+    "teacher_top_log_probs",
+    "teacher_extra_log_probs",
+    "seq_witness_ids",
+    "weight_versions",
+    "adapter_slots",
+    "loss_weights",
+    "advantages",
+    "target_tokens",
+    "opd_filler",
+]
 
 
 def convert_samples_to_train_data(
@@ -446,10 +488,13 @@ def split_train_data_by_dp_scheduled_raw(
     args: Any, data: dict[str, Any], *, train_parallel_config: TrainParallelConfig
 ) -> list[dict[str, Any]]:
     """DP split with the micro-batch schedule precomputed on the rollout side."""
+    global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
+    # only the sparse OPD's chains carry teacher rows
+    if "teacher_top_ids" in data and not args.use_dynamic_batch_size:
+        data = _fill_sparse_opd_steps(args, data, dp_size=train_parallel_config.dp_size, rollouts=global_batch_size)
     total_lengths = [len(t) for t in data["tokens"]]
     data["total_lengths"] = total_lengths
 
-    global_batch_size = data.get("dynamic_global_batch_size", args.global_batch_size)
     partitions, micro_batch_indices, num_microbatches, num_rollouts = build_dp_schedule(
         args,
         train_parallel_config,
@@ -471,6 +516,44 @@ def split_train_data_by_dp_scheduled_raw(
         shard["micro_batch_indices"] = micro_batch_indices[rank]
         shard["num_rollouts"] = num_rollouts
     return shards
+
+
+def _fill_sparse_opd_steps(args, data: dict[str, Any], *, dp_size: int, rollouts: int) -> dict[str, Any]:
+    """The sparse OPD trains every chain of an attempt in the attempt's one update, so a step can hold more chains
+    than rollouts. Each step is filled up to a multiple of dp_size * micro_batch_size rows with short rows without
+    targets or teacher rows (``opd_filler``), each joining the step's last rollout: every rank then runs as many
+    micro-batches, and the step's target count stays that of its chains. As tinker/runtime.py pads to a DP multiple."""
+    rollout_ids = list(dict.fromkeys(data["rollout_ids"]))
+    last_rows = {rollout_id: row for row, rollout_id in enumerate(data["rollout_ids"])}
+    donors = []
+    for start in range(0, len(rollout_ids) // rollouts * rollouts, rollouts):
+        step = set(rollout_ids[start : start + rollouts])
+        missing = -sum(rollout_id in step for rollout_id in data["rollout_ids"]) % (dp_size * args.micro_batch_size)
+        donors += [last_rows[rollout_ids[start + rollouts - 1]]] * missing
+    if not donors:
+        return data
+
+    filler_values = {
+        "tokens": lambda row: data["tokens"][row][:2],
+        "response_lengths": lambda row: 1,
+        "loss_masks": lambda row: [0],
+        "rewards": lambda row: 0.0,
+        "truncated": lambda row: 0,
+        "sample_indices": lambda row: -1,
+        "rollout_ids": lambda row: data["rollout_ids"][row],
+        "rollout_mask_sums": lambda row: data["rollout_mask_sums"][row],
+        # teacher rows come one per target
+        **{
+            key: (lambda row, key=key: data[key][row][:0])
+            for key in ("teacher_top_ids", "teacher_top_log_probs", "teacher_extra_log_probs")
+        },
+    }
+    if missing_keys := [key for key in SHARD_SAMPLE_KEYS if key in data and key not in filler_values]:
+        raise ValueError(f"sparse OPD filler rows have no value for {missing_keys}")
+    filled = {
+        key: [*data[key], *(value(row) for row in donors)] for key, value in filler_values.items() if key in data
+    }
+    return {**data, **filled, "opd_filler": [0] * len(data["tokens"]) + [1] * len(donors)}
 
 
 def _log_dp_schedule_trim(*, args, data: dict[str, Any], partitions: list[list[int]]) -> None:
@@ -516,43 +599,7 @@ def _package_shards(args, data: dict[str, Any], partitions) -> list[dict[str, An
         rollout_data = {}
         partition = partitions[i]
         rollout_data["partition"] = partition
-        for key in [
-            "tokens",
-            "multimodal_train_inputs",
-            "multimodal_inputs",
-            "response_lengths",
-            "rewards",
-            "truncated",
-            "loss_masks",
-            "round_number",
-            "sample_indices",
-            "lineage_source_sample_indices",
-            "lineage_output_indices",
-            "lineage_output_counts",
-            "rollout_ids",
-            "rollout_mask_sums",
-            "rollout_log_probs",
-            "rollout_topk_token_ids",
-            "rollout_topk_lengths",
-            "rollout_topk_log_probs",
-            "rollout_sampling_mask_ids",
-            "rollout_sampling_mask_offsets",
-            "rollout_routed_experts",
-            "rollout_indexer_topk",
-            "rollout_store_plan",
-            "prompt",
-            "teacher_log_probs",
-            "opd_reverse_kl",
-            "teacher_top_ids",
-            "teacher_top_log_probs",
-            "teacher_extra_log_probs",
-            "seq_witness_ids",
-            "weight_versions",
-            "adapter_slots",
-            "loss_weights",
-            "advantages",
-            "target_tokens",
-        ]:
+        for key in SHARD_SAMPLE_KEYS:
             if key not in data:
                 continue
             val = [data[key][j] for j in partition]
