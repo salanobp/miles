@@ -1,0 +1,274 @@
+"""The resident executor of native sandbox work for on-policy distillation: the batch step of one CPU-only pool job
+runs it with a family root's interpreter, ``<root>/.venv-runner/bin/python native_pool.py --run-dir <run>
+--root r2e_gym=<root> --root swe_smith=<root>``. It imports only the standard library and the roots' identical
+``code/``, never miles.
+
+Its workers start as the pipeline's own bounded steps (``ResourcePool``, 2 CPUs / 8 GiB each) in this job. Files in
+``<run>/native/``:
+
+- ``tickets/<name>.json``: work to do; a pool takes one by renaming it to ``running/<job>/``, so one pool owns it.
+  ``<sample_index>.json`` from miles is one attempt ``{family, task_id, sample_index, caller, student}``;
+  ``prepare-<n>.json`` prepares a Smith task's image and template ``{kind: "prepare", family, task_id}`` or the R2E
+  readiness of some tasks ``{kind: "readiness", family, task_ids}``.
+- ``miles.heartbeat``: miles' caller ID, rewritten every 10 s. Attempts start only for the caller of a fresh
+  heartbeat; an attempt stops once its caller's heartbeat is older than 60 s or another caller writes it.
+- ``stop/<sample_index>`` holding the caller: stops that attempt.
+- ``done/<name>.json``: written after the work's native cleanup; an attempt's names its ``attempt_path`` with a
+  ``result.json`` (one is recovered as timeout or infrastructure_error when the worker left none), or none when
+  the attempt never ran.
+- ``pools/<job>.json``: this pool, rewritten every 10 s while it runs and removed when it ends.
+
+``<run>/pool-stop`` or SIGTERM stops every running worker, cleans it up and ends the executor.
+"""
+
+import argparse
+import hashlib
+import json
+import os
+import signal
+import socket
+import sys
+import time
+import traceback
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import SimpleNamespace
+
+HEARTBEAT_SECONDS = 10
+STALE_SECONDS = 60
+
+
+def code_digest(root: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted((root / "code").rglob("*")):
+        if path.is_file() and "__pycache__" not in path.parts:
+            digest.update(str(path.relative_to(root)).encode() + b"\0" + path.read_bytes())
+    return digest.hexdigest()
+
+
+def write_json(path: Path, value):
+    temporary = path.with_name(f".{path.name}.{os.getpid()}")
+    temporary.write_text(json.dumps(value))
+    os.replace(temporary, path)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--run-dir", type=Path, required=True)
+    parser.add_argument("--root", action="append", required=True, help="FAMILY=ROOT")
+    args = parser.parse_args()
+    roots = {family: Path(root) for family, root in (item.split("=", 1) for item in args.root)}
+    digests = {family: code_digest(root) for family, root in roots.items()}
+    if len(set(digests.values())) != 1:
+        raise SystemExit(f"The roots' code/ differs: {digests}")
+    sys.path.insert(0, str(next(iter(roots.values())) / "code"))
+    import run_dataset as runner
+    from common import _write_new, attempt_timeout_seconds
+    from resources import ResourceBudget, ResourcePool, WorkerLimits, allocation_limits
+    from shared_campaign import (
+        PREPARE_TIMEOUT_SECONDS,
+        FrozenAdapter,
+        _finalize_attempt_exit,
+        _finish_preparation,
+        _frozen,
+        _poll_worker,
+    )
+
+    job, host = os.environ["SLURM_JOB_ID"], socket.gethostname().split(".")[0]
+    native = args.run_dir / "native"
+    running = native / "running" / job
+    for directory in ("tickets", "done", "stop", "pools", "readiness"):
+        (native / directory).mkdir(parents=True, exist_ok=True)
+    running.mkdir(parents=True)
+    allocation = allocation_limits()
+    # one worker is 2 CPUs and 8 GiB; the executor keeps 4 CPUs and 16 GiB
+    slots = min(48, (allocation["cpus"] - 4) // 2, (allocation["memory_mib"] - 16384) // 8192)
+    budget = ResourceBudget(slots, WorkerLimits(2, 8192), 4, 16384, allocation["cpus"], allocation["memory_mib"])
+    pool = ResourcePool(budget, native / "pools" / job)
+
+    families = {}
+    for family, root in roots.items():
+        control = str((root / "audits/controls" / family / "control_receipt.json").resolve())
+        facts = _frozen(
+            root,
+            {"dataset": family, "phase": "full", "shard_count": 1, "image_only": False,
+             "control_receipt": control, "approval_receipt": None},
+            "--campaign-family",
+            timeout=None,
+        )
+        config = json.loads((root / "config.json").read_text())
+        families[family] = SimpleNamespace(
+            root=root, config=config, plan=facts["plan"], control=control, adapter=FrozenAdapter(root, family, facts),
+            python=str(root / ".venv-runner/bin/python"), timeout=attempt_timeout_seconds(config),
+        )
+    owner = runner._owner_identity(os.getpid())
+
+    def launch(name: str, ticket: dict) -> SimpleNamespace:
+        family = families[ticket["family"]]
+        kind = ticket.get("kind", "attempt")
+        work = SimpleNamespace(name=name, ticket=ticket, family=family, kind=kind, future=None)
+        if kind == "readiness":
+            # the R2E tool's own worker (tools/prepare_r2e_readiness.py), as its coordinator starts it
+            directory = native / "readiness" / f"{name}.{job}"
+            (directory / "results").mkdir(parents=True)
+            (directory / "scratch").mkdir(mode=0o700)
+            work.shard = directory / "shard.json"
+            _write_new(work.shard, {"task_ids": ticket["task_ids"]})
+            work.worker = pool.spawn(
+                [family.python, str(family.root / "tools/prepare_r2e_readiness.py"), "--worker", str(work.shard)],
+                cwd=family.root, env={"PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(directory / "scratch")},
+            )
+            work.started, work.limit = time.monotonic(), PREPARE_TIMEOUT_SECONDS
+            return work
+        dataset, task_id = ticket["family"], ticket["task_id"]
+        spec = {
+            "root": str(family.root), "dataset": dataset, "phase": "full", "task_id": task_id, "kind": kind,
+            "shard_index": 0, "spawned_at": time.monotonic(), "owner": owner, "plan": family.plan,
+            "control_receipt": family.control, "templates": dataset == "swe_smith",
+        }
+        if kind == "prepare":
+            unit = f"{name}.{job}"
+            work.evidence = family.root / "results" / dataset / "prepare" / unit
+            work.evidence.parent.mkdir(parents=True, exist_ok=True)
+            work.dispatch = family.root / "results" / dataset / "full" / "prepare_dispatch" / unit
+            spec.update(rollout_index=0, server=None, evidence=str(work.evidence))
+            work.limit = PREPARE_TIMEOUT_SECONDS
+        else:
+            index = ticket["sample_index"]
+            work.path = runner._attempt_path(family.root, dataset, "full", task_id, index)
+            work.dispatch = runner._ticket_path(family.root, dataset, "full", task_id, index)
+            if work.path.exists() or work.dispatch.exists():
+                raise RuntimeError(f"The root already has attempt {index} of {task_id}")
+            server = runner._load_server(family.root, family.config, f"state/student-{ticket['student']}.json")
+            spec.update(rollout_index=index, server=server, evidence=None)
+            work.limit = family.timeout
+        # the attempt's clock starts here, not when miles wrote its ticket
+        work.started = spec["spawned_at"]
+        work.worker = runner._launch_worker(
+            pool, family.root, spec, work.dispatch, python=family.python, adapter=family.adapter
+        )
+        return work
+
+    def finish(work: SimpleNamespace, reason: str | None) -> dict:
+        """Stops the worker for ``reason``, cleans it up natively and returns its done record's outcome."""
+        worker, timed_out = work.worker, reason == "timeout"
+        killed = reason is not None and worker.poll() is None
+        if killed and timed_out and work.kind == "prepare":
+            # as shared_campaign's poll_preparation: the timeout receipt is a file in the evidence directory
+            work.evidence.mkdir(parents=True, exist_ok=True)
+        if killed and not worker.terminate():
+            raise RuntimeError(f"Worker cleanup unconfirmed: {worker.evidence_dir}")
+        while (exitcode := _poll_worker(worker)) is None:
+            time.sleep(0.5)
+        ticket = work.ticket
+        if work.kind == "readiness":
+            results = [json.loads(path.read_text()) for path in sorted(work.shard.parent.glob("results/*.json"))]
+            done = {result["task_id"] for result in results}
+            missing = [task_id for task_id in ticket["task_ids"] if task_id not in done]
+            return {"results": results, "missing": missing, "exitcode": exitcode}
+        if work.kind == "prepare":
+            _finish_preparation(
+                work.family.root, ticket["family"], ticket["task_id"], work.evidence,
+                "runner_timeout" if timed_out else "worker_exit", worker.evidence_dir, exitcode,
+                (work.started, work.limit, "default", worker.cleanup_confirmed) if killed and timed_out else None,
+            )
+            complete = work.evidence / "complete.json"
+            images = json.loads(complete.read_text()).get("images", []) if complete.exists() else []
+            item = images[0] if len(images) == 1 else {}
+            # as shared_campaign.EnvironmentExclusions.preparation: complete.json can hold a failed readiness
+            template = item.get("readiness_ok") is True and bool(item.get("template"))
+            ok = (
+                item.get("task_id") == ticket["task_id"] and item.get("status") == "ready"
+                and item.get("image_ready") is True and (ticket["family"] != "swe_smith" or template)
+            )
+            return {"ok": ok, "status": item.get("status"), "evidence": str(work.evidence), "exitcode": exitcode}
+        if runner._record_start_refused(work.dispatch) is not None:
+            return {"end_state": None, "reason": "step_start_refused"}
+        _finalize_attempt_exit(
+            work.family.adapter, work.path, worker, ticket["task_id"], ticket["sample_index"],
+            work.dispatch / "process_limit.json", timed_out,
+        )
+        end_state = json.loads((work.path / "result.json").read_text())["status"]
+        return {"end_state": end_state, "attempt_path": str(work.path)}
+
+    def publish(name: str, ticket: dict, outcome: dict):
+        write_json(native / "done" / f"{name}.json", {**ticket, "name": name, "job": job, "host": host, **outcome})
+        (running / f"{name}.json").unlink(missing_ok=True)
+
+    stop_signal = []
+    signal.signal(signal.SIGTERM, lambda *_: stop_signal.append(True))
+    active, pool_file, published = {}, native / "pools" / f"{job}.json", 0.0
+    cleaner = ThreadPoolExecutor(16)
+    try:
+        while True:
+            now = time.monotonic()
+            stopping = bool(stop_signal) or (args.run_dir / "pool-stop").exists() or pool.uncertain
+            heartbeat = native / "miles.heartbeat"
+            try:
+                caller = heartbeat.read_text().strip()
+                fresh = time.time() - heartbeat.stat().st_mtime <= STALE_SECONDS
+            except FileNotFoundError:
+                caller, fresh = None, False
+            for name, work in list(active.items()):
+                if work.future is None:
+                    reason = None
+                    if stopping:
+                        reason = "pool_stop"
+                    elif now - work.started >= work.limit:
+                        reason = "timeout"
+                    elif work.kind == "attempt":
+                        stop = native / "stop" / str(work.ticket["sample_index"])
+                        if not fresh or caller != work.ticket["caller"]:
+                            reason = "caller_gone"
+                        elif stop.exists() and stop.read_text().strip() == work.ticket["caller"]:
+                            reason = "stopped"
+                    if reason is not None or work.worker.process.poll() is not None:
+                        work.reason = reason
+                        work.future = cleaner.submit(finish, work, reason)
+                elif work.future.done():
+                    error = work.future.exception()
+                    outcome = (
+                        work.future.result() if error is None else {"error": f"{type(error).__name__}: {error}"}
+                    )
+                    publish(name, work.ticket, {"stop_reason": work.reason, **outcome})
+                    del active[name]
+            if stopping and not active:
+                break
+            if not stopping:
+                # preparations first, then attempts in miles' order
+                names = sorted(
+                    (path.stem for path in (native / "tickets").glob("[!.]*.json")),
+                    key=lambda stem: (0, stem) if stem.startswith("prepare-") else (1, int(stem)),
+                )
+                for name in names:
+                    if len(active) >= slots:
+                        break
+                    path = native / "tickets" / f"{name}.json"
+                    try:
+                        ticket = json.loads(path.read_text())
+                        if "caller" in ticket and (not fresh or ticket["caller"] != caller):
+                            continue
+                        os.rename(path, running / path.name)
+                    except FileNotFoundError:
+                        continue  # another pool took it
+                    try:
+                        active[name] = launch(name, ticket)
+                    except Exception as error:
+                        traceback.print_exc()
+                        publish(name, ticket, {"error": f"{type(error).__name__}: {error}"})
+                        if pool.uncertain:
+                            break
+            if time.monotonic() - published >= HEARTBEAT_SECONDS:
+                write_json(pool_file, {"job": job, "host": host, "pid": os.getpid(), "cpus": allocation["cpus"],
+                                       "memory_mib": allocation["memory_mib"], "slots": slots,
+                                       "active": len(active), "stopping": stopping, "time": time.time()})
+                published = time.monotonic()
+            time.sleep(1)
+    finally:
+        pool_file.unlink(missing_ok=True)
+        cleaner.shutdown(wait=True)
+    return 1 if pool.uncertain else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
