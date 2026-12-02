@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "miles-kpi"
+version = "0.1.0"
+description = "Bottleneck KPIs for miles OPD runs: a run observer writing JSONL plus offline analysis"
+requires-python = ">=3.10"
+# miles itself is not listed: the observer runs inside a miles environment; the rest is stdlib
+dependencies = []
+
+[project.entry-points."miles.observers"]
+miles_kpi = "miles_kpi.observer:KpiObserver"
+
+[tool.setuptools]
+packages = ["miles_kpi"]
