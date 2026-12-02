@@ -384,8 +384,9 @@ def teacher_kpis(calls, by_id, checked, lo, hi, ka):
     # In an attempt whose own opd_attempt_pack line shows no prefix mismatch each request re-sends the previous one's
     # whole input, so the part the cache lacked was recomputed; without any pack line that length is only an upper
     # bound. Pairs come from the client's call list: a pair without both server records or without cached_tokens is
-    # uncovered, never a miss. Only neighbor calls (i, i + 1) are compared (AP-4 review R1), so a pair across an
-    # unobserved native call is no pair, like one of a mismatched attempt.
+    # uncovered, never a miss. Only neighbor calls (i, i + 1) are compared (AP-4 review R1) and the scorer sends one
+    # request per call in order, so a pair is one only with both call indices and the second the next one (Planner
+    # 00:47); any other pair is none, like one of a mismatched attempt.
     attempts, reusable, hit, pairs, covered, unchecked = {}, 0, 0, 0, 0, 0
     for c in calls:
         if c.get("sample_index") is not None:
@@ -399,8 +400,8 @@ def teacher_kpis(calls, by_id, checked, lo, hi, ka):
             if not lo <= call["t_done"] < hi:
                 continue
             if (
-                None not in (prev.get("call_index"), call.get("call_index"))
-                and call["call_index"] > prev["call_index"] + 1
+                None in (prev.get("call_index"), call.get("call_index"))
+                or call["call_index"] != prev["call_index"] + 1
             ):
                 continue
             pairs += 1
