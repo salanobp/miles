@@ -34,9 +34,6 @@ _LEAK_MARGIN = 10
 _VOCAB = 512
 # 128 is the linear-attention head size of the released Qwen3.5 checkpoints, which FLA 0.5 runs on its
 # FlashQLA kernel on Hopper; every other size runs on FLA's Triton kernels.
-# the env ships FlashAttention 4 only; FlashAttention 2 has no torch 2.13 build, as wheel or on the Hub
-_FLASH_ATTENTION = "flash_attention_4"
-
 _LINEAR_HEAD_DIMS = pytest.mark.parametrize("linear_head_dim", [64, 128], ids=lambda dim: f"linear_head_dim_{dim}")
 
 
@@ -68,7 +65,7 @@ def _tiny_text_model(linear_head_dim):
     torch.manual_seed(0)
     model = Qwen3_5ForCausalLM._from_config(
         Qwen3_5TextConfig(**_text_config(linear_head_dim)),
-        attn_implementation=_FLASH_ATTENTION,
+        attn_implementation="flash_attention_2",
         dtype=torch.bfloat16,
     )
     return model.cuda().eval()
@@ -97,10 +94,10 @@ def _tiny_vision_language_model(linear_head_dim):
         vision_end_token_id=_VISION_END,
     )
     model = Qwen3_5ForConditionalGeneration._from_config(
-        config, attn_implementation=_FLASH_ATTENTION, dtype=torch.bfloat16
+        config, attn_implementation="flash_attention_2", dtype=torch.bfloat16
     )
-    assert model.config.text_config._attn_implementation == _FLASH_ATTENTION
-    assert model.config.vision_config._attn_implementation == _FLASH_ATTENTION
+    assert model.config.text_config._attn_implementation == "flash_attention_2"
+    assert model.config.vision_config._attn_implementation == "flash_attention_2"
     return model.cuda().eval()
 
 
@@ -299,9 +296,9 @@ def _last_token_nll(logits, tokens):
 
 
 def _state_passing_embedding_grads(model, batch):
-    """Input-embedding gradients of the first packed chain's end loss through the actor's state-passing inputs."""
+    """Input-embedding gradients of the last chain's end loss through the actor's state-passing inputs."""
     actor = _actor_for(model, segment_length=_SEGMENT)
-    actor.arch_adapter.patch_model(model, None)
+    actor.arch_adapter.patch_model(model, actor.args)
     inputs = actor._get_model_inputs_args(batch)
     embeds = model.get_input_embeddings()(inputs.pop("input_ids")).detach().requires_grad_()
     end = batch["cu_seqlens_host"][len(batch["unconcat_tokens"])]
@@ -351,7 +348,12 @@ def test_state_passing_gradient_reaches_the_first_segment_as_in_the_unroll(linea
     start = batch["cu_seqlens_host"][1]
     reference = _segmentwise_embedding_grads(fp32_model, chains[1], monkeypatch)[:_SEGMENT]
 
-    bf16_model = _tiny_text_model(linear_head_dim)
+    # the OPD env ships FlashAttention 4 only: FlashAttention 2 has no torch 2.13 build, as wheel or on the Hub
+    bf16_model = Qwen3_5ForCausalLM._from_config(
+        Qwen3_5TextConfig(**_text_config(linear_head_dim)),
+        attn_implementation="flash_attention_4",
+        dtype=torch.bfloat16,
+    ).cuda()
     bf16_model.load_state_dict(fp32_model.state_dict())
     # transformers falls back to torch paths that ignore seq_idx and cu_seqlens when a package is missing
     kernels = {}

@@ -9,6 +9,7 @@ Covers:
     per-tensor revert semantics turns them red.
 """
 
+import inspect
 import itertools
 import sys
 from types import SimpleNamespace
@@ -512,7 +513,9 @@ def test_state_passing_hands_attention_conv_and_scan_their_own_boundaries(monkey
         out = F.scaled_dot_product_attention(query, key, value, scale=scaling, enable_gqa=True)
         return out.transpose(1, 2), None
 
-    conv, chunk = modeling_qwen3_5.causal_conv1d_fn, modeling_qwen3_5.torch_chunk_gated_delta_rule
+    # compute with HF's torch references: the kernels picked at import (causal_conv1d, FLA) need a GPU
+    conv = inspect.unwrap(modeling_qwen3_5.causal_conv1d_fn)
+    chunk = inspect.unwrap(modeling_qwen3_5.torch_chunk_gated_delta_rule)
 
     def conv_spy(*args, seq_idx=None, **kwargs):
         seen["conv"].append(seq_idx)
@@ -532,7 +535,7 @@ def test_state_passing_hands_attention_conv_and_scan_their_own_boundaries(monkey
     actor = object.__new__(FSDPTrainRayActor)
     actor.args = SimpleNamespace(backend=SimpleNamespace(state_passing_segment_length=4))
     actor.arch_adapter = _adapter("qwen3_5_text")
-    actor.arch_adapter.patch_model(model, None)
+    actor.arch_adapter.patch_model(model, actor.args)
     batch = dict(
         _packed_boundaries(11, 5, pad=4),
         tokens=torch.arange(1, 21).view(1, -1),

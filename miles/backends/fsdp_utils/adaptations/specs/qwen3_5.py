@@ -28,7 +28,8 @@ class Qwen35Adapter(ArchAdapter):
 
     def patch_model(self, model, args):
         keep_packing_kwargs_out_of_vision(model)
-        # inert unless the state-passing packing kwargs carry the chains
+        if args is None or args.backend.state_passing_segment_length is None:
+            return
         for layer in model.modules():
             if type(layer).__name__.endswith("DecoderLayer"):
                 layer.register_forward_pre_hook(_route_gdn_chains, with_kwargs=True)
