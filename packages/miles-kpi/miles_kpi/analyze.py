@@ -636,11 +636,16 @@ def throughput(updates, done, tokens, partial, lossy, gpus, lo, hi, ka):
 def pack_kpis(packs, calls, dropped, lo, hi):
     """The adapter's prefix check per attempt (one 'opd_attempt_pack' line, before any filtering): an attempt with n
     successful calls has max(n - 1, 0) checked transitions; each mismatch starts a new chain at the actual prompt.
-    Coverage: of the native calls ('calls', those without generated IDs included) of the attempts no teacher
-    rejection dropped, the (sample_index, call_index) pairs with an 'opd_teacher_call' line."""
-    scored = {}
+    Coverage, for the attempts packed in the window that no teacher rejection dropped (not the calls ending in the
+    window of the horizon histogram): of their native calls ('calls', those without generated IDs included) the
+    (sample_index, call_index) pairs with an 'opd_teacher_call' line anywhere in the log; a line without call_index
+    pairs with no call and marks its attempt as unpaired."""
+    scored, unpaired = {}, set()
     for c in calls:
-        scored.setdefault(c["sample_index"], set()).add(c.get("call_index"))
+        if c.get("call_index") is None:
+            unpaired.add(c["sample_index"])
+        else:
+            scored.setdefault(c["sample_index"], set()).add(c["call_index"])
     out = {}
     for pack in (p for p in packs if lo <= p["t"] < hi):
         row = out.setdefault(
@@ -653,6 +658,7 @@ def pack_kpis(packs, calls, dropped, lo, hi):
                 "extra_prefix_tokens": 0,
                 "scored_calls": 0,
                 "native_calls": 0,
+                "kept_attempts_with_unpaired_call_lines": 0,
             },
         )
         row["attempts"] += 1
@@ -663,11 +669,14 @@ def pack_kpis(packs, calls, dropped, lo, hi):
         if pack["sample_index"] not in dropped:
             row["scored_calls"] += len(scored.get(pack["sample_index"], ()))
             row["native_calls"] += pack["calls"]
+            row["kept_attempts_with_unpaired_call_lines"] += pack["sample_index"] in unpaired
     for row in out.values():
         row["mismatch_rate"] = f"{row['mismatches']} / {row['transitions']}" + (
             "" if row["transitions"] else " (unbestimmt)"
         )
-        row["scored_native_calls_of_kept_attempts"] = f"{row.pop('scored_calls')} / {row.pop('native_calls')}"
+        row["scored_native_calls_of_kept_attempts_packed_in_window"] = (
+            f"{row.pop('scored_calls')} / {row.pop('native_calls')}"
+        )
     return out or "NICHT ERFASST (keine opd_attempt_pack-Zeile im Fenster)"
 
 
@@ -676,17 +685,18 @@ def rejection_kpis(calls, rejections, settled, lo, hi):
     whose earlier scored calls stay teacher load. The dropped set comes from all lines up to the end of the data, as
     a rejection may follow scored calls across a cycle edge. An attempt with a line in the window is settled once its
     last line lies within a closed rollout phase (before 'settled'); later ones may still be rejected and stay
-    provisional, so dropped / settled attempts count the same attempts."""
+    provisional, so dropped / settled attempts count the same attempts. Attempts and delivered positions come from
+    every answered HTTP request at its own end; only the count of native calls groups the chunks of one call."""
     if not calls and not rejections:
         return "NICHT ERFASST (keine opd_teacher_call- oder opd_teacher_rejection-Zeile)"
     dropped = {r["sample_index"] for r in rejections}
     natives = native_calls(calls)
     family, latest = {}, {}
-    for line in [*natives, *rejections]:
+    for line in [*calls, *rejections]:
         family.setdefault(line["sample_index"], line.get("family") or "?")
         latest[line["sample_index"]] = max(latest.get(line["sample_index"], line["t_done"]), line["t_done"])
     out = {}
-    for line in [*natives, *rejections]:
+    for line in [*calls, *rejections]:
         if lo <= line["t_done"] < hi:
             out.setdefault(family[line["sample_index"]], {"attempts": set()})["attempts"].add(line["sample_index"])
     for f, row in out.items():
@@ -694,7 +704,7 @@ def rejection_kpis(calls, rejections, settled, lo, hi):
         settled_attempts = {s for s in attempts if latest[s] <= settled}
         here = [r for r in rejections if lo <= r["t_done"] < hi and family[r["sample_index"]] == f]
         own = [c for c in natives if lo <= c["t_done"] < hi and family[c["sample_index"]] == f]
-        lost = [c for c in own if c["sample_index"] in dropped]
+        answers = [c for c in calls if lo <= c["t_done"] < hi and family[c["sample_index"]] == f]
         row["dropped_of_settled_attempts"] = f"{len(settled_attempts & dropped)} / {len(settled_attempts)}"
         row["provisional_attempts"] = len(attempts - settled_attempts)
         row["rejections_by_status"] = {
@@ -705,9 +715,10 @@ def rejection_kpis(calls, rejections, settled, lo, hi):
         }
         row["rejected_request_seconds"] = sum(r["t_done"] - r["t_send"] for r in here)
         row["rejected_response_bytes"] = sum(r["response_bytes"] for r in here)
-        row["scored_calls_of_dropped_attempts"] = f"{len(lost)} / {len(own)}"
+        row["scored_calls_of_dropped_attempts"] = f"{sum(c['sample_index'] in dropped for c in own)} / {len(own)}"
         row["scored_positions_of_dropped_attempts"] = (
-            f"{sum(c['positions'] for c in lost)} / {sum(c['positions'] for c in own)}"
+            f"{sum(c['positions'] for c in answers if c['sample_index'] in dropped)} / "
+            f"{sum(c['positions'] for c in answers)}"
         )
     return out
 
@@ -764,7 +775,15 @@ def horizon_kpis(processes, calls, rejections, requests, done, complete, segment
     out["trained_target_tokens_of_dropped_attempts"] = (
         None
         if dropped and any(e["targets"] and e["sample_index"] not in family for e in consumed)
-        else sum(b - a for e in consumed if e["sample_index"] in dropped for a, b in e["targets"])
+        else {
+            f: sum(
+                b - a
+                for e in consumed
+                if e["sample_index"] in dropped and family.get(e["sample_index"], "?") == f
+                for a, b in e["targets"]
+            )
+            for f in sorted({family.get(s, "?") for s in dropped})
+        }
     )
     out["rollouts_left_out_incomplete"] = sorted(
         {e["rollout_id"] for p in processes for e in p["train_tokens"] if e["rollout_id"] not in complete}
@@ -961,8 +980,8 @@ def bottlenecks(result):
     lost = horizon["trained_target_tokens_of_dropped_attempts"]
     if lost is None:
         flags.append("Trainierte Ziel-Tokens verworfener Versuche unbekannt (Trainerzeile ohne Lehrerzeile)")
-    elif lost:
-        flags.append(f"WIDERSPRUCH zum 4xx-Vertrag: {lost} trainierte Ziel-Tokens verworfener Versuche (Soll 0)")
+    elif any(lost.values()):
+        flags.append(f"WIDERSPRUCH zum 4xx-Vertrag: trainierte Ziel-Tokens verworfener Versuche {lost} (Soll 0)")
         for f, chain in horizon["chains_by_family"].items():
             if f not in trained:
                 flags.append(f"Horizont {f}: trainierte Ziele unbekannt (kein train_tokens dieser Familie)")
