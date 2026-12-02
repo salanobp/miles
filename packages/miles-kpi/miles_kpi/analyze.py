@@ -633,25 +633,83 @@ def throughput(updates, done, tokens, partial, lossy, gpus, lo, hi, ka):
     return out
 
 
-def pack_kpis(packs, lo, hi):
+def pack_kpis(packs, calls, dropped, lo, hi):
     """The adapter's prefix check per attempt (one 'opd_attempt_pack' line, before any filtering): an attempt with n
-    successful calls has max(n - 1, 0) checked transitions; each mismatch starts a new chain at the actual prompt."""
+    successful calls has max(n - 1, 0) checked transitions; each mismatch starts a new chain at the actual prompt.
+    Coverage: of the native calls ('calls', those without generated IDs included) of the attempts no teacher
+    rejection dropped, the (sample_index, call_index) pairs with an 'opd_teacher_call' line."""
+    scored = {}
+    for c in calls:
+        scored.setdefault(c["sample_index"], set()).add(c.get("call_index"))
     out = {}
     for pack in (p for p in packs if lo <= p["t"] < hi):
         row = out.setdefault(
             pack.get("family") or "?",
-            {"attempts": 0, "attempts_with_split": 0, "mismatches": 0, "transitions": 0, "extra_prefix_tokens": 0},
+            {
+                "attempts": 0,
+                "attempts_with_split": 0,
+                "mismatches": 0,
+                "transitions": 0,
+                "extra_prefix_tokens": 0,
+                "scored_calls": 0,
+                "native_calls": 0,
+            },
         )
         row["attempts"] += 1
         row["attempts_with_split"] += pack["chains"] > 1
         row["mismatches"] += pack["mismatches"]
         row["transitions"] += pack["transitions"]
         row["extra_prefix_tokens"] += pack["extra_prefix_tokens"]
+        if pack["sample_index"] not in dropped:
+            row["scored_calls"] += len(scored.get(pack["sample_index"], ()))
+            row["native_calls"] += pack["calls"]
     for row in out.values():
         row["mismatch_rate"] = f"{row['mismatches']} / {row['transitions']}" + (
             "" if row["transitions"] else " (unbestimmt)"
         )
+        row["scored_native_calls_of_kept_attempts"] = f"{row.pop('scored_calls')} / {row.pop('native_calls')}"
     return out or "NICHT ERFASST (keine opd_attempt_pack-Zeile im Fenster)"
+
+
+def rejection_kpis(calls, rejections, settled, lo, hi):
+    """Teacher 4xx per family ('opd_teacher_rejection', one line per rejected request): it drops its whole attempt,
+    whose earlier scored calls stay teacher load. The dropped set comes from all lines up to the end of the data, as
+    a rejection may follow scored calls across a cycle edge. An attempt with a line in the window is settled once its
+    last line lies within a closed rollout phase (before 'settled'); later ones may still be rejected and stay
+    provisional, so dropped / settled attempts count the same attempts."""
+    if not calls and not rejections:
+        return "NICHT ERFASST (keine opd_teacher_call- oder opd_teacher_rejection-Zeile)"
+    dropped = {r["sample_index"] for r in rejections}
+    natives = native_calls(calls)
+    family, latest = {}, {}
+    for line in [*natives, *rejections]:
+        family.setdefault(line["sample_index"], line.get("family") or "?")
+        latest[line["sample_index"]] = max(latest.get(line["sample_index"], line["t_done"]), line["t_done"])
+    out = {}
+    for line in [*natives, *rejections]:
+        if lo <= line["t_done"] < hi:
+            out.setdefault(family[line["sample_index"]], {"attempts": set()})["attempts"].add(line["sample_index"])
+    for f, row in out.items():
+        attempts = row.pop("attempts")
+        settled_attempts = {s for s in attempts if latest[s] <= settled}
+        here = [r for r in rejections if lo <= r["t_done"] < hi and family[r["sample_index"]] == f]
+        own = [c for c in natives if lo <= c["t_done"] < hi and family[c["sample_index"]] == f]
+        lost = [c for c in own if c["sample_index"] in dropped]
+        row["dropped_of_settled_attempts"] = f"{len(settled_attempts & dropped)} / {len(settled_attempts)}"
+        row["provisional_attempts"] = len(attempts - settled_attempts)
+        row["rejections_by_status"] = {
+            s: sum(r["status"] == s for r in here) for s in sorted({r["status"] for r in here})
+        }
+        row["rejection_reasons"] = {
+            s: sum(r["reason"] == s for r in here) for s in sorted({r["reason"] for r in here})
+        }
+        row["rejected_request_seconds"] = sum(r["t_done"] - r["t_send"] for r in here)
+        row["rejected_response_bytes"] = sum(r["response_bytes"] for r in here)
+        row["scored_calls_of_dropped_attempts"] = f"{len(lost)} / {len(own)}"
+        row["scored_positions_of_dropped_attempts"] = (
+            f"{sum(c['positions'] for c in lost)} / {sum(c['positions'] for c in own)}"
+        )
+    return out
 
 
 def horizon_kpis(processes, calls, requests, done, complete, segment, lo, hi, ka):
@@ -908,6 +966,15 @@ def bottlenecks(result):
                 for f, v in packing.items()
             )
         )
+    rejected = result["teacher_rejections"]
+    if isinstance(rejected, dict):
+        flags.append(
+            "Lehrerablehnungen, verworfene von abgeschlossenen Versuchen: "
+            + "; ".join(
+                f"{f}: {v['dropped_of_settled_attempts']} ({v['provisional_attempts']} vorläufig)"
+                for f, v in rejected.items()
+            )
+        )
     tail = rollout.get("last_10pct_attempts_share_of_rollout_phase", {}).get("median")
     if tail and tail > 0.25:
         flags.append(f"NACHZÜGLER: die letzten 10 % der Versuche belegen im Median {tail:.0%} der Rollout-Phase")
@@ -1040,6 +1107,7 @@ def main():
     servers = list(ka.jsonl(args.kpi / "servers.jsonl"))
     calls = log_records(args.log, "opd_teacher_call")
     packs = log_records(args.log, "opd_attempt_pack")
+    rejections = log_records(args.log, "opd_teacher_rejection")
     requests = request_rows(args.kpi, ka)
     timings = timing_files(args.timing, ka)
     stamps = [t for p in processes for _, a, b in p["phases"] for t in (a, b) if t != float("inf")]
@@ -1047,6 +1115,7 @@ def main():
     # Sidecar, servers and workers keep reporting while a long teacher, sandbox or training call leaves miles silent.
     stamps += [row[0] for row in gpu_rows or []] + [row["unix"] for row in servers if "unix" in row]
     stamps += [t for c in calls for t in (c["t_send"], c["t_parsed"])]
+    stamps += [t for r in rejections for t in (r["t_send"], r["t_done"])]
     stamps += [t for rows in requests.values() for r in rows for t in (r["arrive"], r["sent"]) if t]
     stamps += [e["t"] + offset for _, events, offset in timings for e in events if "t" in e]
     if not stamps and not args.window:
@@ -1210,6 +1279,12 @@ def main():
             }
         )
     window_memory = [r for r in memory_rows if lo <= r["unix"] < hi]
+    dropped = {r["sample_index"] for r in rejections}
+    # teacher scoring of an attempt ends inside its rollout phase
+    settled = max(
+        (b for p in processes if p["role"] == "rollout_manager" for n, _, b in finished[p["file"]] if n == "rollout"),
+        default=-math.inf,
+    )
     result = {
         "window_unix": [lo, hi],
         "window_seconds": hi - lo,
@@ -1242,8 +1317,19 @@ def main():
         "gpus": gpu_kpis(gpu_rows, devices, labels, lo, hi),
         "teacher": teacher,
         "worker_timing": workers,
-        "horizon": horizon_kpis(processes, calls, requests, done, rollout_tokens, args.segment_length, lo, hi, ka),
-        "prefix_packing": pack_kpis(packs, lo, hi),
+        "horizon": horizon_kpis(
+            processes,
+            [c for c in calls if c["sample_index"] not in dropped],
+            requests,
+            done,
+            rollout_tokens,
+            args.segment_length,
+            lo,
+            hi,
+            ka,
+        ),
+        "prefix_packing": pack_kpis(packs, calls, dropped, lo, hi),
+        "teacher_rejections": rejection_kpis(calls, rejections, settled, lo, hi),
         "expected_servers": expected,
         "student_feed": student_feed,
         "servers": server_values,
@@ -1385,6 +1471,7 @@ def main():
     lines += ["", "## Lehrer-Anfragen", json.dumps(teacher, ensure_ascii=False)]
     lines += ["", f"## Horizont (S = {args.segment_length})", json.dumps(result["horizon"], ensure_ascii=False)]
     lines += ["", "## Präfixpackung je Familie", json.dumps(result["prefix_packing"], ensure_ascii=False)]
+    lines += ["", "## Lehrerablehnungen je Familie", json.dumps(result["teacher_rejections"], ensure_ascii=False)]
     lines += ["", "## Erwartete Server"]
     lines += [
         f"- {v['name']} :{port}: vom Sidecar gefunden {'ja' if v['found_by_sidecar'] else 'NEIN'}, Scrapes ok "
