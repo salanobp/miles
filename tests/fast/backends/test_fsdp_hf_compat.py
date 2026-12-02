@@ -495,6 +495,64 @@ def test_gated_deltanet_kernels_receive_packed_boundaries(monkeypatch):
     assert seen["seq_idx"].tolist() == [[0, 0, 0, 1, 1]]
 
 
+def test_state_passing_hands_attention_conv_and_scan_their_own_boundaries(monkeypatch):
+    """Chains of 11 and 5 tokens cut every 4, then 4 pad tokens, through the actor's real forward inputs: attention,
+    the causal conv and all four position axes restart per segment, the GatedDeltaNet scan only per chain."""
+    import torch.nn.functional as F
+    from transformers import AttentionInterface, Qwen3_5TextConfig
+    from transformers.models.qwen3_5 import modeling_qwen3_5
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM
+
+    from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
+
+    seen = {"attention": [], "conv": [], "scan": [], "rope": []}
+
+    def attention_stand_in(module, query, key, value, attention_mask, scaling=None, **kwargs):
+        seen["attention"].append(kwargs)
+        out = F.scaled_dot_product_attention(query, key, value, scale=scaling, enable_gqa=True)
+        return out.transpose(1, 2), None
+
+    conv, chunk = modeling_qwen3_5.causal_conv1d_fn, modeling_qwen3_5.torch_chunk_gated_delta_rule
+
+    def conv_spy(*args, seq_idx=None, **kwargs):
+        seen["conv"].append(seq_idx)
+        return conv(*args, **kwargs)
+
+    def scan_spy(*args, cu_seqlens=None, **kwargs):
+        seen["scan"].append(cu_seqlens)
+        return chunk(*args, **kwargs)
+
+    monkeypatch.setitem(AttentionInterface._global_mapping, "attention_stand_in", attention_stand_in)
+    monkeypatch.setattr(modeling_qwen3_5, "causal_conv1d_fn", conv_spy)
+    monkeypatch.setattr(modeling_qwen3_5, "torch_chunk_gated_delta_rule", scan_spy)
+    cfg = Qwen3_5TextConfig(**_TINY_QWEN3_5_TEXT)
+    cfg._attn_implementation = "attention_stand_in"
+    model = Qwen3_5ForCausalLM(cfg).eval()
+    model.model.rotary_emb.register_forward_pre_hook(lambda module, args: seen["rope"].append(args[1]))
+    actor = object.__new__(FSDPTrainRayActor)
+    actor.args = SimpleNamespace(backend=SimpleNamespace(state_passing_segment_length=4))
+    actor.arch_adapter = _adapter("qwen3_5_text")
+    actor.arch_adapter.patch_model(model, None)
+    batch = dict(
+        _packed_boundaries(11, 5, pad=4),
+        tokens=torch.arange(1, 21).view(1, -1),
+        position_ids=torch.tensor([[*range(11), *range(5), 0, 0, 0, 0]]),  # get_batch's: per sample, 0 on the pad
+        unconcat_tokens=[torch.arange(11), torch.arange(5)],
+    )
+    with torch.no_grad():
+        model(**actor._get_model_inputs_args(batch))
+
+    positions = [[0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 0, 1, 2, 3, 0, 0, 1, 2, 3]]
+    assert [chains.tolist() for chains in seen["scan"]] == [[0, 11, 16, 20]]
+    assert [seq_idx.tolist() for seq_idx in seen["conv"]] == [[[0] * 4 + [1] * 4 + [2] * 3 + [3] * 4 + [4] + [5] * 4]]
+    (attention,) = seen["attention"]
+    assert attention["cu_seq_lens_q"].tolist() == attention["cu_seq_lens_k"].tolist() == [0, 4, 8, 11, 15, 16, 20]
+    assert attention["max_length_q"] == attention["max_length_k"] == 4
+    assert attention["position_ids"].tolist() == positions
+    assert "gdn_cu_seq_lens" not in attention
+    assert [rope.tolist() for rope in seen["rope"]] == [[positions] * 3]
+
+
 def test_qwen3_5_vision_tower_never_sees_language_model_packing_kwargs(monkeypatch):
     """HF hands the language model's kwargs to the vision tower. Its flash attention overrides the
     boundary kwargs with its own, but the rest (`seq_idx`) still arrives unless the guard drops it."""

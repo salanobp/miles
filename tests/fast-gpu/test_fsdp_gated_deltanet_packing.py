@@ -8,12 +8,15 @@ from tests.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=300, suite="stage-b-2-gpu-h200", labels=["fsdp"], hardware=["hopper"])
 
+import inspect
 import itertools
+import math
 from types import SimpleNamespace
 
 import pytest
 import torch
 from transformers import Qwen3_5Config, Qwen3_5TextConfig
+from transformers.models.qwen3_5 import modeling_qwen3_5
 from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5ForCausalLM, Qwen3_5ForConditionalGeneration
 
 from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
@@ -31,6 +34,9 @@ _LEAK_MARGIN = 10
 _VOCAB = 512
 # 128 is the linear-attention head size of the released Qwen3.5 checkpoints, which FLA 0.5 runs on its
 # FlashQLA kernel on Hopper; every other size runs on FLA's Triton kernels.
+# the env ships FlashAttention 4 only; FlashAttention 2 has no torch 2.13 build, as wheel or on the Hub
+_FLASH_ATTENTION = "flash_attention_4"
+
 _LINEAR_HEAD_DIMS = pytest.mark.parametrize("linear_head_dim", [64, 128], ids=lambda dim: f"linear_head_dim_{dim}")
 
 
@@ -62,7 +68,7 @@ def _tiny_text_model(linear_head_dim):
     torch.manual_seed(0)
     model = Qwen3_5ForCausalLM._from_config(
         Qwen3_5TextConfig(**_text_config(linear_head_dim)),
-        attn_implementation="flash_attention_2",
+        attn_implementation=_FLASH_ATTENTION,
         dtype=torch.bfloat16,
     )
     return model.cuda().eval()
@@ -91,10 +97,10 @@ def _tiny_vision_language_model(linear_head_dim):
         vision_end_token_id=_VISION_END,
     )
     model = Qwen3_5ForConditionalGeneration._from_config(
-        config, attn_implementation="flash_attention_2", dtype=torch.bfloat16
+        config, attn_implementation=_FLASH_ATTENTION, dtype=torch.bfloat16
     )
-    assert model.config.text_config._attn_implementation == "flash_attention_2"
-    assert model.config.vision_config._attn_implementation == "flash_attention_2"
+    assert model.config.text_config._attn_implementation == _FLASH_ATTENTION
+    assert model.config.vision_config._attn_implementation == _FLASH_ATTENTION
     return model.cuda().eval()
 
 
@@ -120,8 +126,13 @@ def _packed_batch(docs, padded_length):
     )
 
 
-def _actor_for(model):
+def _backend_args(segment_length=None):
+    return SimpleNamespace(backend=SimpleNamespace(state_passing_segment_length=segment_length))
+
+
+def _actor_for(model, segment_length=None):
     actor = object.__new__(FSDPTrainRayActor)
+    actor.args = _backend_args(segment_length)
     actor.arch_adapter = resolve_arch_adapter(model.config)
     return actor
 
@@ -279,9 +290,103 @@ def test_packed_image_document_matches_the_image_document_run_alone(linear_head_
     assert stock_gaps[1] >= _LEAK_MARGIN * tolerance
 
 
+_SEGMENT = 64  # one FLA chunk, so segment boundaries fall on chunk boundaries as they do at 16,384
+
+
+def _last_token_nll(logits, tokens):
+    """The loss only at a chain's end, so any gradient on its first segment came through the carried state."""
+    return -torch.log_softmax(logits[-2].float(), dim=-1)[tokens[-1]]
+
+
+def _state_passing_embedding_grads(model, batch):
+    """Input-embedding gradients of the first packed chain's end loss through the actor's state-passing inputs."""
+    actor = _actor_for(model, segment_length=_SEGMENT)
+    actor.arch_adapter.patch_model(model, None)
+    inputs = actor._get_model_inputs_args(batch)
+    embeds = model.get_input_embeddings()(inputs.pop("input_ids")).detach().requires_grad_()
+    end = batch["cu_seqlens_host"][len(batch["unconcat_tokens"])]
+    _last_token_nll(model(inputs_embeds=embeds, **inputs).logits[0, :end], batch["tokens"][0, :end]).backward()
+    return embeds.grad[0].float()
+
+
+def _segmentwise_embedding_grads(model, chain, monkeypatch):
+    """The unroll the packed forward must equal: one forward per segment, each handing every GatedDeltaNet's final
+    state to the same layer of the next, kept in the graph, and the loss at the chain's end."""
+    chunk = modeling_qwen3_5.torch_chunk_gated_delta_rule
+    carried, handed = [], []
+
+    def carrying_chunk(*args, initial_state=None, output_final_state=False, **kwargs):
+        state = carried[len(handed)] if carried else None
+        out, final_state = chunk(*args, initial_state=state, output_final_state=True, **kwargs)
+        handed.append(final_state)
+        return out, None
+
+    embeds = model.get_input_embeddings()(chain.view(1, -1)).detach().requires_grad_()
+    with monkeypatch.context() as patch:
+        patch.setattr(modeling_qwen3_5, "torch_chunk_gated_delta_rule", carrying_chunk)
+        for start in range(0, chain.numel(), _SEGMENT):
+            segment = embeds[:, start : start + _SEGMENT]
+            positions = torch.arange(segment.size(1), device="cuda").view(1, -1)
+            logits = model(inputs_embeds=segment, position_ids=positions, use_cache=False).logits
+            carried, handed = handed, []
+    _last_token_nll(logits[0], chain).backward()
+    return embeds.grad[0].float()
+
+
+@_LINEAR_HEAD_DIMS
+def test_state_passing_gradient_reaches_the_first_segment_as_in_the_unroll(linear_head_dim, monkeypatch):
+    """Full BPTT: a chain of three segments packed after another chain, its loss only at the end. The gradient on its
+    first segment's input embeddings, which only the carried GatedDeltaNet state connects to the loss, matches the
+    fp32 segment-wise unroll; the bf16 production kernels (FLA, causal_conv1d, flash attention) stay close to it."""
+    torch.manual_seed(0)
+    fp32_model = Qwen3_5ForCausalLM._from_config(
+        Qwen3_5TextConfig(**_text_config(linear_head_dim)), attn_implementation="sdpa", dtype=torch.float32
+    ).cuda()
+    for module in fp32_model.modules():
+        if type(module).__name__.endswith("GatedDeltaNet"):
+            # the slowest decay the init draws: at random ones the state forgets segment 1 before the loss
+            module.A_log.data.fill_(math.log(0.01))
+    chains = [_random_tokens(70, seed=0), _random_tokens(2 * _SEGMENT + 37, seed=1)]
+    batch = _packed_batch(chains, padded_length=256)
+    start = batch["cu_seqlens_host"][1]
+    reference = _segmentwise_embedding_grads(fp32_model, chains[1], monkeypatch)[:_SEGMENT]
+
+    bf16_model = _tiny_text_model(linear_head_dim)
+    bf16_model.load_state_dict(fp32_model.state_dict())
+    # transformers falls back to torch paths that ignore seq_idx and cu_seqlens when a package is missing
+    kernels = {}
+    for name in ("causal_conv1d_fn", "torch_chunk_gated_delta_rule"):
+        function = getattr(modeling_qwen3_5, name)
+        resolved = inspect.getclosurevars(function).nonlocals.get("implementation", function)
+        kernels[name] = inspect.unwrap(resolved).__module__
+    print(f"kernels {kernels}, bf16 attention {bf16_model.config._attn_implementation}")
+    assert modeling_qwen3_5.__name__ not in kernels.values(), f"a torch fallback ignores the boundaries: {kernels}"
+    grads = {}
+    for name, model in (("fp32", fp32_model), ("bf16", bf16_model)):
+        model.zero_grad(set_to_none=True)
+        model.gradient_checkpointing_enable()
+        model.train()
+        grads[name] = _state_passing_embedding_grads(model, batch)
+
+    first_segment = {name: grad[start : start + _SEGMENT] for name, grad in grads.items()}
+    relative_l2 = {name: ((grad - reference).norm() / reference.norm()).item() for name, grad in first_segment.items()}
+    fp32_max_abs = (first_segment["fp32"] - reference).abs().max().item()
+    cosine = torch.nn.functional.cosine_similarity(first_segment["bf16"].flatten(), reference.flatten(), dim=0).item()
+    print(
+        f"first-segment embedding gradient vs fp32 unroll: |ref| {reference.norm().item():.3e}, "
+        f"rel L2 {relative_l2}, fp32 max abs {fp32_max_abs:.3e}, bf16 cosine {cosine:.6f}"
+    )
+    assert reference.norm() > 0
+    assert relative_l2["fp32"] <= 1e-3 and fp32_max_abs <= 1e-5
+    assert torch.isfinite(first_segment["bf16"]).all() and first_segment["bf16"].norm() > 0
+    assert relative_l2["bf16"] <= 0.05 and cosine >= 0.995
+    assert all(not grad[:start].any() for grad in grads.values())  # the chain packed before is nobody's context
+
+
 def test_building_packing_kwargs_never_syncs_the_device():
     """A host-device sync on every micro-batch from sizing `seq_idx` with a device-side length."""
     actor = object.__new__(FSDPTrainRayActor)
+    actor.args = _backend_args()
     actor.arch_adapter = resolve_arch_adapter(SimpleNamespace(model_type="qwen3_5"))
     docs = [_random_tokens(length, seed) for seed, length in enumerate((37, 64, 129))]
     batch = _packed_batch(docs, padded_length=256)
@@ -301,6 +406,7 @@ def test_building_packing_kwargs_never_syncs_the_device():
 def test_building_attention_boundaries_never_syncs_the_device():
     """Stock HF attention gets the pad tail as 1-token segments, built on the device from host lengths."""
     actor = object.__new__(FSDPTrainRayActor)
+    actor.args = _backend_args()
     actor.arch_adapter = resolve_arch_adapter(SimpleNamespace(model_type="qwen3"))
     docs = [_random_tokens(length, seed) for seed, length in enumerate((37, 64, 129))]
     batch = _packed_batch(docs, padded_length=256)

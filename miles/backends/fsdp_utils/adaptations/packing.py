@@ -40,6 +40,9 @@ def packed_seq_context(position_ids: torch.Tensor | None) -> PackedSeqContext | 
 
 HF_PACKING_KWARG_NAMES = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k", "seq_idx"})
 
+# under state passing, the chain boundaries the GatedDeltaNet scan runs between (the other kwargs then hold segments)
+GDN_CHAIN_KWARG = "gdn_cu_seq_lens"
+
 
 def hf_attention_packing_kwargs(
     *, cu_seqlens: torch.Tensor, cu_seqlens_host: tuple[int, ...], num_documents: int
@@ -84,6 +87,30 @@ def hf_packing_kwargs(
         "max_length_k": max_seqlen,
         "seq_idx": seq_idx.unsqueeze(0),
     }
+
+
+def state_passing_packing_kwargs(
+    *, cu_seqlens: torch.Tensor, cu_seqlens_host: tuple[int, ...], num_documents: int, segment_length: int
+) -> dict[str, object]:
+    """``hf_packing_kwargs`` for state passing: each document is one chain cut every ``segment_length`` tokens.
+
+    As in SGLang's state passing, attention, the causal conv and the positions restart at every segment, so
+    ``cu_seq_lens_*``, ``max_length_*``, ``seq_idx`` and ``position_ids`` hold segments. Only the GatedDeltaNet scan
+    runs between the chain boundaries under ``GDN_CHAIN_KWARG``, which carries its state, and its gradient, through
+    a chain. The pad tail stays one segment and one chain of its own, so it is nobody's context.
+    """
+    documents = itertools.pairwise(cu_seqlens_host[: num_documents + 1])
+    segments = sorted({*cu_seqlens_host, *(s for start, end in documents for s in range(start, end, segment_length))})
+    bounds = torch.tensor(segments, dtype=cu_seqlens.dtype).to(cu_seqlens.device, non_blocking=True)
+    kwargs = hf_packing_kwargs(
+        cu_seqlens=bounds,
+        cu_seqlens_host=tuple(segments),
+        max_seqlen=max(end - start for start, end in itertools.pairwise(segments)),
+    )
+    segment_starts = bounds[:-1].repeat_interleave(bounds.diff(), output_size=segments[-1])
+    kwargs["position_ids"] = (torch.arange(segments[-1], device=bounds.device) - segment_starts).unsqueeze(0)
+    kwargs[GDN_CHAIN_KWARG] = cu_seqlens
+    return kwargs
 
 
 def keep_packing_kwargs_out_of_vision(model: nn.Module) -> None:

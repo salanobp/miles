@@ -430,6 +430,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
                 cu_seqlens_host=batch["cu_seqlens_host"],
                 max_seqlen=batch["max_seqlen"],
                 num_documents=len(batch["unconcat_tokens"]),
+                segment_length=self.args.backend.state_passing_segment_length,
             )
         )
 

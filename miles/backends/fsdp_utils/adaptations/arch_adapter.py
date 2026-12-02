@@ -41,10 +41,18 @@ class ArchAdapter:
         and the ref model, so it must be idempotent."""
 
     def packing_kwargs(
-        self, *, cu_seqlens: torch.Tensor, cu_seqlens_host: tuple[int, ...], max_seqlen: int, num_documents: int
+        self,
+        *,
+        cu_seqlens: torch.Tensor,
+        cu_seqlens_host: tuple[int, ...],
+        max_seqlen: int,
+        num_documents: int,
+        segment_length: int | None = None,
     ) -> dict[str, object]:
         """Extra forward kwargs that tell this architecture's modeling where the packed documents that
-        ``get_batch`` recorded start."""
+        ``get_batch`` recorded start; ``segment_length`` asks for state passing, which needs an override."""
+        if segment_length is not None:
+            raise ValueError(f"{type(self).__name__} has no state passing (--state-passing-segment-length)")
         if not self.passes_attention_packing_kwargs:
             return {}
         return hf_attention_packing_kwargs(

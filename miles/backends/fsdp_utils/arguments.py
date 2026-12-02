@@ -32,6 +32,9 @@ class FSDPArgs:
     warmup_ratio: float = 0.03
 
     attn_implementation: str = "flash_attention_2"
+    # Qwen3.5 state passing: each sample is one chain whose attention, causal conv and positions restart every this
+    # many tokens, while the GatedDeltaNet state carries through the whole chain. None packs each sample as one span.
+    state_passing_segment_length: int | None = None
 
     # Compute kernels. "hub" resolves the module-level kernels in plugins/hf_kernels/presets.py
     # from the Hugging Face Hub instead of the image's wheels; see plugins/hf_kernels/loader.py.
