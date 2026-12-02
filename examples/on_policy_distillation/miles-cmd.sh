@@ -7,6 +7,9 @@ set -euo pipefail
 source "$RUN_DIR/run.env"
 B=/ictstr01/scratch/users/franz.srambical/salan/distillation-rollouts
 
+# 48 attempts per student engine; one update per rollout: the global batch counts attempts (rollout_ids), and the
+# rollout replaces dropped attempts with the next prompts until it holds the full batch
+batch=${ROLLOUT_BATCH:-$((48 * STUDENTS))}
 offload=()
 if [[ $TRAINERS == 2 || ${OPD_OFFLOAD:-0} == 1 ]]; then
     offload=(--optimizer-cpu-offload)
@@ -18,12 +21,12 @@ exec "$MILES_PY" train.py \
     --hf-checkpoint $B/reports/eval-suite/exports/segcache-d1-v2-h2-distill/000708 \
     --loss-type sparse_reverse_kl --calculate-per-token-loss --state-passing-segment-length 16384 \
     --attn-implementation flash_attention_4 --gradient-checkpointing --lr 1e-6 "${offload[@]}" \
-    --micro-batch-size 1 --global-batch-size 144 \
+    --micro-batch-size 1 --global-batch-size "$batch" \
     --train-env-vars '{"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}' \
     --rollout-external-engine-addrs $STUDENT_ADDRS --rollout-num-gpus-per-engine 1 \
     --sglang-router-port "$ROUTER_PORT" --sglang-server-concurrency 48 \
     --prompt-data $B/reports/opd-miles-20261202/agents/coder/promptdata/opd-full.jsonl \
-    --num-rollout 4 --rollout-batch-size 144 --n-samples-per-prompt 1 --no-rollout-shuffle \
+    --num-rollout 4 --rollout-batch-size "$batch" --n-samples-per-prompt 1 --no-rollout-shuffle \
     --custom-generate-function-path examples.on_policy_distillation.native_attempt.generate \
     --opd-native-dir "$RUN_DIR/native" --opd-native-students "$STUDENTS" \
     --custom-rm-path miles.rollout.opd_sparse_teacher.reward_func --rm-url "$TEACHER_URL/generate" \
