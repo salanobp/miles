@@ -28,6 +28,8 @@ STEP_LABELS = (
 )
 QUALITY = ("rollout/repetition_frac", "rollout/truncated_ratio", "rollout/response_len/mean")
 SYNC = ("update_weights", "finalize_and_resume", "ici_")
+# token cap per rank and micro-batch of the build run (Orchestrator 23:27)
+MICRO_BATCH_TOKENS = 131072
 WORKER_SPANS = {
     "http_wait": "offene HTTP-Anfragen",
     "verify": "aktive Verifier",
@@ -636,6 +638,103 @@ def throughput(updates, done, tokens, partial, lossy, gpus, lo, hi, ka):
     return out
 
 
+def micro_batch_kpis(processes, finished, updates, done, complete, lossy, lo, hi, ka):
+    """AP-6 fill of the executed micro-batches per update and DP rank (Orchestrator 23:31, Planner 23:32 and 23:40):
+    context tokens of the consumed chains / (131072 x executed micro-batches), summed quotient-correctly over the
+    window, with the chains per local update, the micro-batches repacking could save at most (above ceil(tokens /
+    131072), per rank and so a loose bound: DP ranks run equally many micro-batches) and the rank's actor_train seconds
+    (inside the train phase that reports its rows). The observer gets the whole local shard: a row is one executed
+    micro-batch (a locally all-masked chain too) only with micro_batch_size 1 without dynamic batch size and a shard
+    of exactly global_batch_size / DP rows (get_data_iterator leaves a remainder unconsumed), and the technical DP
+    filler rows belong in the denominator only (PLAN.md, Füllquote im ersten Lauf). Neither is bound in the events
+    yet, so the window fill stays open with its reasons (rows above the cap and unequal row counts across the ranks
+    of an update add to them) and the raw estimate (every row a micro-batch and a chain) stands apart with its
+    absolute counts and the actor_train seconds. Counted are the rollouts with complete rows whose single update
+    completed in the window and was their only planned step (train/step == rollout/step, as miles logs rollout x
+    steps + step; rollout 0 cannot show it, and with wandb_always_use_train_step rollout/step is no rollout id); a
+    globally skipped zero step logs no update and stays out."""
+    if lossy:
+        return "NICHT ERFASST (Trainerzeilen verworfen oder Datei von Trainer-Rang 0 fehlt)"
+    steps = {}
+    for _, rollout, step in updates:
+        steps.setdefault(rollout, []).append(step)
+    counted = sorted(r for r, t in done.items() if lo <= t < hi)
+    single = {r for r in counted if r in complete and r > 0 and steps[r] == [r]}
+    per, closed = {}, {}
+    for proc in processes:
+        for e in (e for e in proc["train_tokens"] if e["rollout_id"] in single):
+            row = per.setdefault((e["rollout_id"], e["rank"]), {"lengths": [], "ts": e["ts"], "file": proc["file"]})
+            row["lengths"].append(e["total_length"])
+            row["ts"] = min(row["ts"], e["ts"])
+        for e in (e for e in proc["train_tokens_done"] if e["rollout_id"] in single):
+            closed.setdefault(e["rollout_id"], {})[e["rank"]] = e["rows"]
+    table = []
+    for (rollout, rank), row in sorted(per.items()):
+        phases = finished[row["file"]]
+        train = next(((a, b) for n, a, b in phases if n == "train" and a <= row["ts"] <= b), None)
+        inner = [(a, b) for n, a, b in phases if n == "actor_train" and train and train[0] <= a and b <= train[1]]
+        table.append(
+            {
+                "rollout": rollout,
+                "rank": rank,
+                "chains": len(row["lengths"]),
+                "context_tokens": sum(row["lengths"]),
+                "fill": sum(row["lengths"]) / (MICRO_BATCH_TOKENS * len(row["lengths"])),
+                # rank-seconds of the whole update and its overlap with the window; no inner phase is unknown, not 0
+                "actor_train_seconds": sum(b - a for a, b in inner) if inner else None,
+                "actor_train_seconds_in_window": (
+                    sum(max(0.0, min(b, hi) - max(a, lo)) for a, b in inner) if inner else None
+                ),
+            }
+        )
+    ranks = {}
+    for row in table:
+        ranks.setdefault(row["rank"], [0, 0])
+        ranks[row["rank"]][0] += row["context_tokens"]
+        ranks[row["rank"]][1] += row["chains"]
+    tokens = sum(row["context_tokens"] for row in table)
+    micro = sum(row["chains"] for row in table)
+    saved = sum(row["chains"] - math.ceil(row["context_tokens"] / MICRO_BATCH_TOKENS) for row in table)
+    over = sum(n > MICRO_BATCH_TOKENS for row in per.values() for n in row["lengths"])
+    unequal = sorted(r for r, rows in closed.items() if len(set(rows.values())) > 1)
+    reasons = [
+        "DP-Füllzeilen nicht gebunden",
+        "Verbrauch aller Zeilen nicht belegt (Shard = global_batch_size / DP und MBS 1 nicht in den Ereignissen)",
+    ]
+    reasons += [f"{over} / {micro} Zeilen über der Kappe"] if over else []
+    reasons += [f"ungleiche Zeilenzahlen der Ränge in Updates {unequal}"] if unequal else []
+    timed = [row for row in table if row["actor_train_seconds"] is not None]
+    return {
+        "fill": f"OFFEN ({'; '.join(reasons)})",
+        "technical_filler_slots": None,
+        "raw_estimate": {
+            "assumption": "jede train_tokens-Zeile eine ausgeführte Mikrobatch und eine echte Kette; rollout/step = "
+            "Rollout-ID (wandb_always_use_train_step aus)",
+            "context_tokens": tokens,
+            "rank_micro_batches": micro,
+            "fill": tokens / (MICRO_BATCH_TOKENS * micro) if micro else None,
+            "fill_per_rank": {rank: n / (MICRO_BATCH_TOKENS * m) for rank, (n, m) in sorted(ranks.items())},
+            "fill_per_rank_and_update": ka.dist([row["fill"] for row in table]),
+            "fill_per_micro_batch": ka.dist([n / MICRO_BATCH_TOKENS for row in per.values() for n in row["lengths"]]),
+            "chains_per_rank_and_update": ka.dist([row["chains"] for row in table]),
+            "rank_updates_with_one_chain": f"{sum(row['chains'] == 1 for row in table)} / {len(table)}",
+            # the bound needs every chain within the cap
+            "micro_batches_saved_by_repacking_at_most": (
+                "unbestimmt (Zeilen über der Kappe)" if over else f"{saved} / {micro}"
+            ),
+            "actor_train_rank_seconds_of_these_updates": sum(row["actor_train_seconds"] for row in timed),
+            "actor_train_rank_seconds_in_window": sum(row["actor_train_seconds_in_window"] for row in timed),
+            "per_rank_and_update": table,
+        },
+        "updates_counted": f"{len(single)} / {sum(lo <= t < hi for t in updates.values())}",
+        "rollouts_counted": f"{len(single)} / {len(counted)}",
+        "rollouts_open": sorted(set(counted) - single),
+        "micro_batches_over_cap": f"{over} / {micro}",
+        "updates_with_unequal_rows_across_ranks": unequal,
+        "rank_updates_without_actor_train": len(table) - len(timed),
+    }
+
+
 def pack_kpis(packs, calls, dropped, lo, hi):
     """The adapter's prefix check per attempt (one 'opd_attempt_pack' line, before any filtering): an attempt with n
     successful calls has max(n - 1, 0) checked transitions; each mismatch starts a new chain at the actual prompt.
@@ -696,13 +795,16 @@ def end_state_kpis(packs, dropped, attempts, processes, complete, lo, hi):
     with complete rows prove trained targets or a 0, without them it stays open. The timeout share over the terminal
     attempts with a known end state, not admitted ones included, is a load signal (a configuration that times out
     more looks faster than it is); attempts still open at the window end come from the lifecycle, unknown without any
-    lifecycle record. Several --log files must be disjoint sources: an identical line in two files counts twice."""
+    lifecycle record and only preliminary once the rollout manager dropped observer lines (a lost start or end shifts
+    the count). Several --log files must be disjoint sources: an identical line in two files counts twice."""
     fields = {"end_state", "trained", "generated_tokens", "observed"}
     window = [p for p in packs if lo <= p["t"] < hi]
     current = [p for p in window if fields <= p.keys()]
+    lost = sum(p["dropped"] for p in processes if p["role"] == "rollout_manager")
+    open_ = sum(a["start"] < hi and (a["censored"] or a["end"] >= hi) for a in attempts) if attempts else None
     out = {
         "attempts_open_at_window_end": (
-            sum(a["start"] < hi and (a["censored"] or a["end"] >= hi) for a in attempts) if attempts else None
+            f"{open_} (vorläufig: Rollout-Manager verwarf {lost} Observer-Zeilen)" if lost and attempts else open_
         ),
         "attempts_without_end_state_fields": len(window) - len(current),
     }
@@ -1053,6 +1155,22 @@ def bottlenecks(result):
                 f"Trainer wartet {share['Warten sonst (unzugeordnet)']:.0%} außerhalb jeder Rollout-Phase "
                 "(Checkpoint, Eval, Offload): nicht dem Rollout zugeordnet"
             )
+    micro = result["micro_batches"]
+    if isinstance(micro, dict):
+        raw = micro["raw_estimate"]
+        flags.append(
+            f"Mikrobatch-Füllquote {micro['fill']}; Rohschätzung {fmt(raw['fill'], '.3f')} = {raw['context_tokens']} "
+            f"Kontexttokens / (131072 × {raw['rank_micro_batches']} Rang-Mikrobatches) über "
+            f"{micro['updates_counted']} Updates im Fenster, actor_train "
+            f"{fmt(raw['actor_train_rank_seconds_of_these_updates'], '.1f')} "
+            f"Rang-Sekunden dieser Updates ({fmt(raw['actor_train_rank_seconds_in_window'], '.1f')} im Fenster, "
+            f"{micro['rank_updates_without_actor_train']} Rang-Updates ohne Zeitbeleg); Ketten je Rang und Update "
+            f"Median {raw['chains_per_rank_and_update']['median']}, eine Kette {raw['rank_updates_with_one_chain']}; "
+            f"durch Umpacken höchstens {raw['micro_batches_saved_by_repacking_at_most']} Rang-Mikrobatches "
+            "einsparbar (Summe der Schranken je Rang und Update, locker)"
+        )
+    else:
+        flags.append(f"Mikrobatch-Füllquote {micro}")
     rollout = result["rollout"]
     if rollout.get("slot_seconds_share"):
         share = rollout["slot_seconds_share"]
@@ -1473,6 +1591,7 @@ def main():
         "rollout_cycles_per_hour": None if lossy else len(cycles_done) * 3600 / (hi - lo),
         "optimizer_steps": None if lossy else len(optimizer_steps),
         "throughput": throughput(updates, done, rollout_tokens, partial_tokens, lossy, len(visible), lo, hi, ka),
+        "micro_batches": micro_batch_kpis(processes, finished, updates, done, rollout_tokens, lossy, lo, hi, ka),
         "native_outcomes": native_outcomes(timings, lo, hi, len(visible)),
         "memory": (
             {
@@ -1538,6 +1657,9 @@ def main():
         "",
         "## Durchsatz (AP-6-Zähler)",
         json.dumps(result["throughput"], ensure_ascii=False),
+        "",
+        "## Mikrobatch-Füllquote (AP-6)",
+        json.dumps(result["micro_batches"], ensure_ascii=False),
         "",
         "## Native Abschlüsse je Familie",
         json.dumps(result["native_outcomes"], ensure_ascii=False),
@@ -1656,7 +1778,7 @@ def main():
     lines += ["", "## Präfixpackung je Familie", json.dumps(result["prefix_packing"], ensure_ascii=False)]
     lines += [
         "",
-        "## Endzustände je Familie (trainiert / verworfen)",
+        "## Endzustände je Familie (Zulassung / belegte Trainingsbeteiligung)",
         json.dumps(result["end_states"], ensure_ascii=False),
     ]
     lines += ["", "## Lehrerablehnungen je Familie", json.dumps(result["teacher_rejections"], ensure_ascii=False)]
