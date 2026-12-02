@@ -785,7 +785,9 @@ def horizon_kpis(processes, calls, rejections, requests, done, complete, lossy, 
             for f in sorted({family.get(s, "?") for s in dropped})
         }
 
-    exact = not lossy and all(r in complete for r, t in done.items() if lo <= t < hi)
+    # the rollouts with their last update in the window but no complete consumer rows, as in throughput
+    missing = sorted(r for r, t in done.items() if lo <= t < hi and r not in complete)
+    exact = not lossy and not missing
     out["trained_target_tokens_of_dropped_attempts"] = (
         None
         if dropped and (not exact or any(e["targets"] and e["sample_index"] not in family for e in consumed))
@@ -796,9 +798,7 @@ def horizon_kpis(processes, calls, rejections, requests, done, complete, lossy, 
     out["trained_target_tokens_of_dropped_attempts_whole_data_at_least"] = dropped_targets(
         [e for p in processes for e in p["train_tokens"]]
     )
-    out["rollouts_left_out_incomplete"] = sorted(
-        {e["rollout_id"] for p in processes for e in p["train_tokens"] if e["rollout_id"] not in complete}
-    )
+    out["rollouts_left_out_incomplete"] = missing
     # p > S is prediction segment 1 or later
     out["trained_targets_beyond_S_share"] = {
         f: sum(n for k, n in c.items() if k >= 1) / sum(c.values())
