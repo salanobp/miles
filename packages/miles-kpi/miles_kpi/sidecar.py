@@ -139,6 +139,24 @@ def main():
             },
             stream,
         )
+    # host CPU, memory and the Slurm steps' cgroup memory and RSS every 5 s
+    children.append(
+        subprocess.Popen(
+            [
+                sys.executable,
+                "-E",
+                "-s",
+                "-B",
+                str(args.collector),
+                "host",
+                "--output",
+                str(args.out / f"host.{os.uname().nodename.split('.')[0]}"),
+            ],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    )
     seen = set()
     while not stop and alive(args.owner):
         for pid, row in servers(own_step).items():
