@@ -152,6 +152,8 @@ def _merge_sample_pair(a: Sample, b: Sample, tokenizer) -> Sample:
             assert b.rollout_indexer_topk is not None, "cannot merge: a has rollout_indexer_topk but b does not"
             assert a.rollout_indexer_topk.shape[0] <= b.rollout_indexer_topk.shape[0]
         assert a.status in _EXTENDABLE_STATUSES, f"a.status must be COMPLETED or TRUNCATED, got {a.status}"
+        # teacher rows come from the reward function after generation, never from a turn
+        assert a.teacher_top_ids is None and b.teacher_top_ids is None, "cannot merge samples with teacher rows"
 
         return _create_with_all_fields(
             Sample,
@@ -178,6 +180,9 @@ def _merge_sample_pair(a: Sample, b: Sample, tokenizer) -> Sample:
             rollout_sampling_mask=sampling_mask,
             teacher_log_probs=_merge_optional_per_token("teacher_log_probs"),
             opd_reverse_kl=_merge_optional_per_token("opd_reverse_kl"),
+            teacher_top_ids=None,
+            teacher_top_log_probs=None,
+            teacher_extra_log_probs=None,
             rollout_routed_experts=b.rollout_routed_experts,
             rollout_indexer_topk=b.rollout_indexer_topk,
             rollout_store_plan=store_plan,

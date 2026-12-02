@@ -292,7 +292,7 @@ def test_the_compile_warmup_runs_the_step_passes_but_leaves_the_weights_logs_and
         "get_data_iterator",
         lambda args, parts, data, max_samples_per_microbatch: ([_DataIterator()], [1]),
     )
-    monkeypatch.setattr(base_module, "_count_step_loss_tokens", lambda it, n: [None] * len(n))
+    monkeypatch.setattr(base_module, "_count_step_loss_tokens", lambda args, it, n: torch.ones(len(n)))
     monkeypatch.setattr(base_module.dist, "get_rank", lambda: 0)
     monkeypatch.setattr(base_module, "response_layout_type", lambda args: SimpleNamespace(sample_device=None))
     monkeypatch.setattr(base_module, "process_rollout_data_shard", lambda args, shard: {**shard, "processed": True})
