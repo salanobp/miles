@@ -144,6 +144,7 @@ class TrainTokens(TypedDict):
     total_length: int
     reward: float  # as trained on, after normalization
     truncated: bool | None
+    filler: bool  # a sparse OPD row without targets that evens out the DP ranks' micro-batches
     loss_mask: np.ndarray  # over the whole response
     positions: np.ndarray  # response positions of the arrays below
     log_probs: np.ndarray | None

@@ -103,7 +103,10 @@ class TorchNativeTrainRayActor(TrainRayActor):
 
     @property
     def train_parallel_config(self) -> TrainParallelConfig:
-        return get_parallel_state().train_parallel_config(supports_precomputed_schedule=False)
+        # the sparse OPD schedules on the rollout side, so an attempt's chains train in one update
+        return get_parallel_state().train_parallel_config(
+            supports_precomputed_schedule=self.args.loss_type == "sparse_reverse_kl"
+        )
 
     def _build_weight_updater(self, model, iterator_factory: Callable) -> WeightUpdater:
         self._published_weight_version = 0
