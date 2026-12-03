@@ -15,6 +15,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import socket
 import threading
 import time
@@ -32,6 +33,9 @@ logger = logging.getLogger(__name__)
 # the end states whose recorded calls train: the loss uses no verdict, so an attempt trains whether it is right or
 # wrong, cut by its token or wall-clock budget or failed only in verification; an infrastructure error trains nothing
 TRAINED_END_STATES = frozenset({"completed", "truncated", "timeout", "verifier_error"})
+# the student's HTTP 400 for a prompt of p >= C IDs (sglang --state-passing-enforce-context-length): the native agent
+# ends the attempt there as an infrastructure error, which for distillation is its context budget, truncated
+CONTEXT_FILLED = re.compile(r"The input \((\d+) tokens\) is longer than the model's context length \((\d+) tokens\)\.")
 
 # this process towards the executors: they run attempts only while its heartbeat is fresh, and a new rollout process
 # is a new caller, whose heartbeat stops the attempts of the previous one
@@ -239,7 +243,27 @@ async def _read_attempt(record: dict) -> tuple[str | None, str | None, list, dic
     result = json.loads((path / "result.json").read_text())
     calls = list(recorded_calls(path))
     chains, counts = pack((index, prompt, output) for index, _, prompt, output in calls)
-    return result["status"], damage(calls, record, result), chains, counts
+    end_state, damaged = result["status"], damage(calls, record, result)
+    if end_state == "infrastructure_error" and damaged is None and _context_filled(path, calls, record, result):
+        end_state = "truncated"
+    return end_state, damaged, chains, counts
+
+
+def _context_filled(path: Path, calls: list, record: dict, result: dict) -> bool:
+    """The attempt ended at its last call, refused by the student for a prompt that fills its context: the call's own
+    answer and the done record both show a 400 without output, and the native error is that 400's, which a cleanup
+    error would have replaced."""
+    if not calls or result.get("error") != "RuntimeError: Inference HTTP 400":
+        return False
+    index, status, *_ = calls[-1]
+    if status != 400 or record["calls"][-1] != [index, 400, 0]:
+        return False
+    try:
+        message = json.loads(json.loads((path / f"call_{index:04d}.response.json").read_text())["body"])["message"]
+        match = CONTEXT_FILLED.fullmatch(message)
+    except (ValueError, KeyError, TypeError):
+        return False
+    return match is not None and int(match[1]) >= int(match[2])
 
 
 async def generate(input: GenerateFnInput) -> GenerateFnOutput:

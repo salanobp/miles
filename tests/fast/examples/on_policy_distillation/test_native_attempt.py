@@ -37,7 +37,15 @@ def _native_common():
     return common
 
 
-def _record(path: Path, call_index: int, prompt: list[int], output: list[int] | None, status: int = 200, **sglext):
+def _record(
+    path: Path,
+    call_index: int,
+    prompt: list[int],
+    output: list[int] | None,
+    status: int = 200,
+    message: str = "the prompt exceeds the context length",
+    **sglext,
+):
     """One call as the pipeline's recorder writes it; ``output`` None leaves the call without an answer."""
     stem = f"call_{call_index:04d}"
     (path / f"{stem}.request.json").write_text(json.dumps({"at": "t", "url": "http://student/v1/chat/completions", "body": "{}"}))
@@ -50,16 +58,17 @@ def _record(path: Path, call_index: int, prompt: list[int], output: list[int] | 
             "sglext": {"input_ids": prompt, "output_ids": [output], **sglext},
         }
     else:
-        body = {"object": "error", "message": "the prompt exceeds the context length", "code": status}
+        body = {"object": "error", "message": message, "code": status}
     (path / f"{stem}.response.json").write_text(
         json.dumps({"at": "t", "http_status": status, "headers": {}, "body": json.dumps(body), "http_retry_count": 0})
     )
 
 
-def _finish(path: Path, status: str, output_tokens: int | None = None) -> Path:
-    """The attempt's result; ``output_tokens`` given, its count of generated tokens is complete."""
+def _finish(path: Path, status: str, output_tokens: int | None = None, **fields) -> Path:
+    """The attempt's result; ``output_tokens`` given, its count of generated tokens is complete, unless ``fields`` say
+    otherwise."""
     result = {"status": status, "rollout_index": 7, "token_count_complete": output_tokens is not None}
-    (path / "result.json").write_text(json.dumps({**result, "output_tokens": output_tokens or 0}))
+    (path / "result.json").write_text(json.dumps({**result, "output_tokens": output_tokens or 0, **fields}))
     return path
 
 
@@ -245,6 +254,81 @@ def test_an_http_retry_counts_only_with_its_zero_output_bound_to_the_call(tmp_pa
 
     assert chains == [(SYSTEM + o0, [[0, 40, 150]])]
     assert damaged == (None if bound else "evidence: ValueError: HTTP retry lacks bound, known zero-output usage")
+
+
+# the student's context C and its two length errors (sglang tokenizer_manager._validate_one_request with
+# --state-passing-enforce-context-length)
+C = 131072
+TOTAL = (
+    "Requested token count exceeds the model's maximum context length of {} tokens. You requested a total of {} "
+    "tokens: {} tokens from the input messages and {} tokens for the completion. Please reduce the number of tokens "
+    "in the input messages or the completion to fit within the limit."
+)
+FILLED = "The input ({} tokens) is longer than the model's context length ({} tokens)."
+# the native agent's error for a call whose final answer is an HTTP 400
+HTTP_400 = "RuntimeError: Inference HTTP 400"
+
+
+def _context_filled_attempt(path: Path, prompt: int, error: str = HTTP_400) -> Path:
+    """Call 0 answered; call 1 asked for more tokens than its context had left, and its retry, call 2, for exactly
+    those; the student then refused call 3's prompt of ``prompt`` IDs, which ended the attempt with its 400's error."""
+    o0, o1, _ = OUTPUTS
+    p1 = SYSTEM + o0 + TOOL_1
+    _record(path, 0, SYSTEM, o0)
+    _record(path, 1, p1, [], status=400, message=TOTAL.format(C, 180 + C, 180, C))
+    _record(path, 2, p1, o1)
+    _record(path, 3, p1 + o1 + TOOL_2, [], status=400, message=FILLED.format(prompt, C))
+    return _finish(path, "infrastructure_error", output_tokens=156, token_count_complete=False, error=error)
+
+
+def _generated(monkeypatch, path: Path) -> list[Sample]:
+    """The samples ``native_attempt.generate`` makes of the finished attempt at ``path``."""
+
+    async def run_attempt(state, sample):
+        return _done(path)
+
+    monkeypatch.setattr(native_attempt, "run_attempt", run_attempt)
+    sample = Sample(index=3, metadata={"family": "r2e_gym", "task_id": "t"})
+    generate_input = GenerateFnInput(state=None, sample=sample, sampling_params={}, evaluation=False)
+    output = asyncio.run(native_attempt.generate(generate_input))
+    return output.samples if isinstance(output.samples, list) else [output.samples]
+
+
+@pytest.mark.parametrize("prompt", [C, C + 1], ids=["prompt_of_C", "prompt_above_C"])
+def test_a_prompt_that_fills_the_context_truncates_the_attempt_after_its_targets(tmp_path, monkeypatch, prompt):
+    o0, o1, _ = OUTPUTS
+    end_state, damaged, chains, _ = _read(_context_filled_attempt(tmp_path, prompt))
+
+    # the retried call's targets are the retry's; the refused call adds neither context nor targets
+    assert end_state == "truncated" and damaged is None
+    assert chains == [(SYSTEM + o0 + TOOL_1 + o1, [[0, 40, 150], [2, 180, 226]])]
+    [chain] = _generated(monkeypatch, tmp_path)
+    assert chain.metadata["opd_calls"] == [[0, 40, 150], [2, 180, 226]] and chain.metadata["end_state"] == "truncated"
+    assert chain.loss_mask == [1] * 110 + [0] * 30 + [1] * 46 and chain.status == Sample.Status.COMPLETED
+
+
+def test_a_first_prompt_that_fills_the_context_leaves_a_row_without_targets(tmp_path, monkeypatch):
+    _record(tmp_path, 0, [], [], status=400, message=FILLED.format(C, C))
+    _finish(tmp_path, "infrastructure_error", output_tokens=0, token_count_complete=False, error=HTTP_400)
+    end_state, damaged, chains, _ = _read(tmp_path)
+
+    assert (end_state, damaged, chains) == ("truncated", None, [])
+    [row] = _generated(monkeypatch, tmp_path)
+    assert (row.tokens, row.loss_mask, row.metadata["opd_calls"]) == ([0, 0], [0], [])
+    assert row.metadata["end_state"] == "truncated"
+
+
+@pytest.mark.parametrize("other", ["another_400", "cleanup_error"])
+def test_an_attempt_ended_by_another_error_than_a_filled_context_trains_nothing(tmp_path, monkeypatch, other):
+    """The last call's 400 is not the context's, or a cleanup error after it replaced the attempt's error."""
+    _context_filled_attempt(tmp_path, C, error=HTTP_400 if other == "another_400" else "OSError: cleanup")
+    if other == "another_400":
+        _record(tmp_path, 3, [], [], status=400, message="Tool choice requires tools")
+    end_state, damaged, _, _ = _read(tmp_path)
+
+    assert end_state == "infrastructure_error" and damaged is None
+    [row] = _generated(monkeypatch, tmp_path)
+    assert (row.loss_mask, row.metadata["opd_calls"], row.metadata["end_state"]) == ([0], [], "infrastructure_error")
 
 
 @pytest.mark.parametrize(
