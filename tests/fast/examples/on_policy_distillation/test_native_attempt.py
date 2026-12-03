@@ -586,6 +586,7 @@ def test_a_teacher_that_fails_every_try_ends_the_run_also_for_an_attempt_that_tr
         rm_url=f"{teacher.url}/generate",
         opd_teacher_urls=None,
         opd_teacher_replica_url=None,
+        opd_teacher_token_budgets=None,
         opd_teacher_concurrency=1,
         sglang_router_request_timeout_secs=60,
     )

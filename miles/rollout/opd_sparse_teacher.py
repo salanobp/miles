@@ -142,7 +142,9 @@ async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: 
         if early is None:
             held = _teacher(args, chains[0], teacher_url(args, chains[0], source), longest)
         elif args.opd_teacher_token_budgets:
-            missing = any(call[0] not in early for chain in chains for call in chain.metadata["opd_calls"])
+            # only a call missing before the first rejected one is sent: that 4xx fails the attempt
+            calls = (call[0] for chain in chains for call in chain.metadata["opd_calls"])
+            missing = next((call not in early for call in calls if call not in early or early[call][2] is None), False)
             held = _teacher(args, chains[0], url, longest if missing else 0, bound=True)
         else:
             held = contextlib.nullcontext(url)

@@ -837,7 +837,8 @@ def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_c
     context here: an attempt's first answered call waits until a teacher holds the context for it, and all its calls
     follow there until it ends, tool waits included. One that ends while it waits holds nothing and is scored after it
     ended; one that trains nothing gives its teacher to a waiting one. The calls missing from an attempt's early rows
-    hold its longest chain on its own teacher, even while the other one is idle."""
+    hold its longest chain on its own teacher, even while the other one is idle; those behind a rejected one hold
+    nothing."""
     monkeypatch.setattr(opd_sparse_teacher, "HORIZON", 20)
     chains, teacher_by_position = _attempt()
     attempt = make_sample(index=ATTEMPT, tokens=[1, 1], response_length=1, loss_mask=[1], reward=None)
@@ -850,6 +851,11 @@ def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_c
         sample.metadata = {"opd_calls": [[0, 7, 8]], "family": "r2e_gym"}
         sample.lineage = SampleLineage(source_sample_index=index, output_index=0, output_count=1)
         sources[index] = [sample]
+    # source 4: two calls, the teacher rejects the first
+    rejected = make_sample(index=4, tokens=sources[2][0].tokens, response_length=3, loss_mask=[1, 0, 1], reward=None)
+    rejected.metadata = {"opd_calls": [[0, 5, 6], [1, 7, 8]], "family": "r2e_gym"}
+    rejected.lineage = SampleLineage(source_sample_index=4, output_index=0, output_count=1)
+    sources[4] = [rejected]
     # by teacher, each request's source and input tokens; source 2's waits until it is released
     requests = ([], [])
 
@@ -862,6 +868,8 @@ def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_c
                 requests[teacher].append((request["cache_salt"], len(request["input_ids"])))
                 if request["cache_salt"] == "2":
                     await release.wait()
+                if request["cache_salt"] == "4":
+                    return web.json_response({"error": {"message": "stand-in"}}, status=400)
                 return web.json_response(_wire_response(request, teacher_by_position, f"req-{len(requests[teacher])}"))
 
             app = web.Application(client_max_size=2**30)
@@ -905,11 +913,19 @@ def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_c
 
         try:
             (first, second), (third,) = (chain.metadata["opd_calls"] for chain in chains)
+            # source 4's first call is rejected while its attempt runs, which gives its teacher back
+            follow(4, rejected, rejected, [0, 5, 6])
+            await arrival(("4", 6))
+            await scores[4].halt()
+            assert scores[4].rows[0][2] is None and list(active.values()) == [0, 0]
             follow(ATTEMPT, attempt, chains[0], first)
             await arrival((str(ATTEMPT), 8))
             follow(1, sources[1][0], sources[1][0], [0, 7, 8])
             await arrival(("1", 8))
             assert list(active.values()) == [20, 20]
+            # source 4's second call, behind the rejection, holds nothing on its full teacher and is never sent
+            opd_sparse_teacher.early_rows[4] = scores[4].url, scores[4].rows
+            assert await asyncio.wait_for(opd_sparse_teacher.reward_func(args, sources[4]), 5) == [0.0]
             # both teachers hold a context: source 0 waits until source 1's attempt ends, training nothing
             follow(0, sources[0][0], sources[0][0], [0, 7, 8])
             await waits(("0", 8))
@@ -951,7 +967,8 @@ def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_c
     rewards, active = asyncio.run(run())
 
     assert rewards == [[0.0], [0.0, 0.0]] and list(active.values()) == [0, 0] and opd_sparse_teacher.early_rows == {}
-    assert requests == ([("7", 8), ("7", 14), ("2", 8), ("7", 9)], [("1", 8), ("0", 8)])
+    assert requests == ([("4", 6), ("7", 8), ("7", 14), ("2", 8), ("7", 9)], [("1", 8), ("0", 8)])
+    assert rejected.loss_mask == [0] and rejected.remove_sample
     for chain in chains:
         targets = [p for _, start, end in chain.metadata["opd_calls"] for p in range(start, end)]
         top_ids, top_logprobs, specials, _ = (
