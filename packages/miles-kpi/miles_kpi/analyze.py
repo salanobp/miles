@@ -649,7 +649,8 @@ def micro_batch_kpis(processes, finished, updates, done, complete, lossy, lo, hi
     """AP-6 fill of the executed micro-batches per update and DP rank (Orchestrator 23:31, Planner 23:32 and 23:40):
     context tokens of the consumed chains / (131072 x executed micro-batches), summed quotient-correctly over the
     window, with the chains per local update, the micro-batches repacking could save at most (above ceil(tokens /
-    131072), per rank and so a loose bound: DP ranks run equally many micro-batches) and the rank's actor_train seconds
+    131072), per rank and so a loose bound for unchanged chain-to-rank assignment only: DP ranks run equally many
+    micro-batches, and moving chains across ranks may save more) and the rank's actor_train seconds
     (inside the train phase of its closing line, so a confirmed empty rank counts too; one rank-update without them
     leaves the totals unknown beside the known part). In the sparse OPD's precomputed schedule (torch_native with
     sparse_reverse_kl) a rank's shard holds exactly its scheduled micro-batches, so with micro_batch_size 1 and no
@@ -961,14 +962,17 @@ def rejection_kpis(calls, rejections, settled, lo, hi):
     return out
 
 
-def horizon_kpis(processes, calls, rejections, requests, done, complete, lossy, segment, lo, hi, ka):
+def horizon_kpis(processes, calls, rejections, packs, requests, done, complete, lossy, segment, lo, hi, ka):
     """Observed horizons per family: real calls by the segment count of their active prefix, trained target tokens
     by prediction segment (target p sees p tokens, its predictor is p - 1, segment (p - 1) // S; p absolute in the
     trained chain, prompt and tool results included), dated at their rollout's update completion, and the full chain
     lengths. Several chains of one attempt (a broken prefix) are counted, never added up into one length. The family
-    map keeps every teacher line; scored calls leave out attempts a teacher rejection dropped. 'lossy' (dropped
-    trainer lines or no metrics rank) makes the primary count and the dating of rollouts by their last step unknown."""
+    map keeps every teacher line; scored calls leave out attempts a teacher rejection dropped. A source discarded
+    before the teacher has no teacher line and is named by its pack line (REVIEW-21); the exactness check for
+    rejected attempts still needs a teacher line. 'lossy' (dropped trainer lines or no metrics rank) makes the
+    primary count and the dating of rollouts by their last step unknown."""
     family = {c["sample_index"]: c["family"] for c in [*calls, *rejections] if c.get("family")}
+    named = {**{p["sample_index"]: p["family"] for p in packs if p.get("family")}, **family}
     dropped = {r["sample_index"] for r in rejections}
     out = {"S": segment}
 
@@ -998,7 +1002,7 @@ def horizon_kpis(processes, calls, rejections, requests, done, complete, lossy, 
     consumed = [e for e in observed if e["rollout_id"] in complete]
     # a DP filler row (sample_index -1) belongs to no attempt and has no targets
     for event in (e for e in consumed if e["sample_index"] != -1):
-        counts = trained.setdefault(family.get(event["sample_index"], "?"), {})
+        counts = trained.setdefault(named.get(event["sample_index"], "?"), {})
         for start, stop in event["targets"]:
             for k in range((start - 1) // segment, (stop - 2) // segment + 1):
                 n = min(stop, (k + 1) * segment + 1) - max(start, k * segment + 1)
@@ -1046,7 +1050,7 @@ def horizon_kpis(processes, calls, rejections, requests, done, complete, lossy, 
     provided, chains = {}, {}
     for s in kept:
         provided[s["rollout_id"]] = provided.get(s["rollout_id"], 0) + s["target_tokens"]
-        attempts = chains.setdefault(family.get(s["sample_index"], "?"), {})
+        attempts = chains.setdefault(named.get(s["sample_index"], "?"), {})
         attempts.setdefault(s["sample_index"], []).append(s["tokens"])
     out.update(
         {
@@ -1215,7 +1219,8 @@ def bottlenecks(result):
             f"{micro['updates_counted']} Updates im Fenster, actor_train {seconds}; Ketten je Rang und Update "
             f"Median {raw['chains_per_rank_and_update']['median']}, eine Kette {raw['rank_updates_with_one_chain']}; "
             f"durch Umpacken höchstens {raw['micro_batches_saved_by_repacking_at_most']} Rang-Mikrobatches "
-            "einsparbar (Summe der Schranken je Rang und Update, locker)"
+            "einsparbar (Summe der Schranken je Rang und Update, locker, nur bei unveränderter Zuordnung der Ketten "
+            "zu den DP-Rängen; rangübergreifendes Umpacken kann mehr sparen)"
         )
     else:
         flags.append(f"Mikrobatch-Füllquote {micro}")
@@ -1668,6 +1673,7 @@ def main():
             processes,
             calls,
             rejections,
+            packs,
             requests,
             done,
             rollout_tokens,
