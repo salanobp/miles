@@ -1583,9 +1583,14 @@ def main():
     teacher = teacher_kpis(calls, by_id, checked, lo, hi, ka)
     client = {}
     if teacher.get("status") == "INSTRUMENTED":
-        for row in servers:
-            if row.get("engine", "").startswith("lehrer"):
-                client[row["port"]] = {"open_http_requests": teacher["calls_in_flight"]}
+        teachers = [row for row in servers if row.get("engine", "").startswith("lehrer")]
+        # Orchestrator 13:43: with several teachers a port counts only its own calls (request id -> engine directory of
+        # the server record); calls without a server record stay unattributed instead of repeating the global count
+        engine_of = {r["id"]: name.rsplit("/", 1)[-1] for name, rows in requests.items() for r in rows if r["id"]}
+        for row in teachers:
+            own = [(c["t_send"], c["t_parsed"]) for c in calls if c["t_send"] < hi and c["t_parsed"] > lo
+                   and (len(teachers) == 1 or engine_of.get(c.get("request_id")) == row["engine"])]
+            client[row["port"]] = {"open_http_requests": sampled(own, lo, hi, ka)}
     server_values = server_kpis(args.kpi, names, client, lo, hi, ka)
     expected = {}
     for port, name in names.items():
