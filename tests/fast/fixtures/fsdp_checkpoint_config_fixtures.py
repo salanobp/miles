@@ -10,7 +10,7 @@ from miles.backends.fsdp_utils import checkpoint
 
 @pytest.fixture
 def fsdp_checkpoint_sdk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNamespace:
-    def save(state_dict: dict, *, checkpoint_id: str) -> None:
+    def save(state_dict: dict, *, checkpoint_id: str, process_group: object = None) -> None:
         torch.save(
             {key: wrapper.state_dict() for key, wrapper in state_dict.items()}, Path(checkpoint_id) / "state.pt"
         )
@@ -27,6 +27,8 @@ def fsdp_checkpoint_sdk(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Simp
     monkeypatch.setattr(checkpoint.dist, "get_world_size", lambda: 1)
     monkeypatch.setattr(checkpoint.dist, "barrier", lambda: None)
     monkeypatch.setattr(checkpoint.torch.cuda, "synchronize", lambda: None)
+    monkeypatch.setattr(checkpoint, "clear_memory", lambda: None)
+    monkeypatch.setattr(checkpoint, "get_gloo_group", lambda: None)
     monkeypatch.setattr(checkpoint.torch.cuda, "get_rng_state_all", lambda: [])
     monkeypatch.setattr(checkpoint.torch.cuda, "is_available", lambda: False)
     model = torch.nn.Linear(2, 2)

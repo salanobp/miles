@@ -15,6 +15,8 @@ from torch.distributed.checkpoint.stateful import Stateful
 from miles.backends.training_utils.checkpoint.tracker import CHECKPOINT_TRACKER_FILENAME
 from miles.utils.audit_utils.config_snapshot.dumper import ConfigSnapshotDumper
 from miles.utils.audit_utils.config_snapshot.enabled import SNAPSHOT_TESTING_ENABLED
+from miles.utils.distributed_utils import get_gloo_group
+from miles.utils.memory_utils import clear_memory
 
 logger = logging.getLogger(__name__)
 
@@ -207,7 +209,9 @@ def save(actor: Any, iteration: int) -> None:
     Saves model weights and optimizer state to separate directories.
     This allows loading weights without optimizer or deleting optimizer before loading.
     """
-    torch.cuda.synchronize()
+    # training leaves the caching allocator holding nearly all device memory, and NCCL allocates outside it the
+    # buffers of a first point-to-point collective such as DCP's plan gather: give unused blocks back, plan on the CPU
+    clear_memory()
 
     base_dir = Path(actor.args.backend.save).expanduser()
     step_id = iteration + 1
@@ -226,7 +230,7 @@ def save(actor: Any, iteration: int) -> None:
     # Save model weights
     model_state = ModelState(actor.model)
     state_dict = {"model_state": model_state}
-    dcp.save(state_dict, checkpoint_id=str(model_dir))
+    dcp.save(state_dict, checkpoint_id=str(model_dir), process_group=get_gloo_group())
 
     # Save optimizer state (skip if --no-save-optim is set)
     save_optimizer_state = not actor.args.backend.no_save_optim
@@ -235,7 +239,7 @@ def save(actor: Any, iteration: int) -> None:
     ):  # config-access-exempt: optimizer is absent when the actor has no training state
         optimizer_state = OptimizerState(actor.model, actor.optimizer)
         optim_state_dict = {"optim_state": optimizer_state}
-        dcp.save(optim_state_dict, checkpoint_id=str(optimizer_dir))
+        dcp.save(optim_state_dict, checkpoint_id=str(optimizer_dir), process_group=get_gloo_group())
 
     # Save LR scheduler state (skip if --no-save-optim is set)
     if (
@@ -243,7 +247,7 @@ def save(actor: Any, iteration: int) -> None:
     ):  # config-access-exempt: lr_scheduler is absent when the actor has no training state
         lr_scheduler_state = LRSchedulerState(actor.lr_scheduler)
         lr_scheduler_state_dict = {"lr_scheduler_state": lr_scheduler_state}
-        dcp.save(lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir))
+        dcp.save(lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir), process_group=get_gloo_group())
 
     if dist.get_rank() == 0:
         rng_state = {"torch": torch.get_rng_state()}
