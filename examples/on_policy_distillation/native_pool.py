@@ -3,7 +3,7 @@ runs it with a family root's interpreter, ``<root>/.venv-runner/bin/python nativ
 --root r2e_gym=<root> --root swe_smith=<root>``. It imports only the standard library and the roots' identical
 ``code/``, never miles.
 
-Its workers start as the pipeline's own bounded steps (``ResourcePool``, 2 CPUs / 8 GiB each) in this job. Files in
+Its workers start as the pipeline's own bounded steps (``ResourcePool``, 1 core / 8 GiB each) in this job. Files in
 ``<run>/native/``:
 
 - ``tickets/<name>.json``: work to do; a pool takes one by renaming it to ``running/<job>/``, so one pool owns it.
@@ -185,6 +185,15 @@ def supervise(work: SimpleNamespace, now: float, stopping: bool, fresh: bool, ca
     return True
 
 
+def pool_budget(allocation: dict):
+    """The workers an allocation of physical cores holds: one worker is 1 core and 8 GiB, the executor keeps 4 cores
+    and 16 GiB, at most 48 workers; ``-c 104 --mem 400G`` (52 cores, 409600 MiB) holds all 48."""
+    from resources import ResourceBudget, WorkerLimits
+
+    slots = min(48, allocation["cpus"] - 4, (allocation["memory_mib"] - 16384) // 8192)
+    return ResourceBudget(slots, WorkerLimits(1, 8192), 4, 16384, allocation["cpus"], allocation["memory_mib"])
+
+
 def write_json(path: Path, value):
     temporary = path.with_name(f".{path.name}.{os.getpid()}")
     temporary.write_text(json.dumps(value))
@@ -203,7 +212,7 @@ def main():
     sys.path.insert(0, str(next(iter(roots.values())) / "code"))
     import run_dataset as runner
     from common import _write_new, attempt_timeout_seconds, response_usage, retry_responses
-    from resources import ResourceBudget, ResourcePool, WorkerLimits, allocation_limits
+    from resources import ResourcePool, allocation_limits
     from shared_campaign import (
         PREPARE_TIMEOUT_SECONDS,
         FrozenAdapter,
@@ -220,9 +229,8 @@ def main():
         (native / directory).mkdir(parents=True, exist_ok=True)
     running.mkdir(parents=True)
     allocation = allocation_limits()
-    # one worker is 2 CPUs and 8 GiB; the executor keeps 4 CPUs and 16 GiB
-    slots = min(48, (allocation["cpus"] - 4) // 2, (allocation["memory_mib"] - 16384) // 8192)
-    budget = ResourceBudget(slots, WorkerLimits(2, 8192), 4, 16384, allocation["cpus"], allocation["memory_mib"])
+    budget = pool_budget(allocation)
+    slots = budget.workers
     pool = ResourcePool(budget, native / "pools" / job)
 
     families = {}

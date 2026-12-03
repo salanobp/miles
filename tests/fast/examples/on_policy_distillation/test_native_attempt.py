@@ -457,6 +457,16 @@ def test_an_attempt_whose_verification_ran_out_trains_its_calls_as_a_verifier_er
     assert native_pool.verify_timeout(work, reason, 1600.2, 1603.0) is None
 
 
+def test_a_pool_of_104_cpus_and_400_gib_runs_48_workers_of_one_core_and_8_gib(monkeypatch):
+    if not (NATIVE_CODE / "resources.py").exists():
+        pytest.skip(f"no frozen runtime root at {NATIVE_CODE}")
+    monkeypatch.syspath_prepend(str(NATIVE_CODE))
+    # -c 104 --mem 400G as the frozen allocation_limits reads it: physical cores and MiB
+    budget = native_pool.pool_budget({"cpus": 52, "memory_mib": 409600})
+    assert (budget.workers, budget.worker_limits.cpus, budget.worker_limits.memory_mib) == (48, 1, 8192)
+    assert (budget.reserve_cpus, budget.reserve_memory_mib) == (4, 16384)
+
+
 @pytest.mark.parametrize(
     "pool",
     [
