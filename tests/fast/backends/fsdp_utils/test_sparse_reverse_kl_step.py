@@ -29,7 +29,7 @@ import torch
 import torch.distributed as dist
 import torch.multiprocessing
 from aiohttp import web
-from tests.fast.backends.training_utils.loss.test_sparse_reverse_kl import _reference_kl, _teacher_rows
+from tests.fast.backends.training_utils.loss.test_sparse_reverse_kl import SPECIAL_IDS, _reference_kl, _teacher_rows
 from tests.fast.examples.on_policy_distillation.test_native_attempt import (
     OUTPUTS,
     STOP,
@@ -626,6 +626,8 @@ def _attempt() -> tuple[list[Sample], dict[int, torch.Tensor]]:
 
 def test_the_scorer_decodes_each_calls_rows_in_mask_order_and_logs_one_line_per_request(caplog):
     chains, teacher_by_position = _attempt()
+    # The first scored row must count this special only once, even though it also occurs in the Top-512.
+    teacher_by_position[5][SPECIAL_IDS.start] = 18.0
     with caplog.at_level(logging.INFO, logger=opd_sparse_teacher.__name__):
         rewards, requests = _score(chains, teacher_by_position)
 
@@ -636,6 +638,10 @@ def test_the_scorer_decodes_each_calls_rows_in_mask_order_and_logs_one_line_per_
         (14, 9, "7"),
         (9, 5, "7"),
     ]
+    for request in requests:
+        assert request["sampling_params"] == {"max_new_tokens": 0, "temperature": 1.0, "top_p": 1.0}
+        assert request["token_ids_logprob"] == [*SPECIAL_IDS, SPECIAL_IDS.start]
+        assert request["top_logprobs_num"] == 512
     for chain in chains:
         targets = [p for _, start, end in chain.metadata["opd_calls"] for p in range(start, end)]
         top_ids, top_logprobs, specials, tail = (
