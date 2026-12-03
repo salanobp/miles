@@ -360,10 +360,16 @@ TIMING = [
 ]
 
 
-@pytest.mark.parametrize("end", [None, 1600.0, 1600.5], ids=["still_running", "ended_at_the_deadline", "ended_after"])
+# the final verification's end line, as the worker writes it on its SIGTERM or at its verdict
+END = '{{"end":4,"t":{},"ok":false,"error":"SystemExit"}}\n'.format
+
+
+@pytest.mark.parametrize(
+    "end", [None, 1600.0, 1600.5, "damaged"], ids=["still_running", "ended_at_the_deadline", "ended_after", "damaged"]
+)
 def test_the_pool_ends_only_the_final_verification_after_600_seconds_on_its_workers_clock(tmp_path, end):
-    """The pool's poll finds the verification due; before stopping the worker it looks again, as the verification may
-    have ended meanwhile, and the end's time on the worker's clock decides whether its verdict counts."""
+    """The pool's poll finds only the final verification due after 600 s on the worker's clock, while it still runs;
+    a damaged line ends the attempt's timing for good."""
     work = SimpleNamespace(path=tmp_path, dispatch=tmp_path / "dispatch", timing=0, inside=set(), verify=None)
     with (tmp_path / "timing.jsonl").open("w", buffering=1) as handle:
         handle.writelines(json.dumps(line) + "\n" for line in TIMING[:5])
@@ -372,44 +378,75 @@ def test_the_pool_ends_only_the_final_verification_after_600_seconds_on_its_work
         handle.writelines(json.dumps(line) + "\n" for line in TIMING[5:])
         # a line the worker is still writing
         handle.write('{"end":4,')
+        handle.flush()
         assert not native_pool.verify_due(work, 1599.9) and native_pool.verify_due(work, 1600.0)
-        if end is not None:
-            handle.write(f'"t":{end},"ok":false,"error":"SystemExit"}}\n')
+        if end == "damaged":
+            handle.write("\n" + END(1600.5))
+        elif end is not None:
+            handle.write(END(end).removeprefix('{"end":4,'))
 
-    due = native_pool.verify_due(work, 1600.2)
-    assert due == (end is None)
-    reason = "verify_timeout" if due else None
-    assert native_pool.verify_expired(work, reason) == (end != 1600.0)
-    # a stop for another reason, or the worker's process limit, keeps its own end
-    assert not native_pool.verify_expired(work, "pool_stop")
-    work.dispatch.mkdir()
-    (work.dispatch / "process_limit.json").write_text("{}")
-    assert not native_pool.verify_expired(work, reason)
+    assert native_pool.verify_due(work, 1600.2) == (end is None)
+    assert (native_pool.read_verify(work) is None) == (end == "damaged")
 
 
-@pytest.mark.parametrize("expired", [True, False], ids=["verification_ran_out", "pool_stopped"])
-def test_an_attempt_whose_verification_ran_out_trains_its_calls_as_a_verifier_error(tmp_path, monkeypatch, expired):
-    """The pool stopped the worker during its final verification, which left the recovered result of a worker abort;
-    without the pool's verify_timeout the abort trains nothing."""
+RECOVERED = {"status": "infrastructure_error", "error": "Worker exited before terminal result"}
+CLEANUP = {"status": "infrastructure_error", "error": "OSError: cleanup", "cleanup_errors": ["OSError: cleanup"]}
+SOLVED = {"status": "completed", "correct": True}
+
+
+@pytest.mark.parametrize(
+    "reason, timing, result, end_state",
+    [
+        ("verify_timeout", END(1601.0), RECOVERED, "verifier_error"),
+        ("verify_timeout", "", RECOVERED, "verifier_error"),
+        (None, "", RECOVERED, "infrastructure_error"),
+        (None, END(1600.0), SOLVED, "completed"),
+        (None, END(1600.5), SOLVED, "verifier_error"),
+        (None, END(1600.5), CLEANUP, "infrastructure_error"),
+        ("verify_timeout", END(1601.0), CLEANUP, "infrastructure_error"),
+        ("pool_stop", END(1601.0), RECOVERED, "infrastructure_error"),
+        (None, '{"end":5,\n' + END(1600.5), SOLVED, "completed"),
+    ],
+    ids=[
+        "stopped_while_verifying", "stopped_and_killed", "exited_unstopped", "ended_at_the_deadline", "ended_after",
+        "ended_after_with_a_cleanup_error", "stopped_with_a_cleanup_error", "pool_stop", "damaged_timing",
+    ],
+)
+def test_an_attempt_whose_verification_ran_out_trains_its_calls_as_a_verifier_error(
+    tmp_path, monkeypatch, reason, timing, result, end_state
+):
+    """The pool's stop of the running verification, or its end after the deadline, costs the verdict, and the calls
+    train as a verifier error; a worker that ended by itself in its verification, a native infrastructure error,
+    another stop reason, a damaged timing line or the worker's process limit keep the attempt's own end."""
     o0, o1, _ = OUTPUTS
     _record(tmp_path, 0, SYSTEM, o0)
     _record(tmp_path, 1, SYSTEM + o0 + TOOL_1, o1)
-    _finish(tmp_path, "infrastructure_error", output_tokens=156, error="Worker exited before terminal result")
-    timeout = {"verify_began": 1000.0, "verify_ended": 1601.0, "stopped": 1600.2, "cleaned": 1603.0}
-    fields = {"stop_reason": "verify_timeout", "verify_timeout": timeout} if expired else {"stop_reason": "pool_stop"}
-    end_state, damaged, chains, _ = asyncio.run(native_attempt._read_attempt({**_done(tmp_path), **fields}))
+    _finish(tmp_path, output_tokens=156, **result)
+    (tmp_path / "timing.jsonl").write_text("".join(json.dumps(line) + "\n" for line in TIMING) + timing)
+    work = SimpleNamespace(path=tmp_path, dispatch=tmp_path / "dispatch", timing=0, inside=set(), verify=None)
+    # as the pool's finish, after the worker's confirmed cleanup
+    timeout = native_pool.verify_timeout(work, reason, 1600.2, 1603.0)
+    fields = {"stop_reason": reason} if timeout is None else {"stop_reason": reason, "verify_timeout": timeout}
+    read = asyncio.run(native_attempt._read_attempt({**_done(tmp_path), **fields}))
 
-    assert end_state == ("verifier_error" if expired else "infrastructure_error") and damaged is None
-    assert chains == [(SYSTEM + o0 + TOOL_1 + o1, [[0, 40, 150], [1, 180, 226]])]
+    assert read[:2] == (end_state, None)
+    assert read[2] == [(SYSTEM + o0 + TOOL_1 + o1, [[0, 40, 150], [1, 180, 226]])]
+    if end_state == "verifier_error":
+        ended = None if timing == "" else json.loads(timing)["t"]
+        stopped = 1600.2 if reason else None
+        assert timeout == {"verify_began": 1000.0, "verify_ended": ended, "stopped": stopped, "cleaned": 1603.0}
     rows = _generated(monkeypatch, tmp_path, **fields)
-    if expired:
+    if end_state in native_attempt.TRAINED_END_STATES:
         [chain] = rows
         assert chain.metadata["opd_calls"] == [[0, 40, 150], [1, 180, 226]]
-        assert chain.metadata["end_state"] == "verifier_error" and chain.loss_mask == [1] * 110 + [0] * 30 + [1] * 46
+        assert chain.metadata["end_state"] == end_state and chain.loss_mask == [1] * 110 + [0] * 30 + [1] * 46
     else:
         [row] = rows
-        assert (row.loss_mask, row.metadata["opd_calls"]) == ([0], [])
-        assert row.metadata["end_state"] == "infrastructure_error"
+        assert (row.loss_mask, row.metadata["opd_calls"], row.metadata["end_state"]) == ([0], [], end_state)
+    # the worker's process limit keeps its own end
+    work.dispatch.mkdir()
+    (work.dispatch / "process_limit.json").write_text("{}")
+    assert native_pool.verify_timeout(work, reason, 1600.2, 1603.0) is None
 
 
 @pytest.mark.parametrize(

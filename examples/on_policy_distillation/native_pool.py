@@ -80,23 +80,31 @@ def read_verify(work: SimpleNamespace) -> list | None:
     """The attempt's final verification as ``[span, begin, end]`` on its worker's ``time.monotonic``, the end None
     while it runs: the last ``verify`` span inside ``adapter_run`` of the worker's ``timing.jsonl``
     (``common.PhaseTiming``), not the readiness check's under ``image_preflight``. Reads on from ``work.timing``, the
-    offset after the last complete line read."""
+    offset after the last complete line read; a file it cannot read or a damaged line ends the reading for good, and
+    the attempt has no verification the pool could time."""
+    if work.timing is None:
+        return None
     try:
         with open(work.path / "timing.jsonl", "rb") as handle:
             handle.seek(work.timing)
             lines = handle.read()
+        lines = lines[: lines.rfind(b"\n") + 1]
+        for line in lines.splitlines():
+            span = json.loads(line)
+            # the open spans inside adapter_run: the worker's spans nest strictly
+            if "phase" in span and (span["phase"] == "adapter_run" or span["parent"] in work.inside):
+                work.inside.add(span["begin"])
+                if span["phase"] == "verify":
+                    work.verify = [span["begin"], span["t"], None]
+            elif "end" in span:
+                work.inside.discard(span["end"])
+                if work.verify is not None and span["end"] == work.verify[0]:
+                    work.verify[2] = span["t"]
+        work.timing += len(lines)
     except FileNotFoundError:
-        return work.verify
-    lines = lines[: lines.rfind(b"\n") + 1]
-    work.timing += len(lines)
-    for line in lines.splitlines():
-        span = json.loads(line)
-        if "phase" in span and (span["phase"] == "adapter_run" or span["parent"] in work.inside):
-            work.inside.add(span["begin"])
-            if span["phase"] == "verify":
-                work.verify = [span["begin"], span["t"], None]
-        elif work.verify is not None and span.get("end") == work.verify[0]:
-            work.verify[2] = span["t"]
+        pass
+    except (OSError, ValueError, KeyError, TypeError):
+        work.timing = work.verify = None
     return work.verify
 
 
@@ -107,14 +115,64 @@ def verify_due(work: SimpleNamespace, now: float) -> bool:
     return verify is not None and verify[2] is None and now >= verify[1] + VERIFY_SECONDS
 
 
-def verify_expired(work: SimpleNamespace, reason: str | None) -> bool:
-    """After the worker's exit: its final verification gave no verdict within ``VERIFY_SECONDS``, ending only later,
-    or never once the pool stopped the worker for it. An end until the deadline inclusive keeps its verdict; another
-    stop reason or the worker's process limit keeps its own end state."""
+def verify_stoppable(work: SimpleNamespace) -> bool:
+    """On the cleaner, just before the pool stops the worker for its verification: the verification still runs past its
+    deadline, in the worker's live process (``process.poll()``: ``Worker.poll`` is None for a while after the exit)."""
+    return work.worker.process.poll() is None and verify_due(work, time.monotonic())
+
+
+def verify_timeout(work: SimpleNamespace, reason: str | None, stopped: float, cleaned: float) -> dict | None:
+    """The done record's ``verify_timeout`` after the worker's confirmed cleanup, None if the final verification kept
+    its verdict or the attempt keeps its own end. ``reason`` "verify_timeout" is the pool's stop of the running
+    verification at ``stopped``; without a reason the worker ended by itself, and a verification ended after its
+    deadline lost its verdict, unless a native infrastructure error ended the attempt. Another stop reason, an open
+    span the pool did not stop, and the worker's process limit keep the attempt's own end as well."""
+    if reason not in (None, "verify_timeout") or (work.dispatch / "process_limit.json").exists():
+        return None
     verify = read_verify(work)
-    if verify is None or reason not in (None, "verify_timeout") or (work.dispatch / "process_limit.json").exists():
+    if verify is None or verify[2] is None and reason is None:
+        return None
+    if verify[2] is not None and verify[2] <= verify[1] + VERIFY_SECONDS:
+        return None
+    result = json.loads((work.path / "result.json").read_text())
+    # shared_campaign._exit_reason's recovery of the stopped worker, which left no result
+    recovered = reason == "verify_timeout" and result.get("error") == "Worker exited before terminal result"
+    if result["status"] == "infrastructure_error" and not recovered:
+        return None
+    # on the host's time.monotonic, as the worker's timing.jsonl
+    return {"verify_began": verify[1], "verify_ended": verify[2], "stopped": stopped if reason else None,
+            "cleaned": cleaned}
+
+
+def supervise(work: SimpleNamespace, now: float, stopping: bool, fresh: bool, caller: str | None, native: Path,
+              cleaner, finish) -> bool:
+    """One poll of the running ``work``: hands it to ``finish`` on ``cleaner`` once its worker ended or must stop, and
+    is true once ``finish`` returned its outcome or raised. ``finish`` returning None leaves the worker to this
+    watch."""
+    if work.future is None:
+        reason = None
+        if stopping:
+            reason = "pool_stop"
+        elif now - work.started >= work.limit:
+            reason = "timeout"
+        elif work.kind == "attempt":
+            stop = native / "stop" / str(work.ticket["sample_index"])
+            if not fresh or caller != work.ticket["caller"]:
+                reason = "caller_gone"
+            elif stop.exists() and stop.read_text().strip() == work.ticket["caller"]:
+                reason = "stopped"
+            elif work.worker.process.poll() is None and verify_due(work, now):
+                reason = "verify_timeout"
+        if reason is not None or work.worker.process.poll() is not None:
+            work.reason = reason
+            work.future = cleaner.submit(finish, work, reason)
         return False
-    return verify[2] > verify[1] + VERIFY_SECONDS if verify[2] is not None else reason == "verify_timeout"
+    if not work.future.done():
+        return False
+    if work.future.exception() is None and work.future.result() is None:
+        work.future = work.reason = None
+        return False
+    return True
 
 
 def write_json(path: Path, value):
@@ -221,11 +279,11 @@ def main():
         work.started = time.monotonic() if kind == "attempt" else spec["spawned_at"]
         return work
 
-    def finish(work: SimpleNamespace, reason: str | None) -> dict:
-        """Stops the worker for ``reason``, cleans it up natively and returns its done record's outcome."""
-        if reason == "verify_timeout" and not verify_due(work, time.monotonic()):
-            # the verification ended since the pool's poll: the worker ends by itself, the end decides the verdict
-            reason = work.reason = None
+    def finish(work: SimpleNamespace, reason: str | None) -> dict | None:
+        """Stops the worker for ``reason``, cleans it up natively and returns its done record's outcome; None leaves
+        the worker to the pool's watch, as the verification it was to stop ended meanwhile or its process did."""
+        if reason == "verify_timeout" and not verify_stoppable(work):
+            return None
         worker, timed_out = work.worker, reason == "timeout"
         killed = reason is not None and worker.poll() is None
         stopped = time.monotonic()
@@ -266,10 +324,8 @@ def main():
         )
         cleaned = time.monotonic()
         outcome = attempt_outcome(work.path, response_usage, retry_responses)
-        if verify_expired(work, reason):
-            # on the host's time.monotonic, as the worker's timing.jsonl
-            outcome["verify_timeout"] = {"verify_began": work.verify[1], "verify_ended": work.verify[2],
-                                         "stopped": stopped if killed else None, "cleaned": cleaned}
+        if "calls" in outcome and (timeout := verify_timeout(work, reason, stopped, cleaned)) is not None:
+            outcome["verify_timeout"] = timeout
         return outcome
 
     def publish(name: str, ticket: dict, outcome: dict):
@@ -300,24 +356,7 @@ def main():
             except FileNotFoundError:
                 caller, fresh = None, False
             for name, work in list(active.items()):
-                if work.future is None:
-                    reason = None
-                    if stopping:
-                        reason = "pool_stop"
-                    elif now - work.started >= work.limit:
-                        reason = "timeout"
-                    elif work.kind == "attempt":
-                        stop = native / "stop" / str(work.ticket["sample_index"])
-                        if not fresh or caller != work.ticket["caller"]:
-                            reason = "caller_gone"
-                        elif stop.exists() and stop.read_text().strip() == work.ticket["caller"]:
-                            reason = "stopped"
-                        elif verify_due(work, now):
-                            reason = "verify_timeout"
-                    if reason is not None or work.worker.process.poll() is not None:
-                        work.reason = reason
-                        work.future = cleaner.submit(finish, work, reason)
-                elif work.future.done():
+                if supervise(work, now, stopping, fresh, caller, native, cleaner, finish):
                     error = work.future.exception()
                     outcome = (
                         work.future.result() if error is None else {"error": f"{type(error).__name__}: {error}"}
