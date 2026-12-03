@@ -50,9 +50,12 @@ EMPTY_ROWS = (
 )
 # tries of a request that meets a 5xx, a timeout or a lost connection
 TEACHER_TRIES = 6
-# the rows of the calls scored while their attempt ran, by source index, until reward_func takes them: by call index
-# (digest of the scored IDs, start, rows or None for a 4xx)
-early_rows: dict[int, dict[int, tuple]] = {}
+# with --opd-teacher-token-budgets, the tokens an attempt scored while it runs holds on its teacher: the student's
+# context, as its longest chain is known only once it ended
+HORIZON = 131072
+# the teacher and the rows of the calls scored while their attempt ran, by source index, until reward_func takes them:
+# by call index (digest of the scored IDs, start, rows or None for a 4xx)
+early_rows: dict[int, tuple[str, dict[int, tuple]]] = {}
 
 
 class SparseTeacherConfig(BaseConfig):
@@ -96,21 +99,21 @@ def _teacher_tokens(urls: tuple[str, ...]) -> tuple[asyncio.Condition, dict[str,
 
 
 @contextlib.asynccontextmanager
-async def _teacher(args: Namespace, chains: list[Sample], url: str):
-    """Holds a teacher for all calls and tries of one attempt and yields its URL: one of --opd-teacher-concurrency
-    slots on ``url``, or, with --opd-teacher-token-budgets, the attempt's longest chain's tokens on the teacher that
-    stays within its budget with them and holds fewest, or on an idle one; an attempt without targets holds none."""
+async def _teacher(args: Namespace, sample: Sample, url: str, tokens: int, bound: bool = False):
+    """Holds a teacher for calls and tries of one attempt and yields its URL: one of --opd-teacher-concurrency slots
+    on ``url``, or, with --opd-teacher-token-budgets, ``tokens`` on the teacher that stays within its budget with them
+    and holds fewest, or on an idle one, among all or, ``bound``, only ``url``; no tokens hold none."""
     if not args.opd_teacher_token_budgets:
         async with _teacher_slots(url, args.opd_teacher_concurrency):
             yield url
         return
-    tokens = max((len(chain.tokens) for chain in chains if chain.metadata["opd_calls"]), default=0)
     if not tokens:
         yield url
         return
-    urls = [_teacher_url_for_sample(args, chains[0]), *(args.opd_teacher_replica_url or [])]
+    urls = [_teacher_url_for_sample(args, sample), *(args.opd_teacher_replica_url or [])]
     budgets = dict(zip(urls, args.opd_teacher_token_budgets, strict=True))
     condition, active = _teacher_tokens(tuple(urls))
+    urls = [url] if bound else urls
     async with condition:
         while not (fits := [other for other in urls if not active[other] or active[other] + tokens <= budgets[other]]):
             await condition.wait()
@@ -129,12 +132,21 @@ async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: 
     # the samples one generate call returns arrive together: the chains of one attempt
     chains = sample if isinstance(sample, list) else [sample]
     try:
+        source = chains[0].lineage.source_sample_index
         # taken before the first await, so that no cancellation leaves them behind
-        early = early_rows.pop(chains[0].lineage.source_sample_index, None)
-        url = teacher_url(args, chains[0], chains[0].lineage.source_sample_index)
+        url, early = early_rows.pop(source, (None, None))
+        longest = max((len(chain.tokens) for chain in chains if chain.metadata["opd_calls"]), default=0)
         # one teacher held for all calls of an attempt, so that each reuses the previous one's prefix; a call missing
-        # from the rows scored while the attempt ran takes its own slot
-        async with _teacher(args, chains, url) if early is None else contextlib.nullcontext(url) as url:
+        # from the rows scored while the attempt ran takes its own slot on their teacher, or, with
+        # --opd-teacher-token-budgets, those calls hold the longest chain's tokens there
+        if early is None:
+            held = _teacher(args, chains[0], teacher_url(args, chains[0], source), longest)
+        elif args.opd_teacher_token_budgets:
+            missing = any(call[0] not in early for chain in chains for call in chain.metadata["opd_calls"])
+            held = _teacher(args, chains[0], url, longest if missing else 0, bound=True)
+        else:
+            held = contextlib.nullcontext(url)
+        async with held as url:
             for chain in chains:
                 if not await _score_chain(args, chain, url, early):
                     # a teacher 4xx is a technical failure of the whole attempt: none of its chains trains
@@ -168,12 +180,15 @@ def _digest(tokens: list[int]) -> bytes:
 class SourceScores:
     """The teacher rows of one source's calls, scored while its attempt runs (``--opd-teacher-incremental`` of
     ``examples/on_policy_distillation/native_attempt.py``) with the request, teacher and slots ``reward_func`` would
-    use: one call after another as they are answered, each holding a slot only while it is scored. A 4xx ends the
-    scoring; an error of ``_score_call`` fails the rollout once ``check`` or ``halt`` raises it."""
+    use: one call after another as they are answered, each holding a slot only while it is scored, or, with
+    --opd-teacher-token-budgets, all on the teacher on which the first holds ``HORIZON`` tokens until the scoring ends,
+    tool waits included. A 4xx ends the scoring; an error of ``_score_call`` fails the rollout once ``check`` or
+    ``halt`` raises it."""
 
     def __init__(self, args: Namespace, sample: Sample):
-        self.args, self.source, self.family = args, sample.index, sample.metadata.get("family")
-        self.url = teacher_url(args, sample, sample.index)
+        self.args, self.sample, self.source, self.family = args, sample, sample.index, sample.metadata.get("family")
+        # with --opd-teacher-token-budgets, set once the first call holds a teacher
+        self.url = None if args.opd_teacher_token_budgets else teacher_url(args, sample, sample.index)
         self.rows, self.task, self.sending, self.stopped = {}, None, False, False
 
     def follow(self, calls) -> None:
@@ -181,18 +196,24 @@ class SourceScores:
         self.task = asyncio.create_task(self._follow(calls))
 
     async def _follow(self, calls):
-        async for call_index, tokens, start in calls:
-            digest = await asyncio.to_thread(_digest, tokens)
-            async with _teacher_slots(self.url, self.args.opd_teacher_concurrency):
-                self.sending = True
-                try:
-                    rows = await _score_call(self.args, self.url, self.source, self.family, call_index, tokens, start)
-                finally:
-                    self.sending = False
-            self.rows[call_index] = digest, start, rows
-            # halted during the request, which halt waits for, or rejected
-            if self.stopped or rows is None:
-                return
+        async with contextlib.AsyncExitStack() as held:
+            async for call_index, tokens, start in calls:
+                digest = await asyncio.to_thread(_digest, tokens)
+                if self.url is None:
+                    url = teacher_url(self.args, self.sample, self.source)
+                    self.url = await held.enter_async_context(_teacher(self.args, self.sample, url, HORIZON))
+                async with _teacher(self.args, self.sample, self.url, 0):
+                    self.sending = True
+                    try:
+                        rows = await _score_call(
+                            self.args, self.url, self.source, self.family, call_index, tokens, start
+                        )
+                    finally:
+                        self.sending = False
+                self.rows[call_index] = digest, start, rows
+                # halted during the request, which halt waits for, or rejected
+                if self.stopped or rows is None:
+                    return
 
     def check(self) -> None:
         """Raises the error that ended the scoring, if any."""
@@ -237,7 +258,8 @@ async def _score_chain(args: Namespace, sample: Sample, url: str, early: dict | 
             if (digest, early_start) != (await asyncio.to_thread(_digest, sample.tokens[:end]), start):
                 raise ValueError(f"attempt {attempt} call {call_index}: scored on other IDs than its chain's")
         else:
-            async with _teacher_slots(url, args.opd_teacher_concurrency):
+            # a slot of its own, or, with --opd-teacher-token-budgets, the tokens reward_func holds
+            async with _teacher(args, sample, url, 0):
                 call_rows = await _score_call(args, url, attempt, family, call_index, sample.tokens[:end], start)
         if call_rows is None:
             return False

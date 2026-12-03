@@ -3,7 +3,8 @@ once, ``generate_and_rm`` runs each through ``native_attempt.generate`` against 
 the done records of recorded attempts through the native accounting, and scores the trainable ones with
 ``opd_sparse_teacher.reward_func`` against a stand-in teacher, or replicas of it; the rollout's prefilters keep
 every attempt, trained or not, and the rollout side converts and splits the batch for two DP ranks. With
-``--opd-teacher-incremental`` the teacher scores the calls while their attempts run, to the same batch.
+``--opd-teacher-incremental`` the teacher scores the calls while their attempts run, to the same batch, also on
+teachers that admit the attempts by their tokens.
 """
 
 import asyncio
@@ -342,16 +343,33 @@ def _same(a, b) -> bool:
     return a == b
 
 
-def test_scoring_the_calls_while_their_attempts_run_trains_the_same_batch_on_the_same_requests(tmp_path, monkeypatch):
-    late = _rollout(tmp_path / "late", replica=True, incremental=False)
-    drawn, output, args, answered, released = _rollout(tmp_path / "incremental", replica=True, incremental=True)
+# with token budgets, an attempt's calls are scored while it runs from its first answer on, each attempt holding the
+# student's context on one teacher
+@pytest.mark.parametrize("budgets", [None, [10**6, 10**6]], ids=["two_teachers", "token_budgets"])
+def test_scoring_the_calls_while_their_attempts_run_trains_the_same_batch_on_the_same_requests(
+    tmp_path, monkeypatch, budgets
+):
+    monkeypatch.setattr("examples.on_policy_distillation.native_attempt.EARLY_CALL", 0)
+    late = _rollout(tmp_path / "late", replica=True, incremental=False, budgets=budgets)
+    drawn, output, args, answered, released = _rollout(
+        tmp_path / "incremental", replica=True, incremental=True, budgets=budgets
+    )
 
     # the teacher answered each held attempt's calls before its end; reward_func took every scored row
     assert released == {index: True for index in HOLDS}
     assert opd_sparse_teacher.early_rows == {}
     assert drawn == late[0]
-    # each teacher got the late scoring's requests, byte for byte and each once, plus those of attempts 0 and 2
-    for teacher, (late_answered, early_answered) in enumerate(zip(late[3], answered, strict=True)):
+    # each teacher got the late scoring's requests, byte for byte and each once, plus those of attempts 0 and 2; with
+    # token budgets the teachers together, each attempt on one, and none holds tokens after the rollout
+    groups = list(zip(late[3], answered, strict=True))
+    if budgets:
+        groups = [(late[3][0] + late[3][1], answered[0] + answered[1])]
+        assert all(sum(any(entry[0] == salt for entry in requests) for requests in answered) == 1 for salt in "01236")
+        teacher_args = compute_custom_function_config(args, args.custom_rm_path)
+        urls = (teacher_args.rm_url, *teacher_args.opd_teacher_replica_url)
+        assert opd_sparse_teacher._teacher_tokens.cache_info().currsize == 1
+        assert list(opd_sparse_teacher._teacher_tokens(urls)[1].values()) == [0, 0]
+    for teacher, (late_answered, early_answered) in enumerate(groups):
         late_requests = Counter((salt, length, status, body) for salt, length, status, _, body in late_answered)
         early_requests = Counter((salt, length, status, body) for salt, length, status, _, body in early_answered)
         assert not late_requests - early_requests

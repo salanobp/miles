@@ -830,3 +830,135 @@ def test_with_token_budgets_an_attempt_waits_for_the_teacher_holding_fewest_toke
     assert sources[1][0].loss_mask == [0]
     for index in (0, 2, 3, 4, 6, 8, ATTEMPT):
         assert all(chain.teacher_top_ids.shape[0] == sum(chain.loss_mask) > 0 for chain in sources[index])
+
+
+def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_context_on_one_teacher(monkeypatch):
+    """--opd-teacher-incremental with --opd-teacher-token-budgets on two teachers of 20 prefix tokens, the student's
+    context here: an attempt's first answered call waits until a teacher holds the context for it, and all its calls
+    follow there until it ends, tool waits included. One that ends while it waits holds nothing and is scored after it
+    ended; one that trains nothing gives its teacher to a waiting one. The calls missing from an attempt's early rows
+    hold its longest chain on its own teacher, even while the other one is idle."""
+    monkeypatch.setattr(opd_sparse_teacher, "HORIZON", 20)
+    chains, teacher_by_position = _attempt()
+    attempt = make_sample(index=ATTEMPT, tokens=[1, 1], response_length=1, loss_mask=[1], reward=None)
+    attempt.metadata = {"family": "r2e_gym"}
+    g = torch.Generator().manual_seed(3)
+    sources = {ATTEMPT: chains}
+    for index in (0, 1, 2):
+        tokens = torch.randint(1, VOCAB, (8,), generator=g).tolist()
+        sample = make_sample(index=index, tokens=tokens, response_length=1, loss_mask=[1], reward=None)
+        sample.metadata = {"opd_calls": [[0, 7, 8]], "family": "r2e_gym"}
+        sample.lineage = SampleLineage(source_sample_index=index, output_index=0, output_count=1)
+        sources[index] = [sample]
+    # by teacher, each request's source and input tokens; source 2's waits until it is released
+    requests = ([], [])
+
+    async def run():
+        release, runners, urls, scores, queues = asyncio.Event(), [], [], {}, {}
+        for teacher in range(2):
+
+            async def generate(http_request, teacher=teacher):
+                request = orjson.loads(await http_request.read())
+                requests[teacher].append((request["cache_salt"], len(request["input_ids"])))
+                if request["cache_salt"] == "2":
+                    await release.wait()
+                return web.json_response(_wire_response(request, teacher_by_position, f"req-{len(requests[teacher])}"))
+
+            app = web.Application(client_max_size=2**30)
+            app.router.add_post("/generate", generate)
+            runners.append(web.AppRunner(app))
+            await runners[-1].setup()
+            site = web.TCPSite(runners[-1], "127.0.0.1", 0)
+            await site.start()
+            urls.append(f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/generate")
+        args = Namespace(
+            rm_url=urls[0],
+            opd_teacher_urls=None,
+            opd_teacher_replica_url=urls[1:],
+            opd_teacher_token_budgets=[20, 20],
+            opd_teacher_key="opd_teacher",
+            opd_teacher_concurrency=1,
+            sglang_router_request_timeout_secs=60,
+        )
+        _, active = opd_sparse_teacher._teacher_tokens(tuple(urls))
+
+        async def answered(queue, chain):
+            # the attempt's answered calls as native_attempt reads them
+            while True:
+                call_index, start, end = await queue.get()
+                yield call_index, chain.tokens[:end], start
+
+        def follow(index, sample, chain, call):
+            scores[index], queues[index] = opd_sparse_teacher.SourceScores(args, sample), asyncio.Queue()
+            queues[index].put_nowait(call)
+            scores[index].follow(answered(queues[index], chain))
+
+        async def arrival(entry):
+            deadline = time.monotonic() + 30
+            while entry not in requests[0] + requests[1]:
+                assert time.monotonic() < deadline, entry
+                await asyncio.sleep(0.05)
+
+        async def waits(entry):
+            await asyncio.sleep(0.5)
+            assert entry not in requests[0] + requests[1]
+
+        try:
+            (first, second), (third,) = (chain.metadata["opd_calls"] for chain in chains)
+            follow(ATTEMPT, attempt, chains[0], first)
+            await arrival((str(ATTEMPT), 8))
+            follow(1, sources[1][0], sources[1][0], [0, 7, 8])
+            await arrival(("1", 8))
+            assert list(active.values()) == [20, 20]
+            # both teachers hold a context: source 0 waits until source 1's attempt ends, training nothing
+            follow(0, sources[0][0], sources[0][0], [0, 7, 8])
+            await waits(("0", 8))
+            await scores[1].halt()
+            await arrival(("0", 8))
+            assert list(active.values()) == [20, 20] and scores[0].url == urls[1]
+            # source 2's attempt ends while it waits: it holds nothing and is scored once a teacher has room for it
+            follow(2, sources[2][0], sources[2][0], [0, 7, 8])
+            await waits(("2", 8))
+            await scores[2].halt()
+            assert scores[2].url is None and not scores[2].rows and list(active.values()) == [20, 20]
+            late = asyncio.create_task(opd_sparse_teacher.reward_func(args, sources[2]))
+            await waits(("2", 8))
+            # the attempt's next call after a tool wait on the same teacher; its end gives the context to source 2
+            queues[ATTEMPT].put_nowait(second)
+            await arrival((str(ATTEMPT), 14))
+            await scores[ATTEMPT].halt()
+            await arrival(("2", 8))
+            await scores[0].halt()
+            assert list(active.values()) == [8, 0]
+            # as native_attempt hands them over: source 0 has all its rows and sends nothing more
+            for index in (0, ATTEMPT):
+                opd_sparse_teacher.early_rows[index] = scores[index].url, scores[index].rows
+            assert await opd_sparse_teacher.reward_func(args, sources[0]) == [0.0]
+            # call 3 starts a new chain after a prefix rewrite and was never scored: the attempt's longest chain, 14
+            # tokens, waits for its own teacher
+            rest = asyncio.create_task(opd_sparse_teacher.reward_func(args, chains))
+            await waits((str(ATTEMPT), 9))
+            assert list(active.values()) == [8, 0]
+            release.set()
+            return await asyncio.wait_for(asyncio.gather(late, rest), 60), active
+        finally:
+            release.set()
+            for source in scores.values():
+                source.task.cancel()
+            for runner in runners:
+                await runner.cleanup()
+
+    rewards, active = asyncio.run(run())
+
+    assert rewards == [[0.0], [0.0, 0.0]] and list(active.values()) == [0, 0] and opd_sparse_teacher.early_rows == {}
+    assert requests == ([("7", 8), ("7", 14), ("2", 8), ("7", 9)], [("1", 8), ("0", 8)])
+    for chain in chains:
+        targets = [p for _, start, end in chain.metadata["opd_calls"] for p in range(start, end)]
+        top_ids, top_logprobs, specials, _ = (
+            row.numpy() for row in _teacher_rows(torch.stack([teacher_by_position[p] for p in targets]))
+        )
+        assert chain.teacher_top_ids.tobytes() == top_ids.astype("<i4").tobytes()
+        assert chain.teacher_top_log_probs.tobytes() == top_logprobs.astype("<f4").tobytes()
+        assert chain.teacher_extra_log_probs[:, :-1].tobytes() == specials.astype("<f4").tobytes()
+    for index in (0, 2):
+        assert sources[index][0].teacher_top_ids.shape == (1, 64) and sources[index][0].loss_mask == [1]

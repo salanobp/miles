@@ -8,7 +8,8 @@ with the chain so far, adding the new context masked, else it starts a new chain
 that cannot train stays in the batch as one short row without targets, so that every rollout trains on the attempts
 it drew and none it drew instead. Every attempt logs one ``opd_attempt_pack {json}`` line, trained or not. With
 ``--opd-teacher-incremental`` the teacher scores each answered call while the attempt runs (``SourceScores``), and the
-reward function takes those rows.
+reward function takes those rows; with ``--opd-teacher-token-budgets`` as well, only an attempt that answered call
+``EARLY_CALL``, whose teacher then holds the student's context for it, and the others after they ended.
 
 The attempts run in the resident executors of ``native_pool.py``, which share ``--opd-native-dir`` with this process.
 """
@@ -48,6 +49,9 @@ CALLER = f"{socket.gethostname()}:{os.getpid()}:{time.time_ns()}"
 _students: list[int] = []
 # a waiting ticket fails the run once no executor could take it for this long
 NO_POOL_SECONDS = 300
+# with --opd-teacher-incremental and --opd-teacher-token-budgets, the call whose published answer starts the scoring of
+# the attempt's calls from call 0 while it runs, so that a teacher holds the student's context only for long attempts
+EARLY_CALL = 255
 
 
 def _heartbeat(path: Path):
@@ -115,14 +119,18 @@ def _next_answered(path: Path, call: int) -> tuple[int, tuple | None]:
         call += 1
 
 
-async def _answered_calls(native: Path, name: str):
-    """The attempt's answered calls with generated IDs in order as its records show them, read off the rollout loop;
-    an unreadable record ends them, and what it costs is told by the read after done."""
+async def _answered_calls(native: Path, name: str, early: int | None):
+    """The attempt's answered calls with generated IDs in order as its records show them, read off the rollout loop,
+    from the time call ``early`` has a published answer on, if given; an unreadable record ends them, and what it costs
+    is told by the read after done."""
     path, call = None, 0
     while True:
         path = path or _claimed_path(native, name)
         found = None
-        if path is not None:
+        if path is not None and early is not None:
+            if await asyncio.to_thread((path / f"call_{early:04d}.response.json").exists):
+                early = None
+        if path is not None and early is None:
             try:
                 call, found = await asyncio.to_thread(_next_answered, path, call)
             except Exception as error:
@@ -160,7 +168,7 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
     )
     _students[student] += 1
     if scores is not None:
-        scores.follow(_answered_calls(native, name))
+        scores.follow(_answered_calls(native, name, EARLY_CALL if scores.args.opd_teacher_token_budgets else None))
     stopped = False
     try:
         checked = usable = time.monotonic()
@@ -407,9 +415,9 @@ async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
         # COMPLETED whatever ended the attempt: a TRUNCATED chain with its reward of 0 could be masked out of the loss
         chain.status = Sample.Status.COMPLETED
         samples.append(chain)
-    if scores is not None:
+    if scores is not None and scores.url is not None:
         # for reward_func; those of an attempt that trains nothing go with it, their work counted in their log lines
-        early_rows[sample.index] = scores.rows
+        early_rows[sample.index] = scores.url, scores.rows
     return GenerateFnOutput(samples=samples)
 
 

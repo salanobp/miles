@@ -600,3 +600,29 @@ def test_a_teacher_that_fails_every_try_ends_the_run_also_for_an_attempt_that_tr
     finally:
         teacher.stop()
     assert len(tries) == 2 and json.loads(done.read_text())["end_state"] == "infrastructure_error"
+
+
+def test_with_token_budgets_the_teacher_follows_an_attempt_from_call_0_once_its_threshold_call_has_an_answer(tmp_path):
+    """The reader of --opd-teacher-incremental with --opd-teacher-token-budgets: no call while call ``EARLY_CALL`` has
+    no published answer, then every answered call from call 0 on; a 400 answer counts."""
+    native, path = tmp_path / "native", tmp_path / "attempt"
+    (native / "running" / "job-1").mkdir(parents=True)
+    path.mkdir()
+    claim = {"caller": native_attempt.CALLER, "attempt_path": str(path)}
+    (native / "running" / "job-1" / "5.json").write_text(json.dumps(claim))
+    _record(path, 0, SYSTEM, [21])
+    _record(path, 1, SYSTEM + [21] + TOOL_1, [22])
+    _record(path, 2, SYSTEM + [21] + TOOL_1 + [22] + TOOL_2, None)
+
+    async def run():
+        calls = native_attempt._answered_calls(native, "5.json", 2)
+        first = asyncio.ensure_future(anext(calls))
+        await asyncio.sleep(5)
+        assert not first.done()
+        _record(path, 2, SYSTEM + [21] + TOOL_1 + [22] + TOOL_2, [], status=400)
+        return [await asyncio.wait_for(first, 10), await asyncio.wait_for(anext(calls), 10)]
+
+    assert asyncio.run(run()) == [
+        (0, SYSTEM + [21], len(SYSTEM)),
+        (1, SYSTEM + [21] + TOOL_1 + [22], len(SYSTEM) + 1 + len(TOOL_1)),
+    ]
