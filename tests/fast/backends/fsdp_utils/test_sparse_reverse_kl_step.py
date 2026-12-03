@@ -261,7 +261,8 @@ DP = 4
 o0, o1, o2 = OUTPUTS
 # each attempt's answered calls as (call index, generated IDs); attempt 10 times out after a prompt rewrite, so its
 # calls pack into two chains: five chains of four rollouts on four DP ranks. Attempts 0 to 3 ended in an infrastructure
-# error before their first call, so the second step holds no target on any rank; the third trains again
+# error before their first call, so the second step holds no target on any rank; the third trains again, except on the
+# rank of attempt 23, which ended the same way
 ATTEMPT_CALLS = {
     10: [(0, o0), (1, o1), (3, [STOP]), (4, o2)],
     11: [(0, o1)],
@@ -270,10 +271,9 @@ ATTEMPT_CALLS = {
     20: [(0, o2)],
     21: [(0, o1[:12])],
     22: [(0, o0[:5])],
-    23: [(0, o1)],
 }
-EMPTY_ATTEMPTS = range(4)
-STEPS = [[10, 11, 12, 13], list(EMPTY_ATTEMPTS), [20, 21, 22, 23]]
+EMPTY_ATTEMPTS = [0, 1, 2, 3, 23]
+STEPS = [[10, 11, 12, 13], [0, 1, 2, 3], [20, 21, 22, 23]]
 
 
 def _native_attempts(path: Path) -> dict[int, Path]:
@@ -289,7 +289,6 @@ def _native_attempts(path: Path) -> dict[int, Path]:
         (20, SYSTEM, "completed"),
         (21, TOOL_1, "completed"),
         (22, TOOL_2, "truncated"),
-        (23, SYSTEM, "completed"),
     ]:
         [(call_index, output)] = ATTEMPT_CALLS[index]
         _record(path / str(index), call_index, prompt, output)
@@ -403,7 +402,8 @@ def test_an_attempts_chains_train_in_one_update_with_rows_without_targets_fillin
     runs two micro-batches and the step stays one update: four processes each take one optimizer and one scheduler
     step, every recorded target is trained once, and the gradient and the logged KL are those of the unpadded step over
     its target count. The next step holds four attempts without any target: no rank runs its forward, and neither the
-    weights nor AdamW nor the scheduler move on it; the third step trains again."""
+    weights nor AdamW nor the scheduler move on it; the third step trains again, with one rank whose row has no target
+    in it."""
     paths = _native_attempts(tmp_path)
 
     async def run_attempt(args, sample):
@@ -485,6 +485,8 @@ def test_an_attempts_chains_train_in_one_update_with_rows_without_targets_fillin
         assert result["optimizer_steps"] == 2 and result["scheduler_steps"] == 2
         assert result["empty_step_kept_the_update"]
         assert step_tokens[1] == 0 and result["step_tokens"] == [step_tokens]
+    # in the third step the rank of attempt 23 runs its forward without a target, the others with theirs
+    assert sorted(bool(result["forwards"][-1]) for result in results) == [False, True, True, True]
     # every recorded target, each with the token it was generated as, trained once
     consumed = Counter(
         (*tags[tag], token) for result in results for forward in result["forwards"] for tag, token in forward
@@ -492,7 +494,7 @@ def test_an_attempts_chains_train_in_one_update_with_rows_without_targets_fillin
     assert consumed == source
     # the train-token rows: each chain once, and the filler rows of two tokens without a target
     rows = [row for result in results for row in result["rows"]]
-    assert sorted(row[0] for row in rows if not row[2]) == [*EMPTY_ATTEMPTS, 10, 10, 11, 12, 13, 20, 21, 22, 23]
+    assert sorted(row[0] for row in rows if not row[2]) == [0, 1, 2, 3, 10, 10, 11, 12, 13, 20, 21, 22, 23]
     assert all(row[3] == 0 for row in rows if row[0] in EMPTY_ATTEMPTS)
     assert [row for row in rows if row[2]] == [(-1, 2, True, 0)] * 3
 
