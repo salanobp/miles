@@ -8,7 +8,7 @@ import math
 import pytest
 import torch
 import torch.distributed.checkpoint as dcp
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 from examples.on_policy_distillation.export_hf import EMBEDDING, export
 from miles.backends.fsdp_utils.checkpoint import _write_checkpoint_metadata
@@ -47,10 +47,17 @@ def _checkpoint(path, a_log):
 
 def test_the_export_shows_a_moved_coordinate_and_no_update_for_a_copied_nan(tmp_path):
     origin = _origin(tmp_path / "origin")
-    provenance = export(_checkpoint(tmp_path, torch.tensor([0.5, -1.0])), origin, tmp_path / "export")
+    # This small A_log update is representable in FP32 and disappears in BF16.
+    a_log = torch.tensor([0.5001, -1.0])
+    provenance = export(_checkpoint(tmp_path, a_log), origin, tmp_path / "export")
+    saved = load_file(tmp_path / "export" / "model-language.safetensors")
+    expected = torch.arange(6.0).reshape(3, 2)
+    expected[1, 0] += 0.3
+    torch.testing.assert_close(saved[EMBEDDING], expected.bfloat16(), rtol=0, atol=0)
+    torch.testing.assert_close(saved[A_LOG], a_log, rtol=0, atol=0)
 
     assert provenance["checkpoint_meta"] == {"rollout_id": 3, "global_step": 4}
-    assert provenance["language_tensors_changed_vs_origin"] == 1
+    assert provenance["language_tensors_changed_vs_origin"] == 2
     # 2.3 in the checkpoint, 2.296875 as BF16
     assert provenance["largest_language_change"] == {
         "tensor": EMBEDDING,
