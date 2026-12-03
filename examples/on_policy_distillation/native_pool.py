@@ -194,12 +194,6 @@ def pool_budget(allocation: dict):
     return ResourceBudget(slots, WorkerLimits(1, 8192), 4, 16384, allocation["cpus"], allocation["memory_mib"])
 
 
-def write_json(path: Path, value):
-    temporary = path.with_name(f".{path.name}.{os.getpid()}")
-    temporary.write_text(json.dumps(value))
-    os.replace(temporary, path)
-
-
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--run-dir", type=Path, required=True)
@@ -350,7 +344,9 @@ def main():
         return outcome
 
     def publish(name: str, ticket: dict, outcome: dict):
-        write_json(native / "done" / f"{name}.json", {**ticket, "name": name, "job": job, "host": host, **outcome})
+        runner._atomic_json(
+            native / "done" / f"{name}.json", {**ticket, "name": name, "job": job, "host": host, **outcome}
+        )
         (running / f"{name}.json").unlink(missing_ok=True)
 
     stop_signal = []
@@ -360,9 +356,10 @@ def main():
     def beat(stopping: bool):
         """Rewrites this pool's file every HEARTBEAT_SECONDS, between the launches of one admission pass as well."""
         if time.monotonic() - published[0] >= HEARTBEAT_SECONDS:
-            write_json(pool_file, {"job": job, "host": host, "pid": os.getpid(), "cpus": allocation["cpus"],
-                                   "memory_mib": allocation["memory_mib"], "slots": slots, "active": len(active),
-                                   "quarantined": quarantined, "stopping": stopping, "time": time.time()})
+            runner._atomic_json(pool_file, {"job": job, "host": host, "pid": os.getpid(), "cpus": allocation["cpus"],
+                                            "memory_mib": allocation["memory_mib"], "slots": slots,
+                                            "active": len(active), "quarantined": quarantined, "stopping": stopping,
+                                            "time": time.time()})
             published[0] = time.monotonic()
 
     cleaner = ThreadPoolExecutor(16)

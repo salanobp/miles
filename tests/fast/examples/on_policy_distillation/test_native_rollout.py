@@ -24,12 +24,12 @@ from tests.fast.examples.on_policy_distillation.test_native_attempt import _fini
 from tests.fast.fixtures.rollout_fixtures import _build_args, _with_miles_router, _write_jsonl
 from tests.fast.rollout.inference_rollout.integration.utils import MODULAR_ROLLOUT_BASE_ARGV, load_and_call_train
 
-from examples.on_policy_distillation import native_pool
 from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
 from miles.backends.training_utils.loss.hub.sparse_reverse_kl import TOP_K
 from miles.ray.rollout.rollout_data_conversion import postprocess_rollout_data
 from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data, split_train_data_by_dp
 from miles.utils.function_registry import load_function
+from miles.utils.file_utils import atomic_write_text
 from miles.utils.http_utils import find_available_port
 from miles.utils.misc import SingletonMeta
 from miles.utils.test_utils.mock_sglang_server import with_mock_server
@@ -82,7 +82,7 @@ def _executor(native: Path, attempts: dict[int, Path], stop: threading.Event):
             else:
                 outcome = _done(attempts[index])
             record = {**claimed, "name": ticket.stem, "job": "job-1", "host": "stand-in", "stop_reason": None}
-            native_pool.write_json(native / "done" / ticket.name, {**record, **outcome})
+            atomic_write_text(native / "done" / ticket.name, json.dumps({**record, **outcome}))
             (running / ticket.name).unlink()
 
 

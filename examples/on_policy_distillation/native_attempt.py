@@ -25,6 +25,7 @@ from pathlib import Path
 from miles.rollout.agentic.agent_function import call_agent_function
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.opd_sparse_teacher import drop_targets
+from miles.utils.file_utils import atomic_write_text
 from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample
 
@@ -47,10 +48,8 @@ NO_POOL_SECONDS = 300
 
 
 def _heartbeat(path: Path):
-    temporary = path.with_name(f".{path.name}.{os.getpid()}")
     while True:
-        temporary.write_text(CALLER)
-        os.replace(temporary, path)
+        atomic_write_text(path, CALLER)
         time.sleep(10)
 
 
@@ -96,8 +95,9 @@ async def run_attempt(state, sample: Sample) -> dict | None:
     student = _students.index(min(_students))
     name = f"{sample.index}.json"
     ticket = native / "tickets" / name
-    temporary = ticket.with_name(f".{name}")
-    temporary.write_text(
+    # written as <name>.<random>.tmp, which the executors' tickets/[!.]*.json never takes
+    atomic_write_text(
+        ticket,
         json.dumps(
             {
                 "family": sample.metadata["family"],
@@ -106,9 +106,8 @@ async def run_attempt(state, sample: Sample) -> dict | None:
                 "caller": CALLER,
                 "student": student,
             }
-        )
+        ),
     )
-    os.replace(temporary, ticket)
     _students[student] += 1
     stopped = False
     try:
