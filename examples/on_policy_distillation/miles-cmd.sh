@@ -23,7 +23,7 @@ exec "$MILES_PY" train.py \
     --attn-implementation flash_attention_4 --gradient-checkpointing --lr 1e-6 "${offload[@]}" \
     --micro-batch-size 1 --global-batch-size "$batch" \
     --train-env-vars '{"PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True"}' \
-    --rollout-external-engine-addrs $STUDENT_ADDRS --rollout-num-gpus-per-engine 1 \
+    --rollout-external-engine-addrs $STUDENT_ADDRS --rollout-num-gpus "$STUDENTS" --rollout-num-gpus-per-engine 1 \
     --sglang-router-port "$ROUTER_PORT" --sglang-server-concurrency 48 \
     --prompt-data $B/reports/opd-miles-20261202/agents/coder/promptdata/opd-full.jsonl \
     --num-rollout 4 --rollout-batch-size "$batch" --n-samples-per-prompt 1 --no-rollout-shuffle \
