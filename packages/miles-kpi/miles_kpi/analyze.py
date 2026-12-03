@@ -1594,6 +1594,10 @@ def main():
             own = [(c["t_send"], c["t_parsed"]) for c in calls if c["t_send"] < hi and c["t_parsed"] > lo
                    and (len(started_teachers) == 1 or engine_of.get(c.get("request_id")) == row["engine"])]
             client[row["port"]] = {"open_http_requests": sampled(own, lo, hi, ka)}
+            if len(started_teachers) > 1:
+                # REVIEW-49: a call without a request join belongs to no port, so the per-port stock is then a lower bound
+                lost = sum(1 for c in calls if c["t_send"] < hi and c["t_parsed"] > lo and c.get("request_id") not in engine_of)
+                client[row["port"]].update(calls_without_request_join=lost, open_http_requests_is_lower_bound=lost > 0)
     server_values = server_kpis(args.kpi, names, client, lo, hi, ka)
     expected = {}
     for port, name in names.items():
