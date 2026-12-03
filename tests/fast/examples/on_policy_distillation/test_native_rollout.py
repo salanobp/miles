@@ -30,9 +30,9 @@ from tests.fast.rollout.inference_rollout.integration.utils import MODULAR_ROLLO
 from examples.on_policy_distillation.native_attempt import recorded_calls
 from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
 from miles.backends.training_utils.loss.hub.sparse_reverse_kl import TOP_K
-from miles.rollout import opd_sparse_teacher
 from miles.ray.rollout.rollout_data_conversion import postprocess_rollout_data
 from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data, split_train_data_by_dp
+from miles.rollout import opd_sparse_teacher
 from miles.utils.function_registry import load_function
 from miles.utils.file_utils import atomic_write_text
 from miles.utils.http_utils import find_available_port
@@ -55,8 +55,9 @@ CALLS = [
 ]
 # with --opd-teacher-incremental, an attempt's records from its call ``first`` on and its end follow only once the
 # teacher answered ``answers`` of its requests, so that it scores them while the attempt runs: attempt 1 with a tool
-# step open, 3 up to its rejection, 0 and 2, which train nothing, all their calls
-HOLDS = {0: (1, 1), 1: (1, 1), 2: (3, 2), 3: (3, 3)}
+# step open, 3 up to its rejection, 6 all its calls with the retry and the one that starts its second chain, 0 and 2,
+# which train nothing, all their calls
+HOLDS = {0: (1, 1), 1: (1, 1), 2: (3, 2), 3: (3, 3), 6: (3, 4)}
 
 
 def _attempts(path: Path) -> dict[int, Path]:
@@ -325,8 +326,7 @@ def test_scoring_the_calls_while_their_attempts_run_trains_the_same_batch_on_the
     late = _rollout(tmp_path / "late", replica=True, incremental=False)
     drawn, output, args, answered, released = _rollout(tmp_path / "incremental", replica=True, incremental=True)
 
-    # the teacher answered each held attempt's calls before its end: those of attempt 1 with a tool step open, those of
-    # 3 up to its rejection, and those of 0 and 2, which train nothing; reward_func took every scored row
+    # the teacher answered each held attempt's calls before its end; reward_func took every scored row
     assert released == {index: True for index in HOLDS}
     assert opd_sparse_teacher.early_rows == {}
     assert drawn == late[0]
@@ -349,7 +349,8 @@ def test_scoring_the_calls_while_their_attempts_run_trains_the_same_batch_on_the
         request = orjson.loads(body)
         assert (salt, tuple(request["input_ids"]), request["logprob_start_len"]) in calls
 
-    # the same chains with the same teacher rows, and the same batch on each DP rank
+    # the same chains with the same teacher rows, Top-512 IDs and logprobs, specials and tail, each row at its target,
+    # and the same batch on each DP rank
     for late_chains, chains in zip(_chains(late[1]), _chains(output), strict=True):
         assert len(late_chains) == len(chains)
         for late_chain, chain in zip(late_chains, chains):
@@ -357,6 +358,8 @@ def test_scoring_the_calls_while_their_attempts_run_trains_the_same_batch_on_the
             assert [getattr(late_chain, name) for name in fields] == [getattr(chain, name) for name in fields]
             for name in ("teacher_top_ids", "teacher_top_log_probs", "teacher_extra_log_probs"):
                 assert np.array_equal(getattr(late_chain, name), getattr(chain, name))
+            response = np.asarray(chain.tokens[len(chain.tokens) - chain.response_length :])
+            assert chain.teacher_top_ids[:, 0].tolist() == response[np.asarray(chain.loss_mask, bool)].tolist()
     late_shards, shards = _split(monkeypatch, late[2], late[1])[1], _split(monkeypatch, args, output)[1]
     for late_shard, shard in zip(late_shards, shards, strict=True):
         assert late_shard.keys() == shard.keys()
