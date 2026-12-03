@@ -262,8 +262,9 @@ async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
             read = await call_agent_function(_read_attempt, mode="subproc", record=record)
             end_state, damaged, chains, counts = read
         except Exception as error:
-            # an unreadable attempt costs the attempt, not the rollout
+            # an unreadable attempt costs the attempt, not the rollout; its report keeps what the done record knows
             damaged = f"unreadable: {type(error).__name__}: {error}"
+            end_state, counts["calls"] = record.get("end_state"), len(record.get("calls") or [])
     trained = end_state in TRAINED_END_STATES and damaged is None and bool(chains)
     logger.info(
         "opd_attempt_pack %s",
