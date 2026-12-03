@@ -1,13 +1,18 @@
 import asyncio
 import hashlib
 import importlib.util
+import itertools
 import json
 import os
+import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from examples.on_policy_distillation import native_attempt, native_pool
+from miles.utils.retry_utils import NonRetryableError
+from miles.utils.types import Sample
 
 # generated IDs of three real native calls, each ending with its stop token
 OUTPUTS = json.loads((Path(__file__).parent / "native_outputs.json").read_text())["outputs"]
@@ -170,7 +175,15 @@ def test_an_http_retry_counts_only_with_its_zero_output_bound_to_the_call(tmp_pa
     digest = hashlib.sha256(request["body"].encode() if bound else b"another request").hexdigest()
     retry_body = {"error": "rate limited", "usage": {"prompt_tokens": len(SYSTEM), "completion_tokens": 0}}
     (tmp_path / "call_0000.retry_0000.json").write_text(
-        json.dumps({"retry_index": 0, "http_status": 429, "headers": {}, "body": json.dumps(retry_body), "request_body_sha256": digest})
+        json.dumps(
+            {
+                "retry_index": 0,
+                "http_status": 429,
+                "headers": {},
+                "body": json.dumps(retry_body),
+                "request_body_sha256": digest,
+            }
+        )
     )
     response = json.loads((tmp_path / "call_0000.response.json").read_text())
     (tmp_path / "call_0000.response.json").write_text(json.dumps({**response, "http_retry_count": 1}))
@@ -178,3 +191,38 @@ def test_an_http_retry_counts_only_with_its_zero_output_bound_to_the_call(tmp_pa
 
     assert chains == [(SYSTEM + o0, [[0, 40, 150]])]
     assert damaged == (None if bound else "evidence: ValueError: HTTP retry lacks bound, known zero-output usage")
+
+
+@pytest.mark.parametrize(
+    "pool",
+    [
+        None,
+        {"slots": 2, "quarantined": 2, "stopping": False},
+        {"slots": 2, "quarantined": 0, "stopping": True},
+        {"slots": 2, "quarantined": 1, "stopping": False},
+    ],
+    ids=["no_pool", "every_slot_quarantined", "stopping", "live_pool"],
+)
+def test_a_ticket_no_executor_can_take_ends_the_run_while_a_live_pool_keeps_it_waiting(tmp_path, monkeypatch, pool):
+    """A waiting ticket whose pools are gone, stopping or hold only quarantined slots fails the run; a live pool with
+    free or busy slots keeps it waiting, and a cancelled wait withdraws the ticket no pool took."""
+    for directory in ("tickets", "done", "stop", "pools"):
+        (tmp_path / directory).mkdir()
+    if pool is not None:
+        (tmp_path / "pools" / "job-1.json").write_text(json.dumps(pool))
+    # each reading of the attempt's clock 31 s after the previous one: every wait checks the pools
+    clock = itertools.count(0, 31)
+    clock_module = SimpleNamespace(monotonic=lambda: next(clock), time=time.time, sleep=time.sleep)
+    monkeypatch.setattr(native_attempt, "time", clock_module)
+    monkeypatch.setattr(native_attempt, "NO_POOL_SECONDS", 60)
+    monkeypatch.setattr(native_attempt, "_students", [])
+    state = SimpleNamespace(args=SimpleNamespace(opd_native_dir=str(tmp_path), opd_native_students=1), aborted=False)
+    attempt = native_attempt.run_attempt(state, Sample(index=3, metadata={"family": "r2e_gym", "task_id": "t"}))
+
+    if pool is not None and pool["quarantined"] < pool["slots"] and not pool["stopping"]:
+        with pytest.raises(TimeoutError):
+            asyncio.run(asyncio.wait_for(attempt, 7))
+        assert not (tmp_path / "tickets" / "3.json").exists() and not any((tmp_path / "stop").iterdir())
+    else:
+        with pytest.raises(NonRetryableError, match="No native executor could take"):
+            asyncio.run(attempt)

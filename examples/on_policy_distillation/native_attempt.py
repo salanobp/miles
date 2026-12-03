@@ -237,7 +237,8 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     end_state, damaged, (chains, counts) = None, None, pack([])
     if record is not None:
         try:
-            end_state, damaged, chains, counts = await call_agent_function(_read_attempt, mode="subproc", record=record)
+            read = await call_agent_function(_read_attempt, mode="subproc", record=record)
+            end_state, damaged, chains, counts = read
         except Exception as error:
             # an unreadable attempt costs the attempt, not the rollout
             damaged = f"unreadable: {type(error).__name__}: {error}"

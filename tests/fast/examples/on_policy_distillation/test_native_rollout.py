@@ -1,6 +1,6 @@
-"""One rollout of native attempts along the production rollout function: ``InferenceRolloutFn`` draws its attempts once,
-``generate_and_rm`` runs each through ``native_attempt.generate`` against a stand-in executor, which publishes the done
-records of recorded attempts through the native accounting, and scores the trainable ones with
+"""One rollout of native attempts along the production rollout function: ``InferenceRolloutFn`` draws its attempts
+once, ``generate_and_rm`` runs each through ``native_attempt.generate`` against a stand-in executor, which publishes
+the done records of recorded attempts through the native accounting, and scores the trainable ones with
 ``opd_sparse_teacher.reward_func`` against a stand-in teacher; the rollout's prefilters keep every attempt, trained or
 not, and the rollout side converts and splits the batch for two DP ranks.
 """
@@ -75,9 +75,10 @@ def _executor(native: Path, attempts: dict[int, Path], stop: threading.Event):
             os.rename(ticket, running / ticket.name)
             claimed = json.loads((running / ticket.name).read_text())
             index = claimed["sample_index"]
-            outcome = (
-                {"end_state": None, "reason": "step_start_refused"} if index == NEVER_STARTED else _done(attempts[index])
-            )
+            if index == NEVER_STARTED:
+                outcome = {"end_state": None, "reason": "step_start_refused"}
+            else:
+                outcome = _done(attempts[index])
             record = {**claimed, "name": ticket.stem, "job": "job-1", "host": "stand-in", "stop_reason": None}
             native_pool.write_json(native / "done" / ticket.name, {**record, **outcome})
             (running / ticket.name).unlink()
@@ -152,7 +153,8 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
             ]
             args = _build_args(data_path=data_path, router_port=find_available_port(20000), extra_argv=extra_argv)
             with _with_miles_router(args) as router:
-                requests.post(f"{router.url}/add_worker", params={"url": mock_server.url}, timeout=5.0).raise_for_status()
+                added = requests.post(f"{router.url}/add_worker", params={"url": mock_server.url}, timeout=5.0)
+                added.raise_for_status()
                 data_source = load_function(args.data_source_path)(args)
                 drawn, get_samples = [], data_source.get_samples
 
