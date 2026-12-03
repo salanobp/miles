@@ -20,6 +20,7 @@ Its workers start as the pipeline's own bounded steps (``ResourcePool``, 1 core 
   taken for good, as the native campaign quarantines it, and its done record says ``quarantined``. An attempt whose
   final verification gave no verdict within ``VERIFY_SECONDS`` says ``verify_timeout``.
 - ``pools/<job>.json``: this pool, rewritten every 10 s while it runs and removed when it ends.
+- ``student-<j>.json``: the server record of miles' student engine j, which its attempts run against.
 
 ``<run>/pool-stop`` or SIGTERM stops every running worker, cleans it up and ends the executor.
 """
@@ -281,7 +282,8 @@ def main():
             work.dispatch = runner._ticket_path(family.root, dataset, "full", task_id, index)
             if work.path.exists() or work.dispatch.exists():
                 raise RuntimeError(f"The root already has attempt {index} of {task_id}")
-            server = runner._load_server(family.root, family.config, f"state/student-{ticket['student']}.json")
+            # the run's own student: runs on one root each keep theirs
+            server = runner._load_server(native, family.config, f"student-{ticket['student']}.json")
             spec.update(rollout_index=index, server=server, evidence=None)
             work.limit = family.timeout
             work.timing, work.inside, work.verify = 0, set(), None

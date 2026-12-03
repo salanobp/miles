@@ -423,7 +423,9 @@ async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
 
 def add_arguments(parser):
     parser.add_argument("--opd-native-dir", required=True, help="The <run>/native directory of the executors")
-    parser.add_argument("--opd-native-students", type=int, required=True, help="Student engines, state/student-<j>")
+    parser.add_argument(
+        "--opd-native-students", type=int, required=True, help="Student engines, native/student-<j>.json"
+    )
     parser.add_argument(
         "--opd-teacher-incremental",
         action="store_true",
