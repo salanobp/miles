@@ -127,6 +127,21 @@ def test_a_timed_out_attempt_keeps_its_answered_calls_and_starts_a_new_chain_whe
     }
 
 
+def test_a_longer_rerendered_tool_turn_starts_a_chain_at_its_own_prompt():
+    # Shortened token-ID excerpts from opd-ganzknoten, source 0, calls 34/35. Rendering the tool turn
+    # inserted a newline and </think> before <tool_call>, then appended tool feedback and the next prompt.
+    prompt = [248068, 198]
+    first = [369, 25, 271, 248058]
+    rewritten = prompt + [369, 25, 198, 248069, 271, 248058, 198, 27, 248068, 198]
+    second = [9764, 728]
+    chains, _ = native_attempt.pack([(34, prompt, first), (35, rewritten, second)])
+
+    assert chains == [
+        (prompt + first, [[34, len(prompt), len(prompt) + len(first)]]),
+        (rewritten + second, [[35, len(rewritten), len(rewritten) + len(second)]]),
+    ]
+
+
 def test_a_call_without_generated_ids_adds_its_context_but_no_target(tmp_path):
     o0, o1, _ = OUTPUTS
     _record(tmp_path, 0, SYSTEM, [])
