@@ -105,8 +105,8 @@ class OnPolicyDistillationRolloutOnlyConfig(BaseConfig):
         Arg(
             help=(
                 "Attempts each rollout process scores at once against the teacher under "
-                "--custom-rm-path miles.rollout.opd_sparse_teacher.reward_func; an attempt's calls go "
-                "one after another, so each reuses the previous one's prefix."
+                "--custom-rm-path miles.rollout.opd_sparse_teacher.reward_func without --opd-teacher-token-budgets; "
+                "an attempt's calls go one after another, so each reuses the previous one's prefix."
             )
         ),
     ] = 8

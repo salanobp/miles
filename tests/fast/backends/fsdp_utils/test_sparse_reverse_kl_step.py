@@ -590,6 +590,7 @@ def _score(
             rm_url=f"http://127.0.0.1:{port}/generate",
             opd_teacher_urls=None,
             opd_teacher_replica_url=None,
+            opd_teacher_token_budgets=None,
             opd_teacher_key="opd_teacher",
             opd_teacher_concurrency=8,
             sglang_router_request_timeout_secs=60,
@@ -714,3 +715,110 @@ def test_a_teacher_row_with_a_nan_never_reaches_the_trainer():
     # the broken answer ends the run instead of costing its attempt a replacement
     with pytest.raises(NonRetryableError, match="probability mass"):
         _score(chains, teacher_by_position, nan_end=8)
+
+
+def test_with_token_budgets_an_attempt_waits_for_the_teacher_holding_fewest_tokens_and_keeps_it_for_all_requests():
+    """Three teachers of 12, 10 and 8 prefix tokens: an attempt holds its longest chain's tokens, with all its chains
+    and tries, on the teacher that stays within its budget with them and holds fewest, and waits while none does; one
+    longer than every budget waits for an idle teacher and holds it alone. Its end, a 4xx included, gives its tokens
+    back, and a cancellation while it waits gives back none."""
+    chains, teacher_by_position = _attempt()
+    g = torch.Generator().manual_seed(2)
+    sources = {ATTEMPT: chains}
+    for index, length in [(0, 8), (1, 8), (8, 2), (2, 6), (3, 4), (4, 2), (5, 2), (6, 2)]:
+        # one chain of ``length`` IDs that trains its last one
+        tokens = torch.randint(1, VOCAB, (length,), generator=g).tolist()
+        sample = make_sample(index=index, tokens=tokens, response_length=1, loss_mask=[1], reward=None)
+        sample.metadata = {"opd_calls": [[0, length - 1, length]], "family": "r2e_gym"}
+        sample.lineage = SampleLineage(source_sample_index=index, output_index=0, output_count=1)
+        sources[index] = [sample]
+    # by teacher, each request's source and input tokens; a source's requests wait until it is released, its first
+    # one meets a 503 for source 3 and a 400 for source 1
+    requests = ([], [], [])
+
+    async def run():
+        arrived, release, runners, urls, tasks = {}, {}, [], [], {}
+        for index in sources:
+            arrived[str(index)], release[str(index)] = asyncio.Event(), asyncio.Event()
+        for teacher in range(3):
+
+            async def generate(http_request, teacher=teacher):
+                request = orjson.loads(await http_request.read())
+                salt = request["cache_salt"]
+                first = all(entry[0] != salt for entry in requests[0] + requests[1] + requests[2])
+                requests[teacher].append((salt, len(request["input_ids"])))
+                arrived[salt].set()
+                await release[salt].wait()
+                if first and salt in ("1", "3"):
+                    return web.json_response({"error": {"message": "stand-in"}}, status=400 if salt == "1" else 503)
+                return web.json_response(_wire_response(request, teacher_by_position, f"req-{len(requests[teacher])}"))
+
+            app = web.Application(client_max_size=2**30)
+            app.router.add_post("/generate", generate)
+            runners.append(web.AppRunner(app))
+            await runners[-1].setup()
+            site = web.TCPSite(runners[-1], "127.0.0.1", 0)
+            await site.start()
+            urls.append(f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/generate")
+        args = Namespace(
+            rm_url=urls[0],
+            opd_teacher_urls=None,
+            opd_teacher_replica_url=urls[1:],
+            opd_teacher_token_budgets=[12, 10, 8],
+            opd_teacher_key="opd_teacher",
+            opd_teacher_concurrency=1,
+            sglang_router_request_timeout_secs=60,
+        )
+        _, active = opd_sparse_teacher._teacher_tokens(tuple(urls))
+
+        async def start(index, admitted):
+            tasks[index] = asyncio.create_task(opd_sparse_teacher.reward_func(args, sources[index]))
+            if admitted:
+                await asyncio.wait_for(arrived[str(index)].wait(), 30)
+            else:
+                await asyncio.sleep(0.5)
+                assert not arrived[str(index)].is_set()
+
+        try:
+            # three idle teachers, then two: each takes the next one; 2 more fit on all three, and the idle one takes
+            # them; 6 more then fit only on the third
+            for index in (0, 1, 8, 2):
+                await start(index, admitted=True)
+            # 4 more tokens stay within only the first teacher's budget, 2 more then within only the second's
+            await start(3, admitted=True)
+            await start(4, admitted=True)
+            assert list(active.values()) == [12, 10, 8]
+            await start(5, admitted=False)
+            tasks[5].cancel()
+            await asyncio.wait([tasks[5]])
+            assert list(active.values()) == [12, 10, 8]
+            # 14 tokens: the third teacher once sources 8 and 2 end there, and while they run there source 6 waits
+            await start(ATTEMPT, admitted=False)
+            release["8"].set()
+            release["2"].set()
+            await asyncio.wait_for(arrived[str(ATTEMPT)].wait(), 30)
+            assert list(active.values()) == [12, 10, 14]
+            await start(6, admitted=False)
+            release[str(ATTEMPT)].set()
+            await asyncio.wait_for(arrived["6"].wait(), 30)
+            for event in release.values():
+                event.set()
+            return await asyncio.wait_for(asyncio.gather(*(tasks[i] for i in sources if i != 5)), 60), active
+        finally:
+            for event in release.values():
+                event.set()
+            for runner in runners:
+                await runner.cleanup()
+
+    rewards, active = asyncio.run(run())
+
+    assert rewards == [[0.0, 0.0]] + [[0.0]] * 7 and list(active.values()) == [0, 0, 0]
+    assert requests == (
+        [("0", 8), ("3", 4), ("3", 4)],
+        [("1", 8), ("4", 2)],
+        [("8", 2), ("2", 6), ("7", 8), ("7", 14), ("7", 9), ("6", 2)],
+    )
+    # the rejected attempt trains nothing, every other one its targets
+    assert sources[1][0].loss_mask == [0]
+    for index in (0, 2, 3, 4, 6, 8, ATTEMPT):
+        assert all(chain.teacher_top_ids.shape[0] == sum(chain.loss_mask) > 0 for chain in sources[index])

@@ -2,9 +2,9 @@
 
 ``sample.metadata["opd_calls"]`` lists the native student calls as ``[call_index, start, end]``: call ``call_index``
 (counted from 0 over the input sample's calls) generated ``tokens[start:end]``, and together these spans are exactly the
-sample's loss-mask ones. Each call is one prefill of ``tokens[:end]`` on the teacher at ``--rm-url``, or, for an
-attempt with an odd source index, on its replica at ``--opd-teacher-replica-url`` if set: an SGLang patched by the
-rollout pipeline's ``tools/vollbestand_logits/prefix-runtime.py``, which returns for every target its Top-512 logprobs,
+sample's loss-mask ones. Each call is one prefill of ``tokens[:end]`` on the teacher at ``--rm-url`` or on one of its
+replicas at ``--opd-teacher-replica-url``, the same for all calls of an attempt: an SGLang patched by the rollout
+pipeline's ``tools/vollbestand_logits/prefix-runtime.py``, which returns for every target its Top-512 logprobs,
 the logprobs of the special IDs and, in their repeated last slot, the logprob of the rest of the vocabulary.
 The rows land on the sample in loss-mask order and the reward is 0: the trainer distills against the rows. Every
 answered request logs one ``opd_teacher_call {json}`` line. A request the teacher answers with a 4xx, such as one
@@ -54,13 +54,27 @@ early_rows: dict[int, dict[int, tuple]] = {}
 
 class SparseTeacherConfig(BaseConfig):
     opd_teacher_replica_url: A[
-        str | None,
+        list[str] | None,
         Arg(
+            type_parser=str,
+            nargs="+",
             help=(
-                "A replica of the teacher at --rm-url, as its full /generate URL: it scores the attempts with an odd "
-                "source index, every call and try of an attempt on one teacher, each teacher with "
-                "--opd-teacher-concurrency attempts at once."
-            )
+                "Replicas of the teacher at --rm-url, as their full /generate URLs, every call and try of an attempt "
+                "on one teacher. Without --opd-teacher-token-budgets the teachers take the attempts in turn by "
+                "source index, each with --opd-teacher-concurrency attempts at once."
+            ),
+        ),
+    ] = None
+    opd_teacher_token_budgets: A[
+        list[int] | None,
+        Arg(
+            type_parser=int,
+            nargs="+",
+            help=(
+                "The prefix tokens each teacher, --rm-url's and then the replicas', holds for the attempts it scores "
+                "at once: an attempt holds its longest chain's tokens from its first request to its last on the "
+                "teacher that, with them, stays within its budget and holds fewest, or on an idle one alone."
+            ),
         ),
     ] = None
 
@@ -72,6 +86,42 @@ def _teacher_slots(url: str, concurrency: int) -> asyncio.Semaphore:
     return asyncio.Semaphore(concurrency)
 
 
+@functools.cache
+def _teacher_tokens(urls: tuple[str, ...]) -> tuple[asyncio.Condition, dict[str, int]]:
+    """The prefix tokens this process's attempts hold on the teachers at ``urls``, by URL."""
+    return asyncio.Condition(), dict.fromkeys(urls, 0)
+
+
+@contextlib.asynccontextmanager
+async def _teacher(args: Namespace, chains: list[Sample], url: str):
+    """Holds a teacher for all calls and tries of one attempt and yields its URL: one of --opd-teacher-concurrency
+    slots on ``url``, or, with --opd-teacher-token-budgets, the attempt's longest chain's tokens on the teacher that
+    stays within its budget with them and holds fewest, or on an idle one; an attempt without targets holds none."""
+    if not args.opd_teacher_token_budgets:
+        async with _teacher_slots(url, args.opd_teacher_concurrency):
+            yield url
+        return
+    tokens = max((len(chain.tokens) for chain in chains if chain.metadata["opd_calls"]), default=0)
+    if not tokens:
+        yield url
+        return
+    urls = [_teacher_url_for_sample(args, chains[0]), *(args.opd_teacher_replica_url or [])]
+    budgets = dict(zip(urls, args.opd_teacher_token_budgets, strict=True))
+    condition, active = _teacher_tokens(tuple(urls))
+    async with condition:
+        while not (fits := [other for other in urls if not active[other] or active[other] + tokens <= budgets[other]]):
+            await condition.wait()
+        url = min(fits, key=active.__getitem__)
+        active[url] += tokens
+    try:
+        yield url
+    finally:
+        # given back before the first await, so that no cancellation keeps them
+        active[url] -= tokens
+        async with condition:
+            condition.notify_all()
+
+
 async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: Any) -> float | list[float]:
     # the samples one generate call returns arrive together: the chains of one attempt
     chains = sample if isinstance(sample, list) else [sample]
@@ -79,9 +129,9 @@ async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: 
         # taken before the first await, so that no cancellation leaves them behind
         early = early_rows.pop(chains[0].lineage.source_sample_index, None)
         url = teacher_url(args, chains[0], chains[0].lineage.source_sample_index)
-        # one slot for all calls of an attempt, so that each reuses the previous one's prefix; a call missing from the
-        # rows scored while the attempt ran takes its own slot
-        async with _teacher_slots(url, args.opd_teacher_concurrency) if early is None else contextlib.nullcontext():
+        # one teacher held for all calls of an attempt, so that each reuses the previous one's prefix; a call missing
+        # from the rows scored while the attempt ran takes its own slot
+        async with _teacher(args, chains, url) if early is None else contextlib.nullcontext(url) as url:
             for chain in chains:
                 if not await _score_chain(args, chain, url, early):
                     # a teacher 4xx is a technical failure of the whole attempt: none of its chains trains
@@ -102,9 +152,10 @@ reward_func.config_class = SparseTeacherConfig
 
 
 def teacher_url(args: Namespace, sample: Sample, source: int) -> str:
-    """The teacher of all calls and tries of source ``source``'s attempt: a replica, if any, scores the odd ones."""
-    replica = args.opd_teacher_replica_url
-    return replica if replica and source % 2 else _teacher_url_for_sample(args, sample)
+    """The teacher of all calls and tries of source ``source``'s attempt without --opd-teacher-token-budgets: with
+    replicas, the teachers take the sources in turn."""
+    urls = [_teacher_url_for_sample(args, sample), *(args.opd_teacher_replica_url or [])]
+    return urls[source % len(urls)]
 
 
 def _digest(tokens: list[int]) -> bytes:

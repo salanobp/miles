@@ -1,7 +1,7 @@
 """One rollout of native attempts along the production rollout function: ``InferenceRolloutFn`` draws its attempts
 once, ``generate_and_rm`` runs each through ``native_attempt.generate`` against a stand-in executor, which publishes
 the done records of recorded attempts through the native accounting, and scores the trainable ones with
-``opd_sparse_teacher.reward_func`` against a stand-in teacher, or two replicas of it; the rollout's prefilters keep
+``opd_sparse_teacher.reward_func`` against a stand-in teacher, or replicas of it; the rollout's prefilters keep
 every attempt, trained or not, and the rollout side converts and splits the batch for two DP ranks. With
 ``--opd-teacher-incremental`` the teacher scores the calls while their attempts run, to the same batch.
 """
@@ -33,6 +33,7 @@ from miles.backends.training_utils.loss.hub.sparse_reverse_kl import TOP_K
 from miles.ray.rollout.rollout_data_conversion import postprocess_rollout_data
 from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data, split_train_data_by_dp
 from miles.rollout import opd_sparse_teacher
+from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.function_registry import load_function
 from miles.utils.file_utils import atomic_write_text
 from miles.utils.http_utils import find_available_port
@@ -153,9 +154,10 @@ def _teacher(answered: list, seen: threading.Event, other: threading.Event | Non
     return app
 
 
-def _rollout(path: Path, replica: bool, incremental: bool):
+def _rollout(path: Path, replica: bool, incremental: bool, budgets: list[int] | None = None):
     """One rollout of the attempts staged under ``path``: the sample indices it drew, its output and arguments, each
-    teacher's requests, and, ``incremental``, whether the teacher's answers released each hold within 60 s."""
+    teacher's requests, and, ``incremental``, whether the teacher's answers released each hold within 60 s. With
+    ``budgets``, a teacher for each, which admit the attempts by their tokens."""
     native, staged = path / "native", path / "staged"
     for directory in ("tickets", "done", "stop", "pools", "running/job-1"):
         (native / directory).mkdir(parents=True)
@@ -168,15 +170,15 @@ def _rollout(path: Path, replica: bool, incremental: bool):
     rows = [{"input": task, "label": None, "metadata": {"family": "r2e_gym", "task_id": task}} for task in tasks]
     _write_jsonl(data_path, rows)
 
-    # --rm-url's teacher and, with a replica, the second one
-    answered, seen = ([], []), (threading.Event(), threading.Event())
+    # --rm-url's teacher and its replicas
+    answered, seen = ([], [], []), (threading.Event(), threading.Event(), threading.Event())
     teachers = [
         UvicornThreadServer(
-            _teacher(answered[i], seen[i], seen[1 - i] if replica else None),
+            _teacher(answered[i], seen[i], seen[1 - i] if replica and not budgets else None),
             host="127.0.0.1",
             port=find_available_port(24000 + 1000 * i),
         )
-        for i in range(2 if replica else 1)
+        for i in range(len(budgets) if budgets else 2 if replica else 1)
     ]
     stop, released = threading.Event(), {}
     run = (native, staged, HOLDS if incremental else {}, answered, released, stop)
@@ -184,6 +186,7 @@ def _rollout(path: Path, replica: bool, incremental: bool):
     SingletonMeta.clear_all_instances()
     # each rollout has its own event loop, and a teacher may come back at an earlier one's port
     opd_sparse_teacher._teacher_slots.cache_clear()
+    opd_sparse_teacher._teacher_tokens.cache_clear()
     for teacher in teachers:
         teacher.start()
     executor.start()
@@ -202,7 +205,8 @@ def _rollout(path: Path, replica: bool, incremental: bool):
                 "miles.rollout.opd_sparse_teacher.reward_func",
                 "--rm-url",
                 f"{teachers[0].url}/generate",
-                *(["--opd-teacher-replica-url", f"{teachers[1].url}/generate"] if replica else []),
+                *(["--opd-teacher-replica-url", *[f"{t.url}/generate" for t in teachers[1:]]] if replica else []),
+                *(["--opd-teacher-token-budgets", *map(str, budgets)] if budgets else []),
                 "--opd-teacher-concurrency",
                 "1",
                 "--loss-type",
@@ -253,9 +257,14 @@ def _split(monkeypatch, args, output) -> tuple[dict, list[dict]]:
     return train_data, split_train_data_by_dp(args, train_data, config)
 
 
-@pytest.mark.parametrize("replica", [False, True], ids=["one_teacher", "two_teachers"])
-def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, monkeypatch, replica):
-    drawn, output, args, answered, _ = _rollout(tmp_path, replica, incremental=False)
+# an attempt holds its 75 tokens: two at once on --rm-url's teacher, one on the second, and one alone on the third
+@pytest.mark.parametrize(
+    "replica, budgets",
+    [(False, None), (True, None), (True, [150, 100, 74])],
+    ids=["one_teacher", "two_teachers", "token_budgets"],
+)
+def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, monkeypatch, replica, budgets):
+    drawn, output, args, answered, _ = _rollout(tmp_path, replica, incremental=False, budgets=budgets)
 
     # one draw of the rollout's attempts, and one result for each of them: no replacement
     assert drawn == [list(range(ATTEMPTS))]
@@ -276,11 +285,22 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
     trained = [("1", 43, 200), ("1", 75, 200), ("1", 21, 200), ("1", 15, 200)]
     rejected = [("3", 43, 200), ("3", 75, 200), ("3", 21, 400)]
     retried = [("6", 43, 503), ("6", 43, 200), ("6", 75, 200), ("6", 21, 200)]
-    scored = [entry[:3] for entry in answered[0] + answered[1]]
+    scored = [entry[:3] for requests in answered for entry in requests]
     assert sorted(scored) == sorted(trained + rejected + retried)
     # the retry sent the identical request to the same teacher
-    assert len({body for salt, length, *_, body in answered[0] if (salt, length) == ("6", 43)}) == 1
-    if replica:
+    retries = {body for requests in answered for salt, length, *_, body in requests if (salt, length) == ("6", 43)}
+    assert len(retries) == 1
+    if budgets:
+        # each attempt on one teacher with all its chains and tries, its tokens given back at its end
+        assert all(sum(any(entry[0] == salt for entry in requests) for requests in answered) == 1 for salt in "136")
+        teacher_args = compute_custom_function_config(args, args.custom_rm_path)
+        urls = (teacher_args.rm_url, *teacher_args.opd_teacher_replica_url)
+        assert teacher_args.opd_teacher_token_budgets == budgets and len(urls) == 3
+        # the admission's one record of the three teachers' tokens
+        assert opd_sparse_teacher._teacher_tokens.cache_info().currsize == 1
+        assert list(opd_sparse_teacher._teacher_tokens(urls)[1].values()) == [0, 0, 0]
+        assert opd_sparse_teacher._teacher_tokens.cache_info().currsize == 1
+    elif replica:
         # an even source on --rm-url, the odd ones on the replica, each with all its chains and tries; at one
         # attempt per teacher both scored at once
         assert {entry[0] for entry in answered[0]} == {"6"} and {entry[0] for entry in answered[1]} == {"1", "3"}
