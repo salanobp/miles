@@ -1176,22 +1176,33 @@ def request_path(rows, lo, hi, ka):
         "send_response",
         "server_total",
     )
-    # MTP acceptance per published weight version (Orchestrator 02:23: OPD leaves the MTP head untrained), summed
-    # as SGLang defines it per request: length = completion tokens / verify passes, rate = correct / proposed drafts
+    # MTP acceptance per weight version (Orchestrator 02:23: OPD leaves the MTP head untrained), summed as SGLang
+    # defines it per request: length = completion tokens / verify passes, rate = correct / proposed drafts. A request
+    # counts under the version it finished on; a version without verify passes or with a missing counter is unknown
     mtp = {}
-    for r in sorted((r for r in rows if r["spec_verify_ct"]), key=lambda r: r["arrive"]):
-        version = mtp.setdefault(r["weight_version"] or "?", [0, 0, 0, 0, 0])
-        version[0] += 1
-        version[1] += r["completion_tokens"] or 0
-        version[2] += r["spec_verify_ct"]
-        version[3] += r["spec_num_correct_drafts"] or 0
-        version[4] += r["spec_num_proposed_drafts"] or 0
+    if any(r["spec_verify_ct"] for r in rows):
+        for r in sorted(rows, key=lambda r: r["arrive"]):
+            mtp.setdefault(r["weight_version"] or "?", []).append(r)
     return {
         "requests": len(rows),
         "all": {k: ka.dist([r[k] for r in rows]) for k in stages},
         "mtp_by_weight_version": {
-            v: {"requests": n, "accept_length": tokens / verify, "accept_rate": ok / proposed if proposed else None}
-            for v, (n, tokens, verify, ok, proposed) in mtp.items()
+            v: {
+                "requests_with_verify": f"{len(spec)} / {len(group)}",
+                "accept_length": (
+                    sum(r["completion_tokens"] for r in spec) / sum(r["spec_verify_ct"] for r in spec)
+                    if spec and all(r["completion_tokens"] is not None for r in spec)
+                    else None
+                ),
+                "accept_rate": (
+                    sum(r["spec_num_correct_drafts"] for r in spec) / sum(r["spec_num_proposed_drafts"] for r in spec)
+                    if spec
+                    and all(r["spec_num_correct_drafts"] is not None and r["spec_num_proposed_drafts"] for r in spec)
+                    else None
+                ),
+            }
+            for v, group in mtp.items()
+            for spec in [[r for r in group if r["spec_verify_ct"]]]
         },
     }
 
@@ -1892,8 +1903,9 @@ def main():
         lines += ["", f'## Anfragepfad {name} (Median / p90 s, {path["requests"]} Anfragen)']
         lines += [f"- {k}: {v['median']} / {v['p90']}" for k, v in path["all"].items()]
         lines += [
-            f"- MTP-Akzeptanz Gewichtsversion {v}: Länge {fmt(m['accept_length'], '.2f')}, Rate "
-            f"{fmt(m['accept_rate'], '.3f')} ({m['requests']} Anfragen)"
+            f"- MTP-Akzeptanz nach Endversion abgeschlossener Requests (Fenster nach Ankunft, live vorläufig), "
+            f"Version {v}: Länge {fmt(m['accept_length'], '.2f') or 'unbestimmt'}, Rate "
+            f"{fmt(m['accept_rate'], '.3f') or 'unbestimmt'} ({m['requests_with_verify']} Anfragen mit Verify)"
             for v, m in path["mtp_by_weight_version"].items()
         ]
     lines += [
