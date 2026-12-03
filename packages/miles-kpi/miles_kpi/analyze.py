@@ -1144,6 +1144,11 @@ def request_rows(kpi, ka):
                     "prompt_tokens": rec.get("prompt_tokens"),
                     "cached_tokens": rec.get("cached_tokens"),
                     "completion_tokens": rec.get("completion_tokens"),
+                    # SGLang's own per-request MTP counters and the weight version the request finished on
+                    "weight_version": rec.get("weight_version"),
+                    "spec_verify_ct": rec.get("spec_verify_ct"),
+                    "spec_num_correct_drafts": rec.get("spec_num_correct_drafts"),
+                    "spec_num_proposed_drafts": rec.get("spec_num_proposed_drafts"),
                     "tokenize_dispatch": disp - arrive if disp else None,
                     "to_scheduler_queue": (fwd - queue) - disp if fwd and queue is not None and disp else None,
                     "scheduler_queue": queue,
@@ -1171,7 +1176,24 @@ def request_path(rows, lo, hi, ka):
         "send_response",
         "server_total",
     )
-    return {"requests": len(rows), "all": {k: ka.dist([r[k] for r in rows]) for k in stages}}
+    # MTP acceptance per published weight version (Orchestrator 02:23: OPD leaves the MTP head untrained), summed
+    # as SGLang defines it per request: length = completion tokens / verify passes, rate = correct / proposed drafts
+    mtp = {}
+    for r in sorted((r for r in rows if r["spec_verify_ct"]), key=lambda r: r["arrive"]):
+        version = mtp.setdefault(r["weight_version"] or "?", [0, 0, 0, 0, 0])
+        version[0] += 1
+        version[1] += r["completion_tokens"] or 0
+        version[2] += r["spec_verify_ct"]
+        version[3] += r["spec_num_correct_drafts"] or 0
+        version[4] += r["spec_num_proposed_drafts"] or 0
+    return {
+        "requests": len(rows),
+        "all": {k: ka.dist([r[k] for r in rows]) for k in stages},
+        "mtp_by_weight_version": {
+            v: {"requests": n, "accept_length": tokens / verify, "accept_rate": ok / proposed if proposed else None}
+            for v, (n, tokens, verify, ok, proposed) in mtp.items()
+        },
+    }
 
 
 def step_metrics(processes, lo, hi):
@@ -1869,6 +1891,11 @@ def main():
     for name, path in result["request_path"].items():
         lines += ["", f'## Anfragepfad {name} (Median / p90 s, {path["requests"]} Anfragen)']
         lines += [f"- {k}: {v['median']} / {v['p90']}" for k, v in path["all"].items()]
+        lines += [
+            f"- MTP-Akzeptanz Gewichtsversion {v}: Länge {fmt(m['accept_length'], '.2f')}, Rate "
+            f"{fmt(m['accept_rate'], '.3f')} ({m['requests']} Anfragen)"
+            for v, m in path["mtp_by_weight_version"].items()
+        ]
     lines += [
         "",
         "## Je Rollout-Schritt (miles-Metriken im Fenster)",
