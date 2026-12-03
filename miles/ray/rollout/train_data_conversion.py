@@ -271,6 +271,9 @@ def convert_samples_to_train_data(
         train_data["opd_reverse_kl"] = [sample.opd_reverse_kl for sample in samples]
 
     if samples[0].teacher_top_ids is not None:
+        # a rollout of whose attempts none kept a target would train nothing on its update
+        if not any(train_data["rollout_mask_sums"]):
+            raise RuntimeError("OPD rollout has zero trainable target positions")
         # flat rows, one per loss-mask one: a removed sample's mask is all zeros, so it ships none
         for key in ("teacher_top_ids", "teacher_top_log_probs", "teacher_extra_log_probs"):
             train_data[key] = [

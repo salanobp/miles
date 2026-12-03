@@ -4,7 +4,7 @@ the done records of recorded attempts through the native accounting, and scores 
 ``opd_sparse_teacher.reward_func`` against a stand-in teacher, or replicas of it; the rollout's prefilters keep
 every attempt, trained or not, and the rollout side converts and splits the batch for two DP ranks. With
 ``--opd-teacher-incremental`` the teacher scores the calls while their attempts run, to the same batch, also on
-teachers that admit the attempts by their tokens.
+teachers that admit the attempts by their tokens. A rollout of which no attempt started ends the run at its conversion.
 """
 
 import asyncio
@@ -82,13 +82,14 @@ def _attempts(path: Path) -> dict[int, Path]:
 
 
 def _executor(native: Path, staged: Path, holds: dict, answered: tuple, released: dict, stop: threading.Event):
-    """A pool that takes every ticket as ``native_pool`` does, names the attempt's records in its claim and runs it."""
+    """A pool that takes every ticket as ``native_pool`` does, names the attempt's records in its claim and runs it;
+    an attempt without staged records never starts."""
     running = native / "running" / "job-1"
     while not stop.wait(0.2):
         for ticket in native.glob("tickets/[!.]*.json"):
             os.rename(ticket, running / ticket.name)
             claimed = json.loads((running / ticket.name).read_text())
-            if claimed["sample_index"] != NEVER_STARTED:
+            if (staged / str(claimed["sample_index"])).exists():
                 claimed["attempt_path"] = str(native.parent / "attempts" / str(claimed["sample_index"]))
                 atomic_write_text(running / ticket.name, json.dumps(claimed))
             run = (native, staged, claimed, holds, answered, released)
@@ -98,7 +99,7 @@ def _executor(native: Path, staged: Path, holds: dict, answered: tuple, released
 def _attempt(native: Path, staged: Path, claimed: dict, holds: dict, answered: tuple, released: dict):
     """Publishes the attempt's records as the recorder links them, under its hold, and then its done record."""
     index, name = claimed["sample_index"], f"{claimed['sample_index']}.json"
-    if index == NEVER_STARTED:
+    if "attempt_path" not in claimed:
         outcome = {"end_state": None, "reason": "step_start_refused"}
     else:
         path = Path(claimed["attempt_path"])
@@ -155,16 +156,17 @@ def _teacher(answered: list, seen: threading.Event, other: threading.Event | Non
     return app
 
 
-def _rollout(path: Path, replica: bool, incremental: bool, budgets: list[int] | None = None):
+def _rollout(path: Path, replica: bool, incremental: bool, budgets: list[int] | None = None, start: bool = True):
     """One rollout of the attempts staged under ``path``: the sample indices it drew, its output and arguments, each
     teacher's requests, and, ``incremental``, whether the teacher's answers released each hold within 60 s. With
-    ``budgets``, a teacher for each, which admit the attempts by their tokens."""
+    ``budgets``, a teacher for each, which admit the attempts by their tokens. Without ``start``, no attempt starts."""
     native, staged = path / "native", path / "staged"
     for directory in ("tickets", "done", "stop", "pools", "running/job-1"):
         (native / directory).mkdir(parents=True)
     (path / "attempts").mkdir()
     staged.mkdir()
-    _attempts(staged)
+    if start:
+        _attempts(staged)
     data_path = str(path / "data.jsonl")
     tasks = ["task-a", "task-a", "task-b", "task-c", "task-d", "task-e", "task-f"]
     # the harness reads a label key, which the production prompt data lacks
@@ -329,6 +331,17 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
                 targets.extend(trained.tolist())
     assert sum(list(shard["sample_indices"]).count(-1) for shard in shards) == 1
     assert sorted(targets) == sorted(token for *_, output in CALLS + CALLS[:3] for token in output)
+
+
+def test_a_rollout_of_which_no_attempt_started_ends_the_run_before_its_split(tmp_path, monkeypatch):
+    drawn, output, args, answered, _ = _rollout(tmp_path, replica=False, incremental=False, start=False)
+
+    # one draw of the rollout's attempts, each a row without targets, and no request to the teacher
+    assert drawn == [list(range(ATTEMPTS))]
+    assert [[chain.loss_mask for chain in chains] for chains in _chains(output)] == [[[0]]] * ATTEMPTS
+    assert answered == ([], [], [])
+    with pytest.raises(RuntimeError, match="^OPD rollout has zero trainable target positions$"):
+        _split(monkeypatch, args, output)
 
 
 def _same(a, b) -> bool:
