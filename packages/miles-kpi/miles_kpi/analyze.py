@@ -376,13 +376,19 @@ def work(c):
 def native_calls(calls):
     """One entry per native call: the HTTP chunks of a long call suffix share (sample_index, call_index) and the
     original prompt length, and the call is done with its last chunk. A line without call_index is a call of its own.
-    A paired line (call_indices) is one physical request and one entry.
+    A paired line (call_indices) gives one entry per member (REVIEW-51); its prefix_tokens is the first member's, the
+    second member's prefix is not in the line and stays open (prefix_open, prefix_tokens None).
     """
     out = {}
     for i, c in enumerate(calls):
-        key = (c.get("sample_index"), tuple(members(c))) if members(c) is not None else i
-        call = out.setdefault(key, dict(c))
-        call["t_done"] = max(call["t_done"], c["t_done"])
+        ids = members(c)
+        for k, m in enumerate(ids or [None]):
+            key = (c.get("sample_index"), m) if m is not None else i
+            entry = dict(c, call_index=m, call_indices=[m]) if ids else dict(c)
+            if k:
+                entry.update(prefix_tokens=None, prefix_open=True)
+            call = out.setdefault(key, entry)
+            call["t_done"] = max(call["t_done"], c["t_done"])
     return list(out.values())
 
 
@@ -954,7 +960,7 @@ def rejection_kpis(calls, rejections, settled, lo, hi):
     every answered HTTP request at its own end; only the count of native calls groups the chunks of one call."""
     if not calls and not rejections:
         return "NICHT ERFASST (keine opd_teacher_call- oder opd_teacher_rejection-Zeile)"
-    dropped = {r["sample_index"] for r in rejections}
+    dropped = {r["sample_index"] for r in rejections if r.get("source_rejected", True)}  # inkr2: a pair 4xx keeps its source
     natives = native_calls(calls)
     family, latest = {}, {}
     for line in [*calls, *rejections]:
@@ -980,6 +986,9 @@ def rejection_kpis(calls, rejections, settled, lo, hi):
         }
         row["rejected_request_seconds"] = sum(r["t_done"] - r["t_send"] for r in here)
         row["rejected_response_bytes"] = sum(r["response_bytes"] for r in here)
+        # inkr2 (Coder 16:46): a pair 4xx and its single controls are teacher load, only a single 4xx drops the source
+        row["rejections_without_source_drop"] = sum(not r.get("source_rejected", True) for r in here)
+        row["rejected_control_requests"] = sum(bool(r.get("control")) for r in here)
         row["scored_calls_of_dropped_attempts"] = f"{sum(c['sample_index'] in dropped for c in own)} / {len(own)}"
         row["scored_positions_of_dropped_attempts"] = (
             f"{sum(work(c) for c in answers if c['sample_index'] in dropped)} / "
@@ -999,7 +1008,7 @@ def horizon_kpis(processes, calls, rejections, packs, requests, done, complete, 
     primary count and the dating of rollouts by their last step unknown."""
     family = {c["sample_index"]: c["family"] for c in [*calls, *rejections] if c.get("family")}
     named = {**{p["sample_index"]: p["family"] for p in packs if p.get("family")}, **family}
-    dropped = {r["sample_index"] for r in rejections}
+    dropped = {r["sample_index"] for r in rejections if r.get("source_rejected", True)}  # inkr2: a pair 4xx keeps its source
     out = {"S": segment}
 
     def segments(tokens):
@@ -1007,10 +1016,15 @@ def horizon_kpis(processes, calls, rejections, packs, requests, done, complete, 
 
     by_family = {}
     natives = [c for c in native_calls(calls) if c["sample_index"] not in dropped]
+    open_prefix = {}
     for c in natives:
+        if lo <= c["t_done"] < hi and c.get("prefix_open"):
+            open_prefix[c.get("family") or "?"] = open_prefix.get(c.get("family") or "?", 0) + 1
         if lo <= c["t_done"] < hi and c.get("prefix_tokens") is not None:
             counts = by_family.setdefault(c.get("family") or "?", {})
             counts[segments(c["prefix_tokens"])] = counts.get(segments(c["prefix_tokens"]), 0) + 1
+    if open_prefix:  # REVIEW-51: second pair members, their prefix is not in the line
+        out["scored_calls_prefix_open"] = open_prefix
     out["scored_calls_by_prefix_segments"] = by_family or (
         "NICHT ERFASST (opd_teacher_call ohne prefix_tokens)"
         if any(lo <= c["t_done"] < hi for c in natives)
@@ -1706,7 +1720,7 @@ def main():
             }
         )
     window_memory = [r for r in memory_rows if lo <= r["unix"] < hi]
-    dropped = {r["sample_index"] for r in rejections}
+    dropped = {r["sample_index"] for r in rejections if r.get("source_rejected", True)}  # inkr2: a pair 4xx keeps its source
     # teacher scoring of an attempt ends inside its rollout phase
     settled = max(
         (b for p in processes if p["role"] == "rollout_manager" for n, _, b in finished[p["file"]] if n == "rollout"),
