@@ -172,6 +172,35 @@ def test_a_timed_out_attempt_whose_last_answer_was_counted_cannot_pass_it_as_sti
     }[lost]
 
 
+def test_an_answer_that_is_no_json_costs_its_targets_while_the_other_calls_still_count(tmp_path):
+    """The review's R2 case: a timed-out attempt with two answered one-token calls, the second one's body no JSON."""
+    _record(tmp_path, 0, SYSTEM, [11])
+    _record(tmp_path, 1, SYSTEM + [11] + TOOL_1, [12])
+    response = tmp_path / "call_0001.response.json"
+    response.write_text(json.dumps({**json.loads(response.read_text()), "body": "{"}))
+    result = {"status": "timeout", "token_count_complete": False, "output_tokens": 2}
+    (tmp_path / "result.json").write_text(json.dumps(result))
+    end_state, damaged, chains, counts = _read(tmp_path)
+
+    assert end_state == "timeout" and damaged == "call 1: status 200, output tokens None"
+    assert chains == [(SYSTEM + [11], [[0, 40, 41]])]
+    assert (counts["calls"], counts["observed"], counts["generated_tokens"], counts["transitions"]) == (2, 1, 1, 0)
+
+
+def test_an_answer_file_holding_another_calls_answer_damages_the_attempt(tmp_path):
+    """The review's case on fb19a30888: after the done record, call 1's answer file holds call 0's answer, whose IDs
+    exceed the incomplete count's lower bound."""
+    _record(tmp_path, 0, SYSTEM, [30, 31])
+    _record(tmp_path, 1, SYSTEM + [30, 31] + TOOL_1, [50])
+    result = {"status": "timeout", "token_count_complete": False, "output_tokens": 3}
+    (tmp_path / "result.json").write_text(json.dumps(result))
+    record = _done(tmp_path)
+    (tmp_path / "call_0001.response.json").write_text((tmp_path / "call_0000.response.json").read_text())
+    _, damaged, _, _ = asyncio.run(native_attempt._read_attempt(record))
+
+    assert damaged == "call 1: generated IDs 2, output tokens 1"
+
+
 @pytest.mark.parametrize("broken", [{"input_ids": None}, {"output_ids": [OUTPUTS[0][:-1]]}])
 def test_an_answer_without_the_ids_of_its_usage_damages_the_attempt(tmp_path, broken):
     o0 = OUTPUTS[0]
@@ -230,7 +259,7 @@ def test_an_http_retry_counts_only_with_its_zero_output_bound_to_the_call(tmp_pa
 )
 def test_a_ticket_no_executor_can_take_ends_the_run_while_a_live_pool_keeps_it_waiting(tmp_path, monkeypatch, pool):
     """A waiting ticket whose pools are gone, stopping or hold only quarantined slots fails the run; a live pool with
-    free or busy slots keeps it waiting, and a cancelled wait withdraws the ticket no pool took."""
+    free or busy slots keeps it waiting; either way the ticket no pool took is withdrawn."""
     for directory in ("tickets", "done", "stop", "pools"):
         (tmp_path / directory).mkdir()
     if pool is not None:
@@ -247,10 +276,10 @@ def test_a_ticket_no_executor_can_take_ends_the_run_while_a_live_pool_keeps_it_w
     if pool is not None and pool["quarantined"] < pool["slots"] and not pool["stopping"]:
         with pytest.raises(TimeoutError):
             asyncio.run(asyncio.wait_for(attempt, 7))
-        assert not (tmp_path / "tickets" / "3.json").exists() and not any((tmp_path / "stop").iterdir())
     else:
         with pytest.raises(NonRetryableError, match="No native executor could take"):
             asyncio.run(attempt)
+    assert not (tmp_path / "tickets" / "3.json").exists() and not any((tmp_path / "stop").iterdir())
 
 
 def test_an_error_outside_the_attempts_records_ends_the_run(tmp_path, monkeypatch):
