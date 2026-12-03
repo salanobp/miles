@@ -5,11 +5,14 @@ the done records of recorded attempts through the native accounting, and scores 
 every attempt, trained or not, and the rollout side converts and splits the batch for two DP ranks. With
 ``--opd-teacher-incremental`` the teacher scores the calls while their attempts run, to the same batch, also on
 teachers that admit the attempts by their tokens. A rollout of which no attempt started ends the run at its conversion.
+Under ``--opd-cohort-overlap``, three rollouts through ``train_async.py`` and the rollout executor train the batches
+they train without, each on data at most one update old.
 """
 
 import asyncio
 import json
 import os
+import shutil
 import threading
 import time
 from collections import Counter
@@ -20,11 +23,13 @@ import orjson
 import pytest
 import requests
 import torch
+import train_async
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from tests.fast.backends.fsdp_utils.test_sparse_reverse_kl_step import VOCAB, _on_rank, _wire_response
 from tests.fast.examples.on_policy_distillation.test_native_attempt import NUDGE, SYSTEM, TOOL_1, TOOL_2, _done
 from tests.fast.examples.on_policy_distillation.test_native_attempt import _finish, _record
+from tests.fast.fixtures.driver_fakes import FakeInferenceController, FakeObjectStore, FakeTrainingModel
 from tests.fast.fixtures.rollout_fixtures import _build_args, _with_miles_router, _write_jsonl
 from tests.fast.rollout.inference_rollout.integration.utils import MODULAR_ROLLOUT_BASE_ARGV, load_and_call_train
 
@@ -32,13 +37,17 @@ from examples.on_policy_distillation.native_attempt import recorded_calls
 from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
 from miles.backends.training_utils.loss.hub.sparse_reverse_kl import TOP_K
 from miles.ray.rollout.rollout_data_conversion import postprocess_rollout_data
+from miles.ray.rollout.rollout_executor import RolloutExecutor
 from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data, split_train_data_by_dp
 from miles.rollout import opd_sparse_teacher
+from miles.utils import async_utils, object_store
 from miles.utils.args.custom_view import compute_custom_function_config
+from miles.utils.async_utils import with_disposer
 from miles.utils.function_registry import load_function
 from miles.utils.file_utils import atomic_write_text
 from miles.utils.http_utils import find_available_port
 from miles.utils.misc import SingletonMeta
+from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo
 from miles.utils.test_utils.mock_sglang_server import with_mock_server
 from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
 from miles.utils.types import Sample
@@ -60,6 +69,8 @@ CALLS = [
 # step open, 3 up to its rejection, 6 all its calls with the retry and the one that starts its second chain, 0 and 2,
 # which train nothing, all their calls
 HOLDS = {0: (1, 1), 1: (1, 1), 2: (3, 2), 3: (3, 3), 6: (3, 4)}
+# what happened, in order: each attempt's claim and done record and each teacher request, as ``kind:index``
+EVENTS: list[str] = []
 
 
 def _attempts(path: Path) -> dict[int, Path]:
@@ -89,6 +100,7 @@ def _executor(native: Path, staged: Path, holds: dict, answered: tuple, released
         for ticket in native.glob("tickets/[!.]*.json"):
             os.rename(ticket, running / ticket.name)
             claimed = json.loads((running / ticket.name).read_text())
+            EVENTS.append(f"claim:{claimed['sample_index']}")
             if (staged / str(claimed["sample_index"])).exists():
                 claimed["attempt_path"] = str(native.parent / "attempts" / str(claimed["sample_index"]))
                 atomic_write_text(running / ticket.name, json.dumps(claimed))
@@ -122,14 +134,21 @@ def _attempt(native: Path, staged: Path, claimed: dict, holds: dict, answered: t
         outcome = _done(path)
     record = {**claimed, "name": Path(name).stem, "job": "job-1", "host": "stand-in", "stop_reason": None}
     atomic_write_text(native / "done" / name, json.dumps({**record, **outcome}))
+    EVENTS.append(f"done:{index}")
     (native / "running" / "job-1" / name).unlink()
 
 
-def _teacher(answered: list, seen: threading.Event, other: threading.Event | None = None) -> FastAPI:
+def _teacher(
+    answered: list,
+    seen: threading.Event,
+    other: threading.Event | None = None,
+    held: tuple[set[str], threading.Event] | None = None,
+) -> FastAPI:
     """The patched SGLang's prefill: each scored position's first Top-512 ID is the token it predicts, so a row tells
     its target. It rejects the chain of attempt ``REJECTED`` that starts at ``TOOL_2`` as too long and answers the
-    first request of attempt ``RETRIED`` with a 503. As one of two replicas, a request waits until the ``other`` has
-    one too: at one attempt per teacher at a time, both then score at once."""
+    first request of attempt ``RETRIED`` with a 503, as it does for their copies. As one of two replicas, a request
+    waits until the ``other`` has one too: at one attempt per teacher at a time, both then score at once. A request of
+    an attempt ``held`` names waits for its event."""
     g = torch.Generator().manual_seed(0)
     base = 2 * torch.randn(VOCAB, generator=g, dtype=torch.float64)
     app = FastAPI()
@@ -139,10 +158,13 @@ def _teacher(answered: list, seen: threading.Event, other: threading.Event | Non
         body = await http_request.body()
         request = orjson.loads(body)
         tokens, salt = request["input_ids"], request["cache_salt"]
+        EVENTS.append(f"request:{salt}")
+        if held is not None and salt in held[0]:
+            await asyncio.to_thread(held[1].wait, 600)
         seen.set()
         together = other is None or await asyncio.to_thread(other.wait, 60)
-        rejected = salt == str(REJECTED) and tokens[: len(TOOL_2)] == TOOL_2
-        retried = salt == str(RETRIED) and all(entry[0] != salt for entry in answered)
+        rejected = int(salt) % ATTEMPTS == REJECTED and tokens[: len(TOOL_2)] == TOOL_2
+        retried = int(salt) % ATTEMPTS == RETRIED and all(entry[0] != salt for entry in answered)
         status = 400 if rejected else 503 if retried else 200
         answered.append((salt, len(tokens), status, together, body))
         if status != 200:
@@ -156,15 +178,28 @@ def _teacher(answered: list, seen: threading.Event, other: threading.Event | Non
     return app
 
 
-def _rollout(path: Path, replica: bool, incremental: bool, budgets: list[int] | None = None, start: bool = True):
+def _rollout(
+    path: Path,
+    replica: bool,
+    incremental: bool,
+    budgets: list[int] | None = None,
+    start: bool = True,
+    holds: dict | None = None,
+    held: tuple[set[str], threading.Event] | None = None,
+    argv: tuple[str, ...] = (),
+    call=load_and_call_train,
+):
     """One rollout of the attempts staged under ``path``: the sample indices it drew, its output and arguments, each
     teacher's requests, and, ``incremental``, whether the teacher's answers released each hold within 60 s. With
-    ``budgets``, a teacher for each, which admit the attempts by their tokens. Without ``start``, no attempt starts."""
+    ``budgets``, a teacher for each, which admit the attempts by their tokens. Without ``start``, no attempt starts.
+    ``call`` runs on the production flags and ``argv`` instead of the one rollout, with ``holds`` instead of
+    ``HOLDS``, the teachers holding the requests of the attempts ``held`` names."""
     native, staged = path / "native", path / "staged"
     for directory in ("tickets", "done", "stop", "pools", "running/job-1"):
         (native / directory).mkdir(parents=True)
     (path / "attempts").mkdir()
     staged.mkdir()
+    EVENTS.clear()
     if start:
         _attempts(staged)
     data_path = str(path / "data.jsonl")
@@ -177,14 +212,14 @@ def _rollout(path: Path, replica: bool, incremental: bool, budgets: list[int] | 
     answered, seen = ([], [], []), (threading.Event(), threading.Event(), threading.Event())
     teachers = [
         UvicornThreadServer(
-            _teacher(answered[i], seen[i], seen[1 - i] if replica and not budgets else None),
+            _teacher(answered[i], seen[i], seen[1 - i] if replica and not budgets else None, held),
             host="127.0.0.1",
             port=find_available_port(24000 + 1000 * i),
         )
         for i in range(len(budgets) if budgets else 2 if replica else 1)
     ]
     stop, released = threading.Event(), {}
-    run = (native, staged, HOLDS if incremental else {}, answered, released, stop)
+    run = (native, staged, holds if holds is not None else HOLDS if incremental else {}, answered, released, stop)
     executor = threading.Thread(target=_executor, args=run, daemon=True)
     SingletonMeta.clear_all_instances()
     # each rollout has its own event loop, and a teacher may come back at an earlier one's port
@@ -222,6 +257,7 @@ def _rollout(path: Path, replica: bool, incremental: bool, budgets: list[int] | 
                 "--rollout-batch-size",
                 str(ATTEMPTS),
                 "--no-rollout-shuffle",
+                *argv,
             ]
             args = _build_args(data_path=data_path, router_port=find_available_port(20000), extra_argv=extra_argv)
             with _with_miles_router(args) as router:
@@ -236,7 +272,7 @@ def _rollout(path: Path, replica: bool, incremental: bool, budgets: list[int] | 
                     return groups
 
                 data_source.get_samples = draw
-                output = load_and_call_train(args, data_source)
+                output = call(args, data_source)
     finally:
         stop.set()
         for teacher in teachers:
@@ -416,3 +452,152 @@ def test_scoring_the_calls_while_their_attempts_run_trains_the_same_batch_on_the
         assert late_shard.keys() == shard.keys()
         for key in shard:
             assert _same(late_shard[key], shard[key]), key
+
+
+class _Trainer(FakeTrainingModel):
+    """The actor, which takes the DP shards of each rollout it trains on out of the object store."""
+
+    def __init__(self) -> None:
+        super().__init__(EVENTS, "actor")
+        self.shards = {}
+
+    async def train(self, rollout_id, rollout_data, external_data=None):
+        store = object_store.get_instance()
+        self.shards[rollout_id] = [store.get(ref).value for ref in rollout_data.data_refs]
+        return await super().train(rollout_id, rollout_data, external_data)
+
+
+def _train(monkeypatch, path: Path, control=None):
+    """``_rollout``'s call for three rollouts of the attempts staged under ``path``, the later two of copies, through
+    ``train_async.py`` and the rollout executor, with stand-ins for the trainer, the engines and their updates: what
+    the rollouts drew and the DP shards each step trained on. ``control`` runs alongside with an event, until which
+    the first update after the initial one stays unpublished."""
+    drawn, trainer, publish = [], _Trainer(), asyncio.Event()
+
+    def call(args, _data_source):
+        for staged in list((path / "staged").iterdir()):
+            for rollout in (1, 2):
+                shutil.copytree(staged, staged.parent / str(int(staged.name) + rollout * ATTEMPTS))
+        # the mock server and the stand-in executor are the engines, and the run starts fresh
+        args = args.model_copy(update={"starts_inference_engines": False, "start_rollout_id": 0})
+        store = FakeObjectStore()
+        monkeypatch.setattr(object_store, "_INSTANCE", None)
+        monkeypatch.setattr(object_store, "_create_instance", lambda *_args, **_kwargs: store)
+        executor = RolloutExecutor(
+            args=args, router_providers=[], session_server_provider=None, inference_controller_provider=None
+        )
+
+        async def create_components(_args, *, capability, trainer_handles, disposer):
+            await executor.init()
+            _on_rank(monkeypatch, rank=0, dp_size=2)
+            actor = object.__new__(FSDPTrainRayActor)
+            actor.args = args
+            executor.set_train_parallel_config(actor.train_parallel_config)
+            get_samples = executor.data_source.get_samples
+
+            def draw(num_samples):
+                groups = get_samples(num_samples)
+                drawn.append([sample.index for group in groups for sample in group])
+                return groups
+
+            executor.data_source.get_samples = draw
+            return (FakeInferenceController(EVENTS), executor, 1), trainer, None
+
+        async def update_weights(_args, _model, _executor, _inference_controller, *, rollout_id=None):
+            version = 0 if rollout_id is None else rollout_id + 1
+            EVENTS.append(f"update:{version}")
+            if version == 1 and control is not None:
+                await publish.wait()
+            EVENTS.append(f"publish:{version}")
+            executor.set_weight_version(version)
+
+        monkeypatch.setattr(train_async, "init_orchestration_script", lambda _startup_info, *, disposer: None)
+        monkeypatch.setattr(train_async, "create_trainer_handles", lambda *_args, **_kwargs: {"actor": trainer})
+        monkeypatch.setattr(train_async, "create_components", create_components)
+        monkeypatch.setattr(train_async, "maybe_start_mini_ft_controller", lambda _args: None)
+        monkeypatch.setattr(train_async, "update_weights", update_weights)
+
+        async def run():
+            startup_info = ArgvOrchestratorStartupInfo(args=args, all_args=args)
+            await asyncio.gather(
+                with_disposer(train_async.train, startup_info), *([control(publish)] if control is not None else [])
+            )
+
+        async_utils.run(run())
+        return drawn, trainer.shards
+
+    return call
+
+
+def _positions(kind: str, rollout: int) -> list[int]:
+    """Where in ``EVENTS`` the events ``kind`` of the attempts of rollout ``rollout`` are."""
+    names = {f"{kind}:{index}" for index in range(rollout * ATTEMPTS, (rollout + 1) * ATTEMPTS)}
+    return [position for position, event in enumerate(EVENTS) if event in names]
+
+
+# rollout 1's teacher work stays open at attempt 1's copy while rollout 2's students run, each attempt of rollouts 0
+# and 2 held until the teacher answered calls of it: the early scoring of rollout 2 waits for rollout 1's teacher
+def test_overlapping_rollouts_train_the_same_batches_each_on_data_at_most_one_update_old(tmp_path, monkeypatch):
+    monkeypatch.setattr("examples.on_policy_distillation.native_attempt.EARLY_CALL", 0)
+    holds = {**HOLDS, **{index + 2 * ATTEMPTS: hold for index, hold in HOLDS.items()}}
+    flags = dict(replica=True, incremental=True, budgets=[10**6, 10**6], holds=holds)
+    plain = _rollout(
+        tmp_path / "plain", **flags, argv=("--num-rollout", "3"), call=_train(monkeypatch, tmp_path / "plain")
+    )
+    assert plain[4] == {index: True for index in holds}
+
+    held = threading.Event()
+
+    async def until(condition, what: str) -> None:
+        deadline = time.monotonic() + 900
+        while not condition():
+            assert time.monotonic() < deadline, what
+            await asyncio.sleep(0.1)
+
+    async def control(publish: asyncio.Event) -> None:
+        try:
+            # rollout 1's students are done and step 0's update is under way: rollout 2 starts once it is published
+            await until(lambda: "update:1" in EVENTS, "no update after step 0")
+            await asyncio.sleep(3)
+            assert not _positions("claim", 2)
+            publish.set()
+            # rollout 2's students run, its early scoring waiting while rollout 1's teacher work holds on
+            await until(lambda: len(_positions("claim", 2)) == ATTEMPTS, "rollout 2 did not start")
+            await asyncio.sleep(5)
+            assert "request:8" in EVENTS and not _positions("request", 2)
+            EVENTS.append("release")
+        finally:
+            publish.set()
+            held.set()
+
+    path = tmp_path / "overlap"
+    argv = ("--num-rollout", "3", "--opd-cohort-overlap")
+    _, (drawn, shards), _, _, released = _rollout(
+        path, **flags, held=({"8"}, held), argv=argv, call=_train(monkeypatch, path, control)
+    )
+
+    def version(position: int) -> int:
+        """The update published at ``position`` of ``EVENTS``."""
+        return sum(event.startswith("publish:") for event in EVENTS[:position]) - 1
+
+    # each rollout's students ran under one published update, the one before the update the step on them trains into,
+    # or the one before that: data 0, 1 and 1 updates old
+    generated = [
+        {version(position) for position in _positions("claim", rollout) + _positions("done", rollout)}
+        for rollout in range(3)
+    ]
+    trained = [version(EVENTS.index(f"actor_train:{rollout}")) for rollout in range(3)]
+    assert generated == [{0}, {0}, {1}] and trained == [0, 1, 2]
+    # a rollout's students start once the previous rollout's students are done, its teacher work once the previous
+    # rollout's has ended; rollout 1's students ended and rollout 2's ran while its teacher work went on
+    assert min(_positions("claim", 1)) > max(_positions("done", 0))
+    assert min(_positions("claim", 2)) > max(_positions("done", 1))
+    assert min(_positions("request", 1)) > max(_positions("request", 0))
+    assert max(_positions("claim", 2)) < EVENTS.index("release") < min(_positions("request", 2))
+    # the teacher's answers released each held attempt, those of rollout 2 only after rollout 1's teacher work
+    assert released == {index: True for index in holds}
+
+    # the draws and the batches each step trained on, DP shard by DP shard, are those without the overlap
+    assert drawn == plain[1][0] == [list(range(rollout * ATTEMPTS, (rollout + 1) * ATTEMPTS)) for rollout in range(3)]
+    assert list(shards) == [0, 1, 2]
+    assert _same(shards, plain[1][1])

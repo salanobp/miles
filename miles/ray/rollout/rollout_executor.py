@@ -34,6 +34,7 @@ from miles.rollout.base_types import (
     call_rollout_fn,
 )
 from miles.rollout.checkpoint_eval import CheckpointEvalFn, EvalSkip
+from miles.rollout.cohort import COHORT, Cohort
 from miles.rollout.data_source import RolloutDataResumeMismatch
 from miles.rollout.fully_async_data_buffer import Group
 from miles.rollout.inference_rollout.compatibility import load_rollout_function
@@ -110,6 +111,8 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         # Output store refs of each rollout's trained and dropped samples, deleted once it has trained.
         # Every rollout get() began is here until its release, so one left at dispose was never trained.
         self._unreleased_store_refs: dict[int, dict[str, Any]] = {}
+        # each rollout's students and teacher work under --opd-cohort-overlap, by rollout id
+        self._cohorts: dict[int, Cohort] = {}
         self._delete_store_refs = None
         self.data_source = None
         self.generate_rollout = None
@@ -236,6 +239,27 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
     @event_logger_context(lambda _self, rollout_id, trainer_model_id=None: dict(rollout_id=rollout_id))
     async def get(self, rollout_id: int, trainer_model_id: str | None = None) -> RolloutDataPack:
+        if not self.args.opd_cohort_overlap:
+            return await self._get(rollout_id, trainer_model_id)
+        cohort = self._cohorts.setdefault(rollout_id, Cohort())
+        if (previous := self._cohorts.get(rollout_id - 1)) is not None:
+            cohort.teacher_gate = previous.teacher_done
+        token = COHORT.set(cohort)
+        try:
+            return await self._get(rollout_id, trainer_model_id)
+        except BaseException as error:
+            cohort.end(RuntimeError(f"rollout {rollout_id} failed: {error!r}"))
+            raise
+        finally:
+            COHORT.reset(token)
+            cohort.end()
+
+    async def wait_student_done(self, rollout_id: int) -> None:
+        """Returns once each source rollout ``rollout_id`` drew is back from its student and its student phase ended,
+        under --opd-cohort-overlap; raises if the rollout failed first."""
+        await asyncio.shield(self._cohorts.setdefault(rollout_id, Cohort()).students_done)
+
+    async def _get(self, rollout_id: int, trainer_model_id: str | None) -> RolloutDataPack:
         self.last_get_rollout_id_of_model_id[trainer_model_id] = rollout_id
         self._unreleased_store_refs[rollout_id] = {}
         event_analyzer.run_sample_ownership_analysis(args=self.args)
@@ -254,8 +278,10 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         # The dp schedule and a custom convert may leave rows out of the train data: collect from the samples.
         self._unreleased_store_refs[rollout_id] = store_refs_of(data) | take_dropped_refs()
 
-        # several policies may hand over at once, each under its own timer names
+        # several policies may hand over at once, each under its own timer names, as may two rollouts that overlap
         timer_prefix = "" if trainer_model_id is None else f"{trainer_model_id}/"
+        if self.args.opd_cohort_overlap:
+            timer_prefix += f"{rollout_id}/"
         with SampleOwnershipRecorder.suppress_drop_logging() if replay is not None else nullcontext():
             with timer(f"{timer_prefix}train_data_pack"):
                 train_data = convert_samples_to_train_data(
@@ -327,7 +353,9 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
         ) is not None:  # config-access-exempt: custom data sources may omit this lifecycle method
             if (buffer_length := get_buffer_length()) is not None:
                 observers.Observers().data_buffer(buffer_length)
-        with timer("rollout" if trainer_model_id is None else f"{trainer_model_id}/rollout"):
+        # two rollouts that overlap under --opd-cohort-overlap each under their own name
+        prefix = f"{rollout_id}/" if self.args.opd_cohort_overlap else ""
+        with timer(f"{prefix}rollout" if trainer_model_id is None else f"{trainer_model_id}/{prefix}rollout"):
             data, metadata, metrics = await self._get_rollout_data(
                 rollout_id=rollout_id, trainer_model_id=trainer_model_id
             )

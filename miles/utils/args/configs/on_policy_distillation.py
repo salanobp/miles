@@ -37,6 +37,16 @@ class OnPolicyDistillationConfig(BaseConfig):
         ),
     ] = None
     opd_teacher_ckpt_step: A[int | None, Arg(help="The checkpoint step for OPD teacher model.")] = None
+    opd_cohort_overlap: A[
+        bool,
+        Arg(
+            help=(
+                "OPD of train_async.py with one weight update per rollout drawn at once: the next rollout's students "
+                "start once this rollout's are done and the previous update is published, its teacher work once this "
+                "rollout's ends; one rollout runs ahead, and the data a step trains on stays at most one update old."
+            )
+        ),
+    ] = False
 
 
 class OnPolicyDistillationRolloutOnlyConfig(BaseConfig):

@@ -6,6 +6,7 @@ from collections.abc import Callable
 from tqdm import tqdm
 
 from miles.rollout.base_types import RolloutFnTrainOutput, stamp_kv_cache_namespace
+from miles.rollout.cohort import COHORT
 from miles.rollout.filter_hub.base_types import MetricGatherer
 from miles.rollout.filter_hub.common_filters import apply_preput_filters
 from miles.rollout.generate_utils.prefill_logprobs import recompute_samples_rollout_logprobs_via_prefill
@@ -119,6 +120,7 @@ async def generate_rollout_async(
     data = []
     all_data = []
     do_print = True
+    cohort = COHORT.get()
     pbar = tqdm(total=target_data_size * args.n_samples_per_prompt, desc="Rollout generation")
     while len(data) < target_data_size:
         while scheduler.has_capacity(pending_groups=len(pendings), group_budget=target_data_size - len(data)):
@@ -126,7 +128,18 @@ async def generate_rollout_async(
             samples = data_source(args.over_sampling_batch_size)
             stamp_kv_cache_namespace(samples, namespace=kv_cache_namespace)
             scheduler.on_submit(samples)
+            if cohort is not None:
+                cohort.drawn += sum(len(group) for group in samples)
             pendings.update(submit_generate_tasks(state, samples, scheduler.sample_done_callback))
+
+        if cohort is not None and not cohort.students_done.done():
+            await asyncio.wait([*pendings, cohort.students_back], return_when=asyncio.FIRST_COMPLETED)
+            if cohort.students_back.done():
+                # each source it drew is back from its student: the student phase ends as a rollout ends, so that the
+                # next rollout's students start on a clean state while the teacher work of this one goes on
+                await abort(state, set(), rollout_id)
+                state.reset()
+                cohort.students_done.set_result(None)
 
         # wait for the generation to finish
         logger.debug(f"[rollout] Waiting on {len(pendings)} pending tasks, data={len(data)}/{target_data_size}")
@@ -171,6 +184,9 @@ async def generate_rollout_async(
                 SampleOwnershipRecorder.log_dropped_groups(args=args, before=group, after=[], reason="oversampling")
 
     pbar.close()
+    if cohort is not None:
+        # every group is final: the next rollout's teacher work may start
+        cohort.teacher_done.set_result(None)
     sample = data[-1][0][0] if isinstance(data[-1][0], list) else data[-1][0]
     logger.info(
         "Finish rollout: text_preview=%s, label=%s, reward_summary=%s",
@@ -179,8 +195,10 @@ async def generate_rollout_async(
         reward_log_summary(sample.reward),
     )
 
-    # there are still some unfinished requests, abort them
-    aborted_samples = await abort(state, pendings, rollout_id)
+    # there are still some unfinished requests, abort them; a rollout whose student phase ended has none, and the next
+    # rollout's students may be running already
+    students_ended = cohort is not None and cohort.students_done.done()
+    aborted_samples = [] if students_ended else await abort(state, pendings, rollout_id)
 
     assert len(data) == args.rollout_batch_size, f"Got {len(data)} samples, expected {args.rollout_batch_size}"
     data = sorted(data, key=lambda group: group[0][0].index if isinstance(group[0], list) else group[0].index)
@@ -189,7 +207,8 @@ async def generate_rollout_async(
     )
 
     # reset the global state to prevent effects on the next rollout or eval.
-    state.reset()
+    if not students_ended:
+        state.reset()
 
     before_filter = SampleOwnershipRecorder.flatten_samples(data)
     if f := load_function(args.rollout_sample_filter_path):

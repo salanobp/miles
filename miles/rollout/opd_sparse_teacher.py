@@ -32,6 +32,7 @@ import numpy as np
 import orjson
 
 from miles.backends.training_utils.loss.hub.sparse_reverse_kl import SPECIAL_IDS, TOP_K
+from miles.rollout.cohort import COHORT
 from miles.rollout.on_policy_distillation import _teacher_url_for_sample
 from miles.utils.args.schema import A, Arg, BaseConfig
 from miles.utils.retry_utils import NonRetryableError, retry
@@ -103,6 +104,10 @@ async def _teacher(args: Namespace, sample: Sample, url: str, tokens: int, bound
     """Holds a teacher for calls and tries of one attempt and yields its URL: one of --opd-teacher-concurrency slots
     on ``url``, or, with --opd-teacher-token-budgets, ``tokens`` on the teacher that stays within its budget with them
     and holds fewest, or on an idle one, among all or, ``bound``, only ``url``; no tokens hold none."""
+    if (cohort := COHORT.get()) is not None and cohort.teacher_gate is not None:
+        # under --opd-cohort-overlap the previous rollout's teacher work ends first; shielded, so that a scoring
+        # halted meanwhile leaves the gate to the others
+        await asyncio.shield(cohort.teacher_gate)
     if not args.opd_teacher_token_budgets:
         async with _teacher_slots(url, args.opd_teacher_concurrency):
             yield url

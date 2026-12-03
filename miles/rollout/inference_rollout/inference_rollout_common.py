@@ -18,6 +18,7 @@ from miles.rollout.base_types import (
     RolloutFnTrainOutput,
     compute_kv_cache_namespace,
 )
+from miles.rollout.cohort import COHORT
 from miles.rollout.generate_hub.single_turn import generate
 from miles.rollout.generate_utils.generate_endpoint_utils import apply_sample_max_response_len, router_routes_by_key
 from miles.rollout.inference_rollout.compatibility import load_generate_function
@@ -124,6 +125,9 @@ async def generate_and_rm(
     finally:
         if sink is not None:
             sink.attempt_end(sample)
+    # back from its student, the reward below being teacher work under --opd-cohort-overlap
+    if (cohort := COHORT.get()) is not None:
+        cohort.student_done()
 
     # TODO change to `if not args.group_rm: do reward model` for more clarity after the refactor below
     # for the rm that need the whole group, we will not do the rm here

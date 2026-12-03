@@ -24,6 +24,10 @@ logger = logging.getLogger(__name__)
 async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     args = startup_info.args
     assert not args.colocate or args.fully_async, "Colocation is only supported for async training with --fully-async."
+    # the rollout ahead stays one update old only if each rollout ends in an update published before the next starts
+    assert not args.opd_cohort_overlap or (
+        args.update_weights_interval == 1 and not args.colocate and not args.fully_async
+    ), "--opd-cohort-overlap needs --update-weights-interval 1, without --colocate and --fully-async"
     validate_async_off_policy_correction(args)
     capability = init_orchestration_script(startup_info, disposer=disposer)
     trainer_handles = create_trainer_handles(
@@ -89,10 +93,18 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
 
     # async train loop.
     rollout_data_next_future = await eager_create_task(prepare_and_generate(args.start_rollout_id))
+    # with --opd-cohort-overlap, the rollout after the next one, started once the next one's students are done
+    rollout_data_ahead_future = None
+    if args.opd_cohort_overlap and args.start_rollout_id + 1 < args.num_rollout:
+        # the first boundary: the second rollout's students start on the first one's weights
+        await rollout_executor.wait_student_done(args.start_rollout_id)
+        rollout_data_ahead_future = await eager_create_task(prepare_and_generate(args.start_rollout_id + 1))
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
         # Sync the last generation
         if rollout_data_next_future is not None:
             rollout_data_curr_ref = await rollout_data_next_future
+        if args.opd_cohort_overlap:
+            rollout_data_next_future, rollout_data_ahead_future = rollout_data_ahead_future, None
 
         has_next_rollout = rollout_id + 1 < args.num_rollout
         weight_update_due = (rollout_id + 1) % args.update_weights_interval == 0
@@ -108,7 +120,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 await inference_controller.offload_weights()
         else:
             # Start the next rollout early.
-            if has_next_rollout and not defer_next_drain:
+            if has_next_rollout and not defer_next_drain and not args.opd_cohort_overlap:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
 
         if args.use_critic:
@@ -151,7 +163,11 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             if args.offload_rollout:
                 await inference_controller.onload_weights()
         if weight_update_due:
-            if not args.fully_async:
+            if args.opd_cohort_overlap:
+                # the next rollout's students are done; its teacher work goes on while the weights ship
+                if rollout_data_next_future is not None:
+                    await rollout_executor.wait_student_done(rollout_id + 1)
+            elif not args.fully_async:
                 # sync generate before update weights to prevent update weight in the middle of generation
                 rollout_data_curr_ref = (await x) if (x := rollout_data_next_future) is not None else None
                 rollout_data_next_future = None
@@ -179,6 +195,10 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
                 rollout_id,
             )
             break
+
+        # on the weights just published, after any save and eval, as before
+        if args.opd_cohort_overlap and rollout_id + 2 < args.num_rollout:
+            rollout_data_ahead_future = await eager_create_task(prepare_and_generate(rollout_id + 2))
 
 
 if __name__ == "__main__":

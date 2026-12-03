@@ -54,6 +54,7 @@ def _make_executor() -> RolloutExecutor:
         lora_rank=0,
         lora_adapter_path=None,
         update_weights_interval=1,
+        opd_cohort_overlap=False,
         ci_inject_missing_prefetched_batch_bug=False,
         starts_inference_engines=True,
         inference_runtime_mut_state=InferenceRuntimeMutState(),
