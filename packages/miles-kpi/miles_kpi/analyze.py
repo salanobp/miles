@@ -556,8 +556,8 @@ def native_outcomes(timings, lo, hi, gpus, done_dir):
         stopped = value.get("measurement_stopped") is True or value.get("aborted_by_round_end") is True
         row["finished"] += 1
         row["by_status"][value["status"]] = row["by_status"].get(value["status"], 0) + 1
-        row["missing_validation"] += audit is None
         timed_out = os.path.realpath(attempt) in late
+        row["missing_validation"] += audit is None and not timed_out  # REVIEW-30 P2: a timeout has no verdict either way
         row["verify_timeout_without_verdict"] += timed_out
         row["native_valid"] += bool(
             not timed_out
