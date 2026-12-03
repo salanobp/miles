@@ -1144,6 +1144,11 @@ def request_rows(kpi, ka):
                     "prompt_tokens": rec.get("prompt_tokens"),
                     "cached_tokens": rec.get("cached_tokens"),
                     "completion_tokens": rec.get("completion_tokens"),
+                    # SGLang's own per-request MTP counters and the weight version the request finished on
+                    "weight_version": rec.get("weight_version"),
+                    "spec_verify_ct": rec.get("spec_verify_ct"),
+                    "spec_num_correct_drafts": rec.get("spec_num_correct_drafts"),
+                    "spec_num_proposed_drafts": rec.get("spec_num_proposed_drafts"),
                     "tokenize_dispatch": disp - arrive if disp else None,
                     "to_scheduler_queue": (fwd - queue) - disp if fwd and queue is not None and disp else None,
                     "scheduler_queue": queue,
@@ -1160,6 +1165,8 @@ def request_rows(kpi, ka):
 
 
 def request_path(rows, lo, hi, ka):
+    # whether the engine runs MTP at all is a property of the whole export, not of the window
+    speculative = any(r["spec_verify_ct"] or r["spec_num_proposed_drafts"] for r in rows)
     rows = [r for r in rows if lo <= r["arrive"] < hi]
     stages = (
         "tokenize_dispatch",
@@ -1171,7 +1178,38 @@ def request_path(rows, lo, hi, ka):
         "send_response",
         "server_total",
     )
-    return {"requests": len(rows), "all": {k: ka.dist([r[k] for r in rows]) for k in stages}}
+    # MTP acceptance per weight version (Orchestrator 02:23: OPD leaves the MTP head untrained), summed as SGLang
+    # defines it per request: length = completion tokens / verify passes, rate = correct / proposed drafts. A request
+    # counts under the version it finished on; a version without verify passes or with a missing counter is unknown,
+    # and the rate takes every request with proposed drafts, a partial export's too
+    mtp = {}
+    if speculative:
+        for r in sorted(rows, key=lambda r: r["arrive"]):
+            mtp.setdefault(r["weight_version"] or "?", []).append(r)
+    return {
+        "requests": len(rows),
+        "all": {k: ka.dist([r[k] for r in rows]) for k in stages},
+        "mtp_by_weight_version": {
+            v: {
+                "requests_with_verify": f"{len(spec)} / {len(group)}",
+                "accept_length": (
+                    sum(r["completion_tokens"] for r in spec) / sum(r["spec_verify_ct"] for r in spec)
+                    if spec and all(r["completion_tokens"] is not None for r in spec)
+                    else None
+                ),
+                "accept_rate": (
+                    sum(r["spec_num_correct_drafts"] for r in drafts)
+                    / sum(r["spec_num_proposed_drafts"] for r in drafts)
+                    if drafts
+                    and all(r["spec_num_correct_drafts"] is not None and r["spec_num_proposed_drafts"] for r in drafts)
+                    else None
+                ),
+            }
+            for v, group in mtp.items()
+            for spec in [[r for r in group if r["spec_verify_ct"]]]
+            for drafts in [[r for r in group if r["spec_verify_ct"] or r["spec_num_proposed_drafts"]]]
+        },
+    }
 
 
 def step_metrics(processes, lo, hi):
@@ -1869,6 +1907,12 @@ def main():
     for name, path in result["request_path"].items():
         lines += ["", f'## Anfragepfad {name} (Median / p90 s, {path["requests"]} Anfragen)']
         lines += [f"- {k}: {v['median']} / {v['p90']}" for k, v in path["all"].items()]
+        lines += [
+            f"- MTP-Akzeptanz nach Endversion abgeschlossener Requests (Fenster nach Ankunft, live vorläufig), "
+            f"Version {v}: Länge {fmt(m['accept_length'], '.2f') or 'unbestimmt'}, Rate "
+            f"{fmt(m['accept_rate'], '.3f') or 'unbestimmt'} ({m['requests_with_verify']} Anfragen mit Verify)"
+            for v, m in path["mtp_by_weight_version"].items()
+        ]
     lines += [
         "",
         "## Je Rollout-Schritt (miles-Metriken im Fenster)",
