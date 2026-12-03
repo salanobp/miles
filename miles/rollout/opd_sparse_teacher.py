@@ -2,9 +2,10 @@
 
 ``sample.metadata["opd_calls"]`` lists the native student calls as ``[call_index, start, end]``: call ``call_index``
 (counted from 0 over the input sample's calls) generated ``tokens[start:end]``, and together these spans are exactly the
-sample's loss-mask ones. Each call is one prefill of ``tokens[:end]`` on the teacher at ``--rm-url``, an SGLang patched
-by the rollout pipeline's ``tools/vollbestand_logits/prefix-runtime.py``, which returns for every target its Top-512
-logprobs, the logprobs of the special IDs and, in their repeated last slot, the logprob of the rest of the vocabulary.
+sample's loss-mask ones. Each call is one prefill of ``tokens[:end]`` on the teacher at ``--rm-url``, or, for an
+attempt with an odd source index, on its replica at ``--opd-teacher-replica-url`` if set: an SGLang patched by the
+rollout pipeline's ``tools/vollbestand_logits/prefix-runtime.py``, which returns for every target its Top-512 logprobs,
+the logprobs of the special IDs and, in their repeated last slot, the logprob of the rest of the vocabulary.
 The rows land on the sample in loss-mask order and the reward is 0: the trainer distills against the rows. Every
 answered request logs one ``opd_teacher_call {json}`` line. A request the teacher answers with a 4xx, such as one
 longer than its context, logs one ``opd_teacher_rejection {json}`` line and fails its whole attempt, whose chains then
@@ -27,6 +28,7 @@ import orjson
 
 from miles.backends.training_utils.loss.hub.sparse_reverse_kl import SPECIAL_IDS, TOP_K
 from miles.rollout.on_policy_distillation import _teacher_url_for_sample
+from miles.utils.args.schema import A, Arg, BaseConfig
 from miles.utils.retry_utils import NonRetryableError, retry
 from miles.utils.types import Sample
 
@@ -43,10 +45,23 @@ EMPTY_ROWS = (
 TEACHER_TRIES = 6
 
 
+class SparseTeacherConfig(BaseConfig):
+    opd_teacher_replica_url: A[
+        str | None,
+        Arg(
+            help=(
+                "A replica of the teacher at --rm-url, as its full /generate URL: it scores the attempts with an odd "
+                "source index, every call and try of an attempt on one teacher, each teacher with "
+                "--opd-teacher-concurrency attempts at once."
+            )
+        ),
+    ] = None
+
+
 @functools.cache
-def _teacher_slots(concurrency: int) -> asyncio.Semaphore:
-    """This process's attempts scored at once; an attempt's calls go one after another, so each reuses the previous
-    one's prefix."""
+def _teacher_slots(url: str, concurrency: int) -> asyncio.Semaphore:
+    """This process's attempts scored at once on the teacher at ``url``; an attempt's calls go one after another, so
+    each reuses the previous one's prefix."""
     return asyncio.Semaphore(concurrency)
 
 
@@ -54,9 +69,13 @@ async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: 
     # the samples one generate call returns arrive together: the chains of one attempt
     chains = sample if isinstance(sample, list) else [sample]
     try:
-        async with _teacher_slots(args.opd_teacher_concurrency):
+        # one teacher scores all chains and tries of an attempt; a replica, if any, the odd source indices
+        replica = args.opd_teacher_replica_url
+        odd = chains[0].lineage.source_sample_index % 2
+        url = replica if replica and odd else _teacher_url_for_sample(args, chains[0])
+        async with _teacher_slots(url, args.opd_teacher_concurrency):
             for chain in chains:
-                if not await _score_chain(args, chain):
+                if not await _score_chain(args, chain, url):
                     # a teacher 4xx is a technical failure of the whole attempt: none of its chains trains
                     for chain in chains:
                         drop_targets(chain)
@@ -71,6 +90,9 @@ async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: 
     return [0.0] * len(chains) if isinstance(sample, list) else 0.0
 
 
+reward_func.config_class = SparseTeacherConfig
+
+
 def drop_targets(sample: Sample) -> None:
     """Keeps ``sample`` in the batch as a short row without targets or teacher rows: its attempt still counts toward
     the rollout's one update, and it trains nothing."""
@@ -80,7 +102,7 @@ def drop_targets(sample: Sample) -> None:
     sample.teacher_top_ids, sample.teacher_top_log_probs, sample.teacher_extra_log_probs = EMPTY_ROWS
 
 
-async def _score_chain(args: Namespace, sample: Sample) -> bool:
+async def _score_chain(args: Namespace, sample: Sample, url: str) -> bool:
     """Sets the sample's teacher rows in loss-mask order; False if the teacher rejects a call with a 4xx."""
     prompt_length = len(sample.tokens) - sample.response_length
     targets = [prompt_length + j for j, mask in enumerate(sample.loss_mask) if mask]
@@ -90,7 +112,7 @@ async def _score_chain(args: Namespace, sample: Sample) -> bool:
 
     rows = [EMPTY_ROWS]
     for call in calls:
-        if (call_rows := await _score_call(args, sample, *call)) is None:
+        if (call_rows := await _score_call(args, sample, url, *call)) is None:
             return False
         rows.append(call_rows)
     sample.teacher_top_ids, sample.teacher_top_log_probs, sample.teacher_extra_log_probs = (
@@ -100,7 +122,7 @@ async def _score_chain(args: Namespace, sample: Sample) -> bool:
 
 
 async def _score_call(
-    args: Namespace, sample: Sample, call_index: int, start: int, end: int
+    args: Namespace, sample: Sample, url: str, call_index: int, start: int, end: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     """The teacher rows of the targets ``tokens[start:end]``: Top-512 IDs and logprobs, special and tail logprobs;
     None if the teacher rejects the call with a 4xx."""
@@ -125,7 +147,7 @@ async def _score_call(
         t_send = time.time()
         async with aiohttp.ClientSession(timeout=timeout) as session:
             async with session.post(
-                _teacher_url_for_sample(args, sample),
+                url,
                 data=orjson.dumps(payload),
                 headers={"Content-Type": "application/json"},
             ) as response:

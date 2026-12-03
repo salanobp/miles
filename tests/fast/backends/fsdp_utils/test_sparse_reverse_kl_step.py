@@ -572,6 +572,7 @@ def _score(
         args = Namespace(
             rm_url=f"http://127.0.0.1:{port}/generate",
             opd_teacher_urls=None,
+            opd_teacher_replica_url=None,
             opd_teacher_key="opd_teacher",
             opd_teacher_concurrency=8,
             sglang_router_request_timeout_secs=60,

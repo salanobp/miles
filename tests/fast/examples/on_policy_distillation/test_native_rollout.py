@@ -1,10 +1,11 @@
 """One rollout of native attempts along the production rollout function: ``InferenceRolloutFn`` draws its attempts
 once, ``generate_and_rm`` runs each through ``native_attempt.generate`` against a stand-in executor, which publishes
 the done records of recorded attempts through the native accounting, and scores the trainable ones with
-``opd_sparse_teacher.reward_func`` against a stand-in teacher; the rollout's prefilters keep every attempt, trained or
-not, and the rollout side converts and splits the batch for two DP ranks.
+``opd_sparse_teacher.reward_func`` against a stand-in teacher, or two replicas of it; the rollout's prefilters keep
+every attempt, trained or not, and the rollout side converts and splits the batch for two DP ranks.
 """
 
+import asyncio
 import json
 import os
 import threading
@@ -12,6 +13,7 @@ from pathlib import Path
 
 import numpy as np
 import orjson
+import pytest
 import requests
 import torch
 from fastapi import FastAPI, Request
@@ -36,10 +38,10 @@ from miles.utils.types import Sample
 
 # the attempts by the sample index the rollout draws: 0 ended in an infrastructure error after one answered call, 1
 # trains three chains (calls 2 and 3 start new ones), 2 lost the answer of its middle call, 3 is attempt 1 without its
-# last call and the teacher rejects its second chain, 4 never started, and 5 has no answer with generated IDs; 0 and 1
-# run the same task
-ATTEMPTS = 6
-TRAINED, REJECTED, NEVER_STARTED = 1, 3, 4
+# last call and the teacher rejects its second chain, 4 never started, 5 has no answer with generated IDs, and 6 is
+# attempt 3 without the rejection, whose first request meets a 503; 0 and 1 run the same task
+ATTEMPTS = 7
+TRAINED, REJECTED, NEVER_STARTED, RETRIED = 1, 3, 4, 6
 CALLS = [
     (0, SYSTEM, [21, 22, 23]),
     (1, SYSTEM + [21, 22, 23] + TOOL_1, [24, 25]),
@@ -54,7 +56,7 @@ def _attempts(path: Path) -> dict[int, Path]:
         attempt.mkdir()
     _record(paths[0], 0, SYSTEM, [11, 12, 13])
     _finish(paths[0], "infrastructure_error", output_tokens=3)
-    for index, calls in [(TRAINED, CALLS), (REJECTED, CALLS[:3])]:
+    for index, calls in [(TRAINED, CALLS), (REJECTED, CALLS[:3]), (RETRIED, CALLS[:3])]:
         for call_index, prompt, output in calls:
             _record(paths[index], call_index, prompt, output)
         _finish(paths[index], "completed", output_tokens=sum(len(output) for *_, output in calls))
@@ -84,21 +86,28 @@ def _executor(native: Path, attempts: dict[int, Path], stop: threading.Event):
             (running / ticket.name).unlink()
 
 
-def _teacher(answered: list) -> FastAPI:
+def _teacher(answered: list, seen: threading.Event, other: threading.Event | None = None) -> FastAPI:
     """The patched SGLang's prefill: each scored position's first Top-512 ID is the token it predicts, so a row tells
-    its target. It rejects the chain of attempt ``REJECTED`` that starts at ``TOOL_2`` as too long."""
+    its target. It rejects the chain of attempt ``REJECTED`` that starts at ``TOOL_2`` as too long and answers the
+    first request of attempt ``RETRIED`` with a 503. As one of two replicas, a request waits until the ``other`` has
+    one too: at one attempt per teacher at a time, both then score at once."""
     g = torch.Generator().manual_seed(0)
     base = 2 * torch.randn(VOCAB, generator=g, dtype=torch.float64)
     app = FastAPI()
 
     @app.post("/generate")
     async def generate(http_request: Request):
-        request = orjson.loads(await http_request.body())
-        tokens = request["input_ids"]
-        rejected = request["cache_salt"] == str(REJECTED) and tokens[: len(TOOL_2)] == TOOL_2
-        answered.append((request["cache_salt"], len(tokens), 400 if rejected else 200))
-        if rejected:
-            return JSONResponse({"error": {"message": "longer than the context"}}, status_code=400)
+        body = await http_request.body()
+        request = orjson.loads(body)
+        tokens, salt = request["input_ids"], request["cache_salt"]
+        seen.set()
+        together = other is None or await asyncio.to_thread(other.wait, 60)
+        rejected = salt == str(REJECTED) and tokens[: len(TOOL_2)] == TOOL_2
+        retried = salt == str(RETRIED) and all(entry[0] != salt for entry in answered)
+        status = 400 if rejected else 503 if retried else 200
+        answered.append((salt, len(tokens), status, together, body))
+        if status != 200:
+            return JSONResponse({"error": {"message": "stand-in"}}, status_code=status)
         teacher = {}
         for position in range(request["logprob_start_len"] + 1, len(tokens)):
             teacher[position] = base.clone()
@@ -108,23 +117,33 @@ def _teacher(answered: list) -> FastAPI:
     return app
 
 
-def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, monkeypatch):
+@pytest.mark.parametrize("replica", [False, True], ids=["one_teacher", "two_teachers"])
+def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, monkeypatch, replica):
     native = tmp_path / "native"
     for directory in ("tickets", "done", "stop", "pools", "running/job-1"):
         (native / directory).mkdir(parents=True)
     attempts = _attempts(tmp_path)
     data_path = str(tmp_path / "data.jsonl")
-    tasks = ["task-a", "task-a", "task-b", "task-c", "task-d", "task-e"]
+    tasks = ["task-a", "task-a", "task-b", "task-c", "task-d", "task-e", "task-f"]
     # the harness reads a label key, which the production prompt data lacks
     rows = [{"input": task, "label": None, "metadata": {"family": "r2e_gym", "task_id": task}} for task in tasks]
     _write_jsonl(data_path, rows)
 
-    answered = []
-    teacher = UvicornThreadServer(_teacher(answered), host="127.0.0.1", port=find_available_port(24000))
+    # --rm-url's teacher and, with a replica, the second one
+    answered, seen = ([], []), (threading.Event(), threading.Event())
+    teachers = [
+        UvicornThreadServer(
+            _teacher(answered[i], seen[i], seen[1 - i] if replica else None),
+            host="127.0.0.1",
+            port=find_available_port(24000 + 1000 * i),
+        )
+        for i in range(2 if replica else 1)
+    ]
     stop = threading.Event()
     executor = threading.Thread(target=_executor, args=(native, attempts, stop), daemon=True)
     SingletonMeta.clear_all_instances()
-    teacher.start()
+    for teacher in teachers:
+        teacher.start()
     executor.start()
     try:
         with with_mock_server() as mock_server:
@@ -139,7 +158,10 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
                 "--custom-rm-path",
                 "miles.rollout.opd_sparse_teacher.reward_func",
                 "--rm-url",
-                f"{teacher.url}/generate",
+                f"{teachers[0].url}/generate",
+                *(["--opd-teacher-replica-url", f"{teachers[1].url}/generate"] if replica else []),
+                "--opd-teacher-concurrency",
+                "1",
                 "--loss-type",
                 "sparse_reverse_kl",
                 "--calculate-per-token-loss",
@@ -167,30 +189,41 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
                 output = load_and_call_train(args, data_source)
     finally:
         stop.set()
-        teacher.stop()
+        for teacher in teachers:
+            teacher.stop()
         SingletonMeta.clear_all_instances()
 
     # one draw of the rollout's attempts, and one result for each of them: no replacement
     assert drawn == [list(range(ATTEMPTS))]
     samples = [group[0] if isinstance(group[0], list) else group for group in output.samples]
-    assert [[chain.index for chain in chains] for chains in samples] == [[0], [1] * 3, [2], [3] * 2, [4], [5]]
+    assert [[chain.index for chain in chains] for chains in samples] == [[0], [1] * 3, [2], [3] * 2, [4], [5], [6] * 2]
     for index, chains in enumerate(samples):
         assert [chain.lineage.source_sample_index for chain in chains] == [index] * len(chains)
         assert all(chain.reward == 0.0 for chain in chains)
-        if index == TRAINED:
+        if index in (TRAINED, RETRIED):
             assert all(chain.status == Sample.Status.COMPLETED and not chain.remove_sample for chain in chains)
             continue
         for chain in chains:
             assert (chain.tokens, chain.loss_mask, chain.metadata["opd_calls"]) == ([0, 0], [0], [])
             assert chain.status == Sample.Status.FAILED and chain.remove_sample
             assert chain.teacher_top_ids.shape == (0, TOP_K) and chain.teacher_extra_log_probs.shape[0] == 0
-    # the teacher scored only the trainable attempts, each call once by its prefix length; the rejected attempt's
-    # answered first chain stays counted as teacher work
+    # the teachers scored only the trainable attempts, each call once by its prefix length; the rejected attempt's
+    # answered first chain stays counted as teacher work, and the 503 is retried
     trained = [("1", 43, 200), ("1", 75, 200), ("1", 21, 200), ("1", 15, 200)]
-    assert sorted(answered) == sorted(trained + [("3", 43, 200), ("3", 75, 200), ("3", 21, 400)])
+    rejected = [("3", 43, 200), ("3", 75, 200), ("3", 21, 400)]
+    retried = [("6", 43, 503), ("6", 43, 200), ("6", 75, 200), ("6", 21, 200)]
+    scored = [entry[:3] for entry in answered[0] + answered[1]]
+    assert sorted(scored) == sorted(trained + rejected + retried)
+    # the retry sent the identical request to the same teacher
+    assert len({body for salt, length, *_, body in answered[0] if (salt, length) == ("6", 43)}) == 1
+    if replica:
+        # an even source on --rm-url, the odd ones on the replica, each with all its chains and tries; at one
+        # attempt per teacher both scored at once
+        assert {entry[0] for entry in answered[0]} == {"6"} and {entry[0] for entry in answered[1]} == {"1", "3"}
+        assert all(entry[3] for entry in answered[0] + answered[1])
 
-    # the rollout side: nine rows of six attempts in one step, a filler row evens out the two DP ranks; every row's
-    # teacher rows are its targets, and only attempt 1 has any
+    # the rollout side: eleven rows of seven attempts in one step, a filler row evens out the two DP ranks; every row's
+    # teacher rows are its targets, and only attempts 1 and 6 have any
     _on_rank(monkeypatch, rank=0, dp_size=2)
     trainer = object.__new__(FSDPTrainRayActor)
     trainer.args = args
@@ -198,8 +231,8 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
     rows, metadata = postprocess_rollout_data(args, output.samples, train_parallel_config=config)
     train_data = convert_samples_to_train_data(args, rows, metadata, None, None)
     shards = split_train_data_by_dp(args, train_data, config)
-    assert train_data["rollout_ids"] == [0, 1, 1, 1, 2, 3, 3, 4, 5] and "opd_filler" not in train_data
-    assert [shard["num_microbatches"] for shard in shards] == [[5], [5]]
+    assert train_data["rollout_ids"] == [0, 1, 1, 1, 2, 3, 3, 4, 5, 6, 6] and "opd_filler" not in train_data
+    assert [shard["num_microbatches"] for shard in shards] == [[6], [6]]
     targets = []
     for shard in shards:
         for index, tokens, length, mask, top_ids, filler in zip(
@@ -214,7 +247,7 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
             trained = np.asarray(tokens[len(tokens) - length :])[np.asarray(mask, bool)]
             assert np.asarray(top_ids).reshape(-1, TOP_K)[:, 0].tolist() == trained.tolist()
             if trained.size:
-                assert index == TRAINED and not filler
+                assert index in (TRAINED, RETRIED) and not filler
                 targets.extend(trained.tolist())
     assert sum(sum(shard["opd_filler"]) for shard in shards) == 1
-    assert sorted(targets) == sorted(token for *_, output in CALLS for token in output)
+    assert sorted(targets) == sorted(token for *_, output in CALLS + CALLS[:3] for token in output)
