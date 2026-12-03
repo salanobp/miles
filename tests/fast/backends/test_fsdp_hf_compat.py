@@ -556,6 +556,21 @@ def test_state_passing_hands_attention_conv_and_scan_their_own_boundaries(monkey
     assert [rope.tolist() for rope in seen["rope"]] == [[positions] * 3]
 
 
+@pytest.mark.parametrize("endpiece", [0, 1])
+def test_state_passing_at_two_full_production_segments(endpiece):
+    segment = 16384
+    # MBS=1, with padding to a multiple of 128 as in get_batch.
+    length = 2 * segment + endpiece
+    pad = (-length) % 128
+    inputs = _adapter("qwen3_5_text").packing_kwargs(**_packed_boundaries(length, pad=pad), segment_length=segment)
+    sizes = [segment, segment] + ([1, pad] if endpiece else [])
+    edges = [0, segment, 2 * segment] + ([length, length + pad] if endpiece else [])
+    assert inputs["cu_seq_lens_q"].tolist() == inputs["cu_seq_lens_k"].tolist() == edges
+    assert inputs["gdn_cu_seq_lens"].tolist() == [0, length] + ([length + pad] if pad else [])
+    assert inputs["position_ids"][0].tolist() == [position for size in sizes for position in range(size)]
+    assert inputs["seq_idx"][0].tolist() == [i for i, size in enumerate(sizes) for _ in range(size)]
+
+
 def test_qwen3_5_vision_tower_never_sees_language_model_packing_kwargs(monkeypatch):
     """HF hands the language model's kwargs to the vision tower. Its flash attention overrides the
     boundary kwargs with its own, but the rest (`seq_idx`) still arrives unless the guard drops it."""
