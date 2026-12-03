@@ -649,15 +649,17 @@ def micro_batch_kpis(processes, finished, updates, done, complete, lossy, lo, hi
     """AP-6 fill of the executed micro-batches per update and DP rank (Orchestrator 23:31, Planner 23:32 and 23:40):
     context tokens of the consumed chains / (131072 x executed micro-batches), summed quotient-correctly over the
     window, with the chains per local update, the micro-batches repacking could save at most (above ceil(tokens /
-    131072), per rank and so a loose bound: DP ranks run equally many micro-batches) and the rank's actor_train seconds
+    131072), per rank and so a loose bound for unchanged chain-to-rank assignment only: DP ranks run equally many
+    micro-batches, and moving chains across ranks may save more) and the rank's actor_train seconds
     (inside the train phase of its closing line, so a confirmed empty rank counts too; one rank-update without them
-    leaves the totals unknown beside the known part). The observer gets the whole local shard: a row is one executed
-    micro-batch (a locally all-masked chain too) only with micro_batch_size 1 without dynamic batch size and a shard
-    of exactly global_batch_size / DP rows (get_data_iterator leaves a remainder unconsumed), and the technical DP
-    filler rows belong in the denominator only (PLAN.md, Füllquote im ersten Lauf). Neither is bound in the events
-    yet, so the window fill stays open with its reasons (rows above the cap and unequal row counts across the ranks
-    of an update add to them) and the raw estimate (every row a micro-batch and a chain) stands apart with its
-    absolute counts and the actor_train seconds. Counted are the rollouts with complete rows whose single update
+    leaves the totals unknown beside the known part). In the sparse OPD's precomputed schedule (torch_native with
+    sparse_reverse_kl) a rank's shard holds exactly its scheduled micro-batches, so with micro_batch_size 1 and no
+    dynamic batch size a row is one executed micro-batch. The technical DP filler rows (sample_index -1, no targets,
+    2 tokens; Coder 00:53) count in the denominator only and apart (PLAN.md, Füllquote im ersten Lauf), real chains
+    without targets (discarded attempts kept in the batch, Orchestrator 00:54) in both and apart. That configuration
+    is not in the events, so the window fill stays open with it as reason (rows above the cap and unequal row counts
+    across the ranks of an update add to it) and the raw estimate under it stands apart with its absolute counts and
+    the actor_train seconds. Counted are the rollouts with complete rows whose single update
     completed in the window and was their only planned step (train/step == rollout/step, as miles logs rollout x
     steps + step; rollout 0 cannot show it, and with wandb_always_use_train_step rollout/step is no rollout id); a
     globally skipped zero step logs no update and stays out."""
@@ -671,13 +673,20 @@ def micro_batch_kpis(processes, finished, updates, done, complete, lossy, lo, hi
     per, closed = {}, {}
     for proc in processes:
         for e in (e for e in proc["train_tokens"] if e["rollout_id"] in single):
-            per.setdefault((e["rollout_id"], e["rank"]), []).append(e["total_length"])
+            row = per.setdefault((e["rollout_id"], e["rank"]), {"lengths": [], "fillers": 0, "untargeted": []})
+            # a filler row is told by its sample_index before anything else (Coder 00:53)
+            if e["sample_index"] == -1:
+                row["fillers"] += 1
+            else:
+                row["lengths"].append(e["total_length"])
+                row["untargeted"] += [] if e["targets"] else [e["total_length"]]
         # the closing line dates the rank's train phase, a confirmed empty rank's too
         for e in (e for e in proc["train_tokens_done"] if e["rollout_id"] in single):
             closed[(e["rollout_id"], e["rank"])] = {"rows": e["rows"], "ts": e["ts"], "file": proc["file"]}
     table = []
     for (rollout, rank), close in sorted(closed.items()):
-        lengths = per.get((rollout, rank), [])
+        row = per.get((rollout, rank), {"lengths": [], "fillers": 0, "untargeted": []})
+        lengths, slots = row["lengths"], len(row["lengths"]) + row["fillers"]
         phases = finished[close["file"]]
         train = next(((a, b) for n, a, b in phases if n == "train" and a <= close["ts"] <= b), None)
         inner = [(a, b) for n, a, b in phases if n == "actor_train" and train and train[0] <= a and b <= train[1]]
@@ -686,8 +695,9 @@ def micro_batch_kpis(processes, finished, updates, done, complete, lossy, lo, hi
                 "rollout": rollout,
                 "rank": rank,
                 "chains": len(lengths),
+                "filler_slots": row["fillers"],
                 "context_tokens": sum(lengths),
-                "fill": sum(lengths) / (MICRO_BATCH_TOKENS * len(lengths)) if lengths else None,
+                "fill": sum(lengths) / (MICRO_BATCH_TOKENS * slots) if slots else None,
                 # rank-seconds of the whole update and its overlap with the window; no inner phase is unknown, not 0
                 "actor_train_seconds": sum(b - a for a, b in inner) if inner else None,
                 "actor_train_seconds_in_window": (
@@ -699,18 +709,23 @@ def micro_batch_kpis(processes, finished, updates, done, complete, lossy, lo, hi
     for row in table:
         ranks.setdefault(row["rank"], [0, 0])
         ranks[row["rank"]][0] += row["context_tokens"]
-        ranks[row["rank"]][1] += row["chains"]
+        ranks[row["rank"]][1] += row["chains"] + row["filler_slots"]
     tokens = sum(row["context_tokens"] for row in table)
-    micro = sum(row["chains"] for row in table)
-    saved = sum(row["chains"] - math.ceil(row["context_tokens"] / MICRO_BATCH_TOKENS) for row in table)
-    over = sum(n > MICRO_BATCH_TOKENS for lengths in per.values() for n in lengths)
+    chains = sum(row["chains"] for row in table)
+    fillers = sum(row["filler_slots"] for row in table)
+    micro = chains + fillers
+    saved = sum(
+        row["chains"] + row["filler_slots"] - math.ceil(row["context_tokens"] / MICRO_BATCH_TOKENS) for row in table
+    )
+    over = sum(n > MICRO_BATCH_TOKENS for row in per.values() for n in row["lengths"])
+    untargeted = [n for row in per.values() for n in row["untargeted"]]
     rows = {}
     for (rollout, _), close in closed.items():
         rows.setdefault(rollout, set()).add(close["rows"])
     unequal = sorted(r for r, counts in rows.items() if len(counts) > 1)
     reasons = [
-        "DP-Füllzeilen nicht gebunden",
-        "Verbrauch aller Zeilen nicht belegt (Shard = global_batch_size / DP und MBS 1 nicht in den Ereignissen)",
+        "Zeile = Mikrobatch nur mit MBS 1 ohne dynamische Batchgröße im geplanten Pfad von sparse_reverse_kl; "
+        "nicht in den Ereignissen, die ANALYSE prüft die Startzeile"
     ]
     reasons += [f"{over} / {micro} Zeilen über der Kappe"] if over else []
     reasons += [f"ungleiche Zeilenzahlen der Ränge in Updates {unequal}"] if unequal else []
@@ -724,18 +739,24 @@ def micro_batch_kpis(processes, finished, updates, done, complete, lossy, lo, hi
     whole = len(timed) == len(table)
     return {
         "fill": f"OFFEN ({'; '.join(reasons)})",
-        "technical_filler_slots": None,
+        "technical_filler_slots": fillers,
         "raw_estimate": {
-            "assumption": "jede train_tokens-Zeile eine ausgeführte Mikrobatch und eine echte Kette; rollout/step = "
-            "Rollout-ID (wandb_always_use_train_step aus)",
+            "assumption": "jede train_tokens-Zeile eine ausgeführte Mikrobatch (MBS 1 ohne dynamische Batchgröße im "
+            "geplanten Pfad von sparse_reverse_kl), Füllzeile = sample_index -1; rollout/step = Rollout-ID "
+            "(wandb_always_use_train_step aus)",
             "context_tokens": tokens,
             "rank_micro_batches": micro,
+            "technical_filler_slots": f"{fillers} / {micro}",
+            "chains_without_targets": f"{len(untargeted)} / {chains}",
+            "context_tokens_of_chains_without_targets": sum(untargeted),
             "fill": tokens / (MICRO_BATCH_TOKENS * micro) if micro else None,
             "fill_per_rank": {
                 rank: n / (MICRO_BATCH_TOKENS * m) if m else None for rank, (n, m) in sorted(ranks.items())
             },
             "fill_per_rank_and_update": ka.dist([row["fill"] for row in table if row["fill"] is not None]),
-            "fill_per_micro_batch": ka.dist([n / MICRO_BATCH_TOKENS for lengths in per.values() for n in lengths]),
+            "fill_per_micro_batch": ka.dist(
+                [n / MICRO_BATCH_TOKENS for row in per.values() for n in row["lengths"]] + [0.0] * fillers
+            ),
             "chains_per_rank_and_update": ka.dist([row["chains"] for row in table]),
             "rank_updates_with_one_chain": f"{sum(row['chains'] == 1 for row in table)} / {len(table)}",
             # the bound needs every chain within the cap
@@ -941,14 +962,17 @@ def rejection_kpis(calls, rejections, settled, lo, hi):
     return out
 
 
-def horizon_kpis(processes, calls, rejections, requests, done, complete, lossy, segment, lo, hi, ka):
+def horizon_kpis(processes, calls, rejections, packs, requests, done, complete, lossy, segment, lo, hi, ka):
     """Observed horizons per family: real calls by the segment count of their active prefix, trained target tokens
     by prediction segment (target p sees p tokens, its predictor is p - 1, segment (p - 1) // S; p absolute in the
     trained chain, prompt and tool results included), dated at their rollout's update completion, and the full chain
     lengths. Several chains of one attempt (a broken prefix) are counted, never added up into one length. The family
-    map keeps every teacher line; scored calls leave out attempts a teacher rejection dropped. 'lossy' (dropped
-    trainer lines or no metrics rank) makes the primary count and the dating of rollouts by their last step unknown."""
+    map keeps every teacher line; scored calls leave out attempts a teacher rejection dropped. A source discarded
+    before the teacher has no teacher line and is named by its pack line (REVIEW-21); the exactness check for
+    rejected attempts still needs a teacher line. 'lossy' (dropped trainer lines or no metrics rank) makes the
+    primary count and the dating of rollouts by their last step unknown."""
     family = {c["sample_index"]: c["family"] for c in [*calls, *rejections] if c.get("family")}
+    named = {**{p["sample_index"]: p["family"] for p in packs if p.get("family")}, **family}
     dropped = {r["sample_index"] for r in rejections}
     out = {"S": segment}
 
@@ -976,8 +1000,9 @@ def horizon_kpis(processes, calls, rejections, requests, done, complete, lossy, 
     observed = [e for p in processes for e in p["train_tokens"] if lo <= done.get(e["rollout_id"], hi) < hi]
     # only rollouts with complete consumer rows; the others are listed, never counted partly
     consumed = [e for e in observed if e["rollout_id"] in complete]
-    for event in consumed:
-        counts = trained.setdefault(family.get(event["sample_index"], "?"), {})
+    # a DP filler row (sample_index -1) belongs to no attempt and has no targets
+    for event in (e for e in consumed if e["sample_index"] != -1):
+        counts = trained.setdefault(named.get(event["sample_index"], "?"), {})
         for start, stop in event["targets"]:
             for k in range((start - 1) // segment, (stop - 2) // segment + 1):
                 n = min(stop, (k + 1) * segment + 1) - max(start, k * segment + 1)
@@ -1025,7 +1050,7 @@ def horizon_kpis(processes, calls, rejections, requests, done, complete, lossy, 
     provided, chains = {}, {}
     for s in kept:
         provided[s["rollout_id"]] = provided.get(s["rollout_id"], 0) + s["target_tokens"]
-        attempts = chains.setdefault(family.get(s["sample_index"], "?"), {})
+        attempts = chains.setdefault(named.get(s["sample_index"], "?"), {})
         attempts.setdefault(s["sample_index"], []).append(s["tokens"])
     out.update(
         {
@@ -1189,11 +1214,13 @@ def bottlenecks(result):
         )
         flags.append(
             f"Mikrobatch-Füllquote {micro['fill']}; Rohschätzung {fmt(raw['fill'], '.3f')} = {raw['context_tokens']} "
-            f"Kontexttokens / (131072 × {raw['rank_micro_batches']} Rang-Mikrobatches) über "
+            f"Kontexttokens / (131072 × {raw['rank_micro_batches']} Rang-Mikrobatches, davon "
+            f"{micro['technical_filler_slots']} Füllplätze; Ketten ohne Ziele {raw['chains_without_targets']}) über "
             f"{micro['updates_counted']} Updates im Fenster, actor_train {seconds}; Ketten je Rang und Update "
             f"Median {raw['chains_per_rank_and_update']['median']}, eine Kette {raw['rank_updates_with_one_chain']}; "
             f"durch Umpacken höchstens {raw['micro_batches_saved_by_repacking_at_most']} Rang-Mikrobatches "
-            "einsparbar (Summe der Schranken je Rang und Update, locker)"
+            "einsparbar (Summe der Schranken je Rang und Update, locker, nur bei unveränderter Zuordnung der Ketten "
+            "zu den DP-Rängen; rangübergreifendes Umpacken kann mehr sparen)"
         )
     else:
         flags.append(f"Mikrobatch-Füllquote {micro}")
@@ -1646,6 +1673,7 @@ def main():
             processes,
             calls,
             rejections,
+            packs,
             requests,
             done,
             rollout_tokens,
