@@ -244,7 +244,10 @@ async def _read_attempt(record: dict) -> tuple[str | None, str | None, list, dic
     calls = list(recorded_calls(path))
     chains, counts = pack((index, prompt, output) for index, _, prompt, output in calls)
     end_state, damaged = result["status"], damage(calls, record, result)
-    if end_state == "infrastructure_error" and damaged is None and _context_filled(path, calls, record, result):
+    if "verify_timeout" in record and damaged is None:
+        # the executor confirmed the worker's cleanup after its final verification gave no verdict in time
+        end_state = "verifier_error"
+    elif end_state == "infrastructure_error" and damaged is None and _context_filled(path, calls, record, result):
         end_state = "truncated"
     return end_state, damaged, chains, counts
 

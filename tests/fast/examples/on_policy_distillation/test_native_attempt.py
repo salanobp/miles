@@ -280,11 +280,12 @@ def _context_filled_attempt(root: Path, message: str, error: str = HTTP_400) -> 
     return _finish(path, "infrastructure_error", output_tokens=156, **fields)
 
 
-def _generated(monkeypatch, path: Path) -> list[Sample]:
-    """The samples ``native_attempt.generate`` makes of the finished attempt at ``path``."""
+def _generated(monkeypatch, path: Path, **fields) -> list[Sample]:
+    """The samples ``native_attempt.generate`` makes of the finished attempt at ``path``, its done record with
+    ``fields``."""
 
     async def run_attempt(state, sample):
-        return _done(path)
+        return {**_done(path), **fields}
 
     monkeypatch.setattr(native_attempt, "run_attempt", run_attempt)
     sample = Sample(index=3, metadata={"family": "r2e_gym", "task_id": "t"})
@@ -340,6 +341,75 @@ def test_an_attempt_ended_by_another_error_than_a_filled_context_trains_nothing(
     assert end_state == "infrastructure_error" and damaged is None
     [row] = _generated(monkeypatch, path)
     assert (row.loss_mask, row.metadata["opd_calls"], row.metadata["end_state"]) == ([0], [], "infrastructure_error")
+
+
+# a worker's timing.jsonl as common.PhaseTiming writes it: the readiness check's verification under image_preflight,
+# then the final one under adapter_run, with phases of its own inside
+TIMING = [
+    {"timing_version": 1, "clock": "time.monotonic", "monotonic": 100.0},
+    {"begin": 0, "phase": "image_preflight", "parent": None, "t": 100.0},
+    {"begin": 1, "phase": "verify", "parent": 0, "t": 100.0},
+    {"end": 1, "t": 800.0, "ok": True},
+    {"end": 0, "t": 800.0, "ok": True},
+    {"begin": 2, "phase": "adapter_run", "parent": None, "t": 800.0},
+    {"begin": 3, "phase": "tool_exec", "parent": 2, "t": 800.0},
+    {"end": 3, "t": 900.0, "ok": True},
+    {"begin": 4, "phase": "verify", "parent": 2, "t": 1000.0},
+    {"begin": 5, "phase": "instance_start", "parent": 4, "t": 1001.0},
+    {"end": 5, "t": 1002.0, "ok": True},
+]
+
+
+@pytest.mark.parametrize("end", [None, 1600.0, 1600.5], ids=["still_running", "ended_at_the_deadline", "ended_after"])
+def test_the_pool_ends_only_the_final_verification_after_600_seconds_on_its_workers_clock(tmp_path, end):
+    """The pool's poll finds the verification due; before stopping the worker it looks again, as the verification may
+    have ended meanwhile, and the end's time on the worker's clock decides whether its verdict counts."""
+    work = SimpleNamespace(path=tmp_path, dispatch=tmp_path / "dispatch", timing=0, inside=set(), verify=None)
+    with (tmp_path / "timing.jsonl").open("w", buffering=1) as handle:
+        handle.writelines(json.dumps(line) + "\n" for line in TIMING[:5])
+        # the readiness check's verification ran 700 s
+        assert not native_pool.verify_due(work, 800.0)
+        handle.writelines(json.dumps(line) + "\n" for line in TIMING[5:])
+        # a line the worker is still writing
+        handle.write('{"end":4,')
+        assert not native_pool.verify_due(work, 1599.9) and native_pool.verify_due(work, 1600.0)
+        if end is not None:
+            handle.write(f'"t":{end},"ok":false,"error":"SystemExit"}}\n')
+
+    due = native_pool.verify_due(work, 1600.2)
+    assert due == (end is None)
+    reason = "verify_timeout" if due else None
+    assert native_pool.verify_expired(work, reason) == (end != 1600.0)
+    # a stop for another reason, or the worker's process limit, keeps its own end
+    assert not native_pool.verify_expired(work, "pool_stop")
+    work.dispatch.mkdir()
+    (work.dispatch / "process_limit.json").write_text("{}")
+    assert not native_pool.verify_expired(work, reason)
+
+
+@pytest.mark.parametrize("expired", [True, False], ids=["verification_ran_out", "pool_stopped"])
+def test_an_attempt_whose_verification_ran_out_trains_its_calls_as_a_verifier_error(tmp_path, monkeypatch, expired):
+    """The pool stopped the worker during its final verification, which left the recovered result of a worker abort;
+    without the pool's verify_timeout the abort trains nothing."""
+    o0, o1, _ = OUTPUTS
+    _record(tmp_path, 0, SYSTEM, o0)
+    _record(tmp_path, 1, SYSTEM + o0 + TOOL_1, o1)
+    _finish(tmp_path, "infrastructure_error", output_tokens=156, error="Worker exited before terminal result")
+    timeout = {"verify_began": 1000.0, "verify_ended": 1601.0, "stopped": 1600.2, "cleaned": 1603.0}
+    fields = {"stop_reason": "verify_timeout", "verify_timeout": timeout} if expired else {"stop_reason": "pool_stop"}
+    end_state, damaged, chains, _ = asyncio.run(native_attempt._read_attempt({**_done(tmp_path), **fields}))
+
+    assert end_state == ("verifier_error" if expired else "infrastructure_error") and damaged is None
+    assert chains == [(SYSTEM + o0 + TOOL_1 + o1, [[0, 40, 150], [1, 180, 226]])]
+    rows = _generated(monkeypatch, tmp_path, **fields)
+    if expired:
+        [chain] = rows
+        assert chain.metadata["opd_calls"] == [[0, 40, 150], [1, 180, 226]]
+        assert chain.metadata["end_state"] == "verifier_error" and chain.loss_mask == [1] * 110 + [0] * 30 + [1] * 46
+    else:
+        [row] = rows
+        assert (row.loss_mask, row.metadata["opd_calls"]) == ([0], [])
+        assert row.metadata["end_state"] == "infrastructure_error"
 
 
 @pytest.mark.parametrize(

@@ -16,7 +16,8 @@ Its workers start as the pipeline's own bounded steps (``ResourcePool``, 2 CPUs 
 - ``done/<name>.json``: written after the work's native cleanup; an attempt's names its ``attempt_path`` with a
   ``result.json`` (one is recovered as timeout or infrastructure_error when the worker left none) and its ``calls``
   (``attempt_outcome``), or none when the attempt never ran. A worker whose cleanup is not confirmed keeps its slot
-  taken for good, as the native campaign quarantines it, and its done record says ``quarantined``.
+  taken for good, as the native campaign quarantines it, and its done record says ``quarantined``. An attempt whose
+  final verification gave no verdict within ``VERIFY_SECONDS`` says ``verify_timeout``.
 - ``pools/<job>.json``: this pool, rewritten every 10 s while it runs and removed when it ends.
 
 ``<run>/pool-stop`` or SIGTERM stops every running worker, cleans it up and ends the executor.
@@ -37,6 +38,8 @@ from types import SimpleNamespace
 
 HEARTBEAT_SECONDS = 10
 STALE_SECONDS = 60
+# an attempt's final verification runs at most this long on its worker's clock, then the pool stops the worker
+VERIFY_SECONDS = 600
 
 
 def code_digest(root: Path) -> str:
@@ -71,6 +74,47 @@ def attempt_outcome(path: Path, response_usage, retry_responses) -> dict:
     except Exception as error:
         outcome["evidence_error"] = f"{type(error).__name__}: {error}"
     return outcome
+
+
+def read_verify(work: SimpleNamespace) -> list | None:
+    """The attempt's final verification as ``[span, begin, end]`` on its worker's ``time.monotonic``, the end None
+    while it runs: the last ``verify`` span inside ``adapter_run`` of the worker's ``timing.jsonl``
+    (``common.PhaseTiming``), not the readiness check's under ``image_preflight``. Reads on from ``work.timing``, the
+    offset after the last complete line read."""
+    try:
+        with open(work.path / "timing.jsonl", "rb") as handle:
+            handle.seek(work.timing)
+            lines = handle.read()
+    except FileNotFoundError:
+        return work.verify
+    lines = lines[: lines.rfind(b"\n") + 1]
+    work.timing += len(lines)
+    for line in lines.splitlines():
+        span = json.loads(line)
+        if "phase" in span and (span["phase"] == "adapter_run" or span["parent"] in work.inside):
+            work.inside.add(span["begin"])
+            if span["phase"] == "verify":
+                work.verify = [span["begin"], span["t"], None]
+        elif work.verify is not None and span.get("end") == work.verify[0]:
+            work.verify[2] = span["t"]
+    return work.verify
+
+
+def verify_due(work: SimpleNamespace, now: float) -> bool:
+    """The attempt's final verification still runs at ``now`` (the worker's host's ``time.monotonic``) and began
+    ``VERIFY_SECONDS`` or longer before."""
+    verify = read_verify(work)
+    return verify is not None and verify[2] is None and now >= verify[1] + VERIFY_SECONDS
+
+
+def verify_expired(work: SimpleNamespace, reason: str | None) -> bool:
+    """After the worker's exit: its final verification gave no verdict within ``VERIFY_SECONDS``, ending only later,
+    or never once the pool stopped the worker for it. An end until the deadline inclusive keeps its verdict; another
+    stop reason or the worker's process limit keeps its own end state."""
+    verify = read_verify(work)
+    if verify is None or reason not in (None, "verify_timeout") or (work.dispatch / "process_limit.json").exists():
+        return False
+    return verify[2] > verify[1] + VERIFY_SECONDS if verify[2] is not None else reason == "verify_timeout"
 
 
 def write_json(path: Path, value):
@@ -169,6 +213,7 @@ def main():
             server = runner._load_server(family.root, family.config, f"state/student-{ticket['student']}.json")
             spec.update(rollout_index=index, server=server, evidence=None)
             work.limit = family.timeout
+            work.timing, work.inside, work.verify = 0, set(), None
         work.worker = runner._launch_worker(
             pool, family.root, spec, work.dispatch, python=family.python, adapter=family.adapter
         )
@@ -178,8 +223,12 @@ def main():
 
     def finish(work: SimpleNamespace, reason: str | None) -> dict:
         """Stops the worker for ``reason``, cleans it up natively and returns its done record's outcome."""
+        if reason == "verify_timeout" and not verify_due(work, time.monotonic()):
+            # the verification ended since the pool's poll: the worker ends by itself, the end decides the verdict
+            reason = work.reason = None
         worker, timed_out = work.worker, reason == "timeout"
         killed = reason is not None and worker.poll() is None
+        stopped = time.monotonic()
         if killed and timed_out and work.kind == "prepare":
             # as shared_campaign's poll_preparation: the timeout receipt is a file in the evidence directory
             work.evidence.mkdir(parents=True, exist_ok=True)
@@ -215,7 +264,13 @@ def main():
             work.family.adapter, work.path, worker, ticket["task_id"], ticket["sample_index"],
             work.dispatch / "process_limit.json", timed_out,
         )
-        return attempt_outcome(work.path, response_usage, retry_responses)
+        cleaned = time.monotonic()
+        outcome = attempt_outcome(work.path, response_usage, retry_responses)
+        if verify_expired(work, reason):
+            # on the host's time.monotonic, as the worker's timing.jsonl
+            outcome["verify_timeout"] = {"verify_began": work.verify[1], "verify_ended": work.verify[2],
+                                         "stopped": stopped if killed else None, "cleaned": cleaned}
+        return outcome
 
     def publish(name: str, ticket: dict, outcome: dict):
         write_json(native / "done" / f"{name}.json", {**ticket, "name": name, "job": job, "host": host, **outcome})
@@ -257,6 +312,8 @@ def main():
                             reason = "caller_gone"
                         elif stop.exists() and stop.read_text().strip() == work.ticket["caller"]:
                             reason = "stopped"
+                        elif verify_due(work, now):
+                            reason = "verify_timeout"
                     if reason is not None or work.worker.process.poll() is not None:
                         work.reason = reason
                         work.future = cleaner.submit(finish, work, reason)
