@@ -444,6 +444,8 @@ def teacher_kpis(calls, by_id, checked, lo, hi, ka):
         "calls_done_in_window": len(done),
         "megabytes_per_wall_second": sum(c["response_bytes"] for c in done) / 1e6 / (hi - lo),
         "positions_per_wall_second": sum(work(c) for c in done) / (hi - lo),
+        # REVIEW-51 P2: physical rows include the cut gap between pair members (cut_positions, inkr2); useful = physical - gap
+        "pair_gap_positions": sum(c.get("cut_positions", 0) for c in done),
         "share_of_wall_time_with_open_call": union(clipped(overlapping, lo, hi)) / (hi - lo),
         "calls_in_flight": sampled(overlapping, lo, hi, ka),
         "positions": ka.dist([work(c) for c in done]),
@@ -994,6 +996,10 @@ def rejection_kpis(calls, rejections, settled, lo, hi):
             f"{sum(work(c) for c in answers if c['sample_index'] in dropped)} / "
             f"{sum(work(c) for c in answers)}"
         )
+        row["pair_gap_positions_of_dropped_attempts"] = (
+            f"{sum(c.get('cut_positions', 0) for c in answers if c['sample_index'] in dropped)} / "
+            f"{sum(c.get('cut_positions', 0) for c in answers)}"
+        )
     return out
 
 
@@ -1424,7 +1430,8 @@ def bottlenecks(result):
     if teacher.get("status") == "INSTRUMENTED":
         flags.append(
             f"Lehrer: {teacher['calls_done_in_window']} Aufrufe, {teacher['megabytes_per_wall_second']:.1f} MB/s und "
-            f"{teacher['positions_per_wall_second']:.0f} Zielpositionen/s Wanduhr, mindestens ein Aufruf offen in "
+            f"{teacher['positions_per_wall_second']:.0f} berechnete Zeilen/s Wanduhr (physisch, davon Paarlücken "
+            f"{teacher['pair_gap_positions']} im Fenster), mindestens ein Aufruf offen in "
             f"{teacher['share_of_wall_time_with_open_call']:.0%} der Zeit"
         )
         sums, handoff = teacher["call_seconds_total"], result["rollout_to_trainer_handoff_seconds"]
