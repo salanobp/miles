@@ -9,7 +9,7 @@ The rows land on the sample in loss-mask order and the reward is 0: the trainer 
 answered request logs one ``opd_teacher_call {json}`` line. A request the teacher answers with a 4xx, such as one
 longer than its context, logs one ``opd_teacher_rejection {json}`` line and fails its whole attempt, whose chains then
 stay in the batch as short rows without targets (``drop_targets``); a 5xx, a timeout or a lost connection is retried
-and, once the tries are spent, fails the rollout.
+and, once the tries are spent, fails the rollout, as does an answer or a chain that breaks the rows' contract.
 """
 
 import asyncio
@@ -53,13 +53,21 @@ def _teacher_slots(concurrency: int) -> asyncio.Semaphore:
 async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: Any) -> float | list[float]:
     # the samples one generate call returns arrive together: the chains of one attempt
     chains = sample if isinstance(sample, list) else [sample]
-    async with _teacher_slots(args.opd_teacher_concurrency):
-        for chain in chains:
-            if not await _score_chain(args, chain):
-                # a teacher 4xx is a technical failure of the whole attempt: none of its chains trains
-                for chain in chains:
-                    drop_targets(chain)
-                break
+    try:
+        async with _teacher_slots(args.opd_teacher_concurrency):
+            for chain in chains:
+                if not await _score_chain(args, chain):
+                    # a teacher 4xx is a technical failure of the whole attempt: none of its chains trains
+                    for chain in chains:
+                        drop_targets(chain)
+                    break
+    except NonRetryableError:
+        raise
+    except Exception as error:
+        # a broken contract breaks every later attempt the same way: the rollout loop ends the run only on a
+        # NonRetryableError, and draws replacements on any other error
+        attempt = chains[0].lineage.source_sample_index
+        raise NonRetryableError(f"attempt {attempt}: {type(error).__name__}: {error}") from error
     return [0.0] * len(chains) if isinstance(sample, list) else 0.0
 
 

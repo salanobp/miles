@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from examples.on_policy_distillation import native_attempt, native_pool
+from miles.rollout.base_types import GenerateFnInput
 from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample
 
@@ -226,3 +227,13 @@ def test_a_ticket_no_executor_can_take_ends_the_run_while_a_live_pool_keeps_it_w
     else:
         with pytest.raises(NonRetryableError, match="No native executor could take"):
             asyncio.run(attempt)
+
+
+def test_an_error_outside_the_attempts_records_ends_the_run(tmp_path, monkeypatch):
+    """The executors' directory is gone: the ticket cannot be written, which every later attempt meets as well."""
+    monkeypatch.setattr(native_attempt, "_students", [0])
+    state = SimpleNamespace(args=SimpleNamespace(opd_native_dir=str(tmp_path / "gone"), opd_native_students=1))
+    sample = Sample(index=3, metadata={"family": "r2e_gym", "task_id": "t"})
+    generate_input = GenerateFnInput(state=state, sample=sample, sampling_params={}, evaluation=False)
+    with pytest.raises(NonRetryableError, match="Native attempt 3: FileNotFoundError"):
+        asyncio.run(native_attempt.generate(generate_input))

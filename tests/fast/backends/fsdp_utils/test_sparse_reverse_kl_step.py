@@ -687,5 +687,6 @@ def test_a_5xx_left_after_every_try_fails_the_rollout(monkeypatch):
 
 def test_a_teacher_row_with_a_nan_never_reaches_the_trainer():
     chains, teacher_by_position = _attempt()
-    with pytest.raises(ValueError, match="probability mass"):
+    # the broken answer ends the run instead of costing its attempt a replacement
+    with pytest.raises(NonRetryableError, match="probability mass"):
         _score(chains, teacher_by_position, nan_end=8)

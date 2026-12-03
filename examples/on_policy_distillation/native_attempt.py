@@ -232,6 +232,17 @@ async def _read_attempt(record: dict) -> tuple[str | None, str | None, list, dic
 
 
 async def generate(input: GenerateFnInput) -> GenerateFnOutput:
+    try:
+        return await _generate(input)
+    except NonRetryableError:
+        raise
+    except Exception as error:
+        # an error outside the attempt's own records fails every later attempt the same way: the rollout loop ends the
+        # run only on a NonRetryableError, and draws replacements on any other error
+        raise NonRetryableError(f"Native attempt {input.sample.index}: {type(error).__name__}: {error}") from error
+
+
+async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
     sample = input.sample
     record = await run_attempt(input.state, sample)
     end_state, damaged, (chains, counts) = None, None, pack([])
