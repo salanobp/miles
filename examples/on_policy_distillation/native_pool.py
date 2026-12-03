@@ -6,7 +6,8 @@ runs it with a family root's interpreter, ``<root>/.venv-runner/bin/python nativ
 Its workers start as the pipeline's own bounded steps (``ResourcePool``, 1 core / 8 GiB each) in this job. Files in
 ``<run>/native/``:
 
-- ``tickets/<name>.json``: work to do; a pool takes one by renaming it to ``running/<job>/``, so one pool owns it.
+- ``tickets/<name>.json``: work to do; a pool takes one by renaming it to ``running/<job>/``, so one pool owns it,
+  and names an attempt's ``attempt_path`` in it before its worker starts.
   ``<sample_index>.json`` from miles is one attempt ``{family, task_id, sample_index, caller, student}``;
   ``prepare-<n>.json`` prepares a Smith task's image and template ``{kind: "prepare", family, task_id}`` or the R2E
   readiness of some tasks ``{kind: "readiness", family, task_ids}``.
@@ -284,6 +285,8 @@ def main():
             spec.update(rollout_index=index, server=server, evidence=None)
             work.limit = family.timeout
             work.timing, work.inside, work.verify = 0, set(), None
+            # miles follows the attempt's records from here (native_attempt.py, --opd-teacher-incremental)
+            runner._atomic_json(running / f"{name}.json", {**ticket, "attempt_path": str(work.path)})
         work.worker = runner._launch_worker(
             pool, family.root, spec, work.dispatch, python=family.python, adapter=family.adapter
         )

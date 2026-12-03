@@ -261,8 +261,8 @@ DP = 4
 o0, o1, o2 = OUTPUTS
 # each attempt's answered calls as (call index, generated IDs); attempt 10 times out after a prompt rewrite, so its
 # calls pack into two chains: five chains of four rollouts on four DP ranks. Attempts 0 to 3 ended in an infrastructure
-# error before their first call, so the second step holds no target on any rank; the third trains again, except on the
-# rank of attempt 23, which ended the same way
+# error before their first call, so the second step holds no target on any rank; in the third, attempt 23 ended the
+# same way, and its rank, without a target of its own, takes part in the update that trains the other three
 ATTEMPT_CALLS = {
     10: [(0, o0), (1, o1), (3, [STOP]), (4, o2)],
     11: [(0, o1)],
@@ -406,7 +406,7 @@ def test_an_attempts_chains_train_in_one_update_with_rows_without_targets_fillin
     in it."""
     paths = _native_attempts(tmp_path)
 
-    async def run_attempt(args, sample):
+    async def run_attempt(args, sample, scores):
         return _done(paths[sample.index])
 
     monkeypatch.setattr(native_attempt, "run_attempt", run_attempt, raising=False)
@@ -420,6 +420,7 @@ def test_an_attempts_chains_train_in_one_update_with_rows_without_targets_fillin
         allow_partial_train_step=False,
         multi_lora=False,
         rewards_normalization=False,
+        opd_teacher_incremental=False,
     )
     groups, tags = [], {}
     for index in [index for step in STEPS for index in step]:

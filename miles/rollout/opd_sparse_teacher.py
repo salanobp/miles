@@ -11,11 +11,15 @@ answered request logs one ``opd_teacher_call {json}`` line. A request the teache
 longer than its context, logs one ``opd_teacher_rejection {json}`` line and fails its whole attempt, whose chains then
 stay in the batch as short rows without targets (``drop_targets``); a 5xx, a timeout or a lost connection is retried
 and, once the tries are spent, fails the rollout, as does an answer or a chain that breaks the rows' contract.
+With ``--opd-teacher-incremental`` the generate function scores each answered call while its attempt runs
+(``SourceScores``), with the same requests, and this function takes those rows, scoring only the calls still missing.
 """
 
 import asyncio
 import base64
+import contextlib
 import functools
+import hashlib
 import json
 import logging
 import time
@@ -43,6 +47,9 @@ EMPTY_ROWS = (
 )
 # tries of a request that meets a 5xx, a timeout or a lost connection
 TEACHER_TRIES = 6
+# the rows of the calls scored while their attempt ran, by source index, until reward_func takes them: by call index
+# (digest of the scored IDs, start, rows or None for a 4xx)
+early_rows: dict[int, dict[int, tuple]] = {}
 
 
 class SparseTeacherConfig(BaseConfig):
@@ -69,13 +76,14 @@ async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: 
     # the samples one generate call returns arrive together: the chains of one attempt
     chains = sample if isinstance(sample, list) else [sample]
     try:
-        # one teacher scores all chains and tries of an attempt; a replica, if any, the odd source indices
-        replica = args.opd_teacher_replica_url
-        odd = chains[0].lineage.source_sample_index % 2
-        url = replica if replica and odd else _teacher_url_for_sample(args, chains[0])
-        async with _teacher_slots(url, args.opd_teacher_concurrency):
+        # taken before the first await, so that no cancellation leaves them behind
+        early = early_rows.pop(chains[0].lineage.source_sample_index, None)
+        url = teacher_url(args, chains[0], chains[0].lineage.source_sample_index)
+        # one slot for all calls of an attempt, so that each reuses the previous one's prefix; a call missing from the
+        # rows scored while the attempt ran takes its own slot
+        async with _teacher_slots(url, args.opd_teacher_concurrency) if early is None else contextlib.nullcontext():
             for chain in chains:
-                if not await _score_chain(args, chain, url):
+                if not await _score_chain(args, chain, url, early):
                     # a teacher 4xx is a technical failure of the whole attempt: none of its chains trains
                     for chain in chains:
                         drop_targets(chain)
@@ -93,6 +101,60 @@ async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: 
 reward_func.config_class = SparseTeacherConfig
 
 
+def teacher_url(args: Namespace, sample: Sample, source: int) -> str:
+    """The teacher of all calls and tries of source ``source``'s attempt: a replica, if any, scores the odd ones."""
+    replica = args.opd_teacher_replica_url
+    return replica if replica and source % 2 else _teacher_url_for_sample(args, sample)
+
+
+def _digest(tokens: list[int]) -> bytes:
+    return hashlib.sha256(np.asarray(tokens, np.int64).tobytes()).digest()
+
+
+class SourceScores:
+    """The teacher rows of one source's calls, scored while its attempt runs (``--opd-teacher-incremental`` of
+    ``examples/on_policy_distillation/native_attempt.py``) with the request, teacher and slots ``reward_func`` would
+    use: one call after another as they are answered, each holding a slot only while it is scored. A 4xx ends the
+    scoring; an error of ``_score_call`` fails the rollout once ``check`` or ``halt`` raises it."""
+
+    def __init__(self, args: Namespace, sample: Sample):
+        self.args, self.source, self.family = args, sample.index, sample.metadata.get("family")
+        self.url = teacher_url(args, sample, sample.index)
+        self.rows, self.task, self.sending, self.stopped = {}, None, False, False
+
+    def follow(self, calls) -> None:
+        """Scores each call an async iterator yields as ``(call_index, tokens, start)``, targets ``tokens[start:]``."""
+        self.task = asyncio.create_task(self._follow(calls))
+
+    async def _follow(self, calls):
+        async for call_index, tokens, start in calls:
+            digest = await asyncio.to_thread(_digest, tokens)
+            async with _teacher_slots(self.url, self.args.opd_teacher_concurrency):
+                self.sending = True
+                try:
+                    rows = await _score_call(self.args, self.url, self.source, self.family, call_index, tokens, start)
+                finally:
+                    self.sending = False
+            self.rows[call_index] = digest, start, rows
+            # halted during the request, which halt waits for, or rejected
+            if self.stopped or rows is None:
+                return
+
+    def check(self) -> None:
+        """Raises the error that ended the scoring, if any."""
+        if self.task is not None and self.task.done() and not self.task.cancelled():
+            self.task.result()
+
+    async def halt(self) -> None:
+        """Ends the scoring: a request under way finishes and keeps its rows, no other one is sent."""
+        self.stopped = True
+        if self.task is not None:
+            if not self.sending:
+                self.task.cancel()
+            await asyncio.wait([self.task])
+        self.check()
+
+
 def drop_targets(sample: Sample) -> None:
     """Keeps ``sample`` in the batch as a short row without targets or teacher rows: its attempt still counts toward
     the rollout's one update, and it trains nothing."""
@@ -102,17 +164,28 @@ def drop_targets(sample: Sample) -> None:
     sample.teacher_top_ids, sample.teacher_top_log_probs, sample.teacher_extra_log_probs = EMPTY_ROWS
 
 
-async def _score_chain(args: Namespace, sample: Sample, url: str) -> bool:
-    """Sets the sample's teacher rows in loss-mask order; False if the teacher rejects a call with a 4xx."""
+async def _score_chain(args: Namespace, sample: Sample, url: str, early: dict | None) -> bool:
+    """Sets the sample's teacher rows in loss-mask order, those of ``early`` where it has a call's; False if the
+    teacher rejects a call with a 4xx."""
+    attempt, family = sample.lineage.source_sample_index, sample.metadata.get("family")
     prompt_length = len(sample.tokens) - sample.response_length
     targets = [prompt_length + j for j, mask in enumerate(sample.loss_mask) if mask]
     calls = sample.metadata["opd_calls"]
     if [p for _, start, end in calls for p in range(start, end)] != targets:
-        raise ValueError(f"attempt {sample.lineage.source_sample_index}: its calls' tokens are not its loss-mask ones")
+        raise ValueError(f"attempt {attempt}: its calls' tokens are not its loss-mask ones")
 
     rows = [EMPTY_ROWS]
-    for call in calls:
-        if (call_rows := await _score_call(args, sample, url, *call)) is None:
+    for call_index, start, end in calls:
+        if early is None:
+            call_rows = await _score_call(args, url, attempt, family, call_index, sample.tokens[:end], start)
+        elif call_index in early:
+            digest, early_start, call_rows = early[call_index]
+            if (digest, early_start) != (await asyncio.to_thread(_digest, sample.tokens[:end]), start):
+                raise ValueError(f"attempt {attempt} call {call_index}: scored on other IDs than its chain's")
+        else:
+            async with _teacher_slots(url, args.opd_teacher_concurrency):
+                call_rows = await _score_call(args, url, attempt, family, call_index, sample.tokens[:end], start)
+        if call_rows is None:
             return False
         rows.append(call_rows)
     sample.teacher_top_ids, sample.teacher_top_log_probs, sample.teacher_extra_log_probs = (
@@ -122,12 +195,10 @@ async def _score_chain(args: Namespace, sample: Sample, url: str) -> bool:
 
 
 async def _score_call(
-    args: Namespace, sample: Sample, url: str, call_index: int, start: int, end: int
+    args: Namespace, url: str, attempt: int, family: str | None, call_index: int, tokens: list[int], start: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """The teacher rows of the targets ``tokens[start:end]``: Top-512 IDs and logprobs, special and tail logprobs;
-    None if the teacher rejects the call with a 4xx."""
-    attempt = sample.lineage.source_sample_index
-    tokens = sample.tokens[:end]
+    """The teacher rows of the targets ``tokens[start:]`` of call ``call_index`` of source ``attempt``: Top-512 IDs and
+    logprobs, special and tail logprobs; None if the teacher rejects the call with a 4xx."""
     payload = {
         "input_ids": tokens,
         "sampling_params": {"max_new_tokens": 0, "temperature": 1.0, "top_p": 1.0},
@@ -170,11 +241,11 @@ async def _score_call(
             json.dumps(
                 {
                     "sample_index": attempt,
-                    "family": sample.metadata.get("family"),
+                    "family": family,
                     "call_index": call_index,
                     "status": response.status,
                     "reason": response.reason,
-                    "tokens": end,
+                    "tokens": len(tokens),
                     "response_bytes": len(body),
                     "t_send": t_send,
                     "t_done": t_done,
@@ -187,7 +258,7 @@ async def _score_call(
     first, *labels = meta["input_token_logprobs"]
     if first[0] is not None or [label[1] for label in labels] != tokens[start:]:
         raise ValueError(f"attempt {attempt} call {call_index}: the teacher's target IDs differ from the sample's")
-    shape = [end - start, TOP_K]
+    shape = [len(tokens) - start, TOP_K]
     if meta["input_top_logprobs_shape"] != shape or meta["input_top_logprobs_null_prefix"] != 1:
         raise ValueError(f"attempt {attempt} call {call_index}: unexpected teacher Top-{TOP_K} alignment")
     top_ids = np.frombuffer(base64.b64decode(meta["input_top_logprobs_idx_flat_b64"]), "<i4").reshape(shape)
@@ -217,9 +288,9 @@ async def _score_call(
             {
                 "sample_index": attempt,
                 "call_index": call_index,
-                "family": sample.metadata.get("family"),
+                "family": family,
                 "prefix_tokens": start,
-                "positions": end - start,
+                "positions": len(tokens) - start,
                 "response_bytes": len(body),
                 "t_send": t_send,
                 "t_headers": t_headers,

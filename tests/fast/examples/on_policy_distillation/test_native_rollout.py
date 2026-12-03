@@ -2,13 +2,16 @@
 once, ``generate_and_rm`` runs each through ``native_attempt.generate`` against a stand-in executor, which publishes
 the done records of recorded attempts through the native accounting, and scores the trainable ones with
 ``opd_sparse_teacher.reward_func`` against a stand-in teacher, or two replicas of it; the rollout's prefilters keep
-every attempt, trained or not, and the rollout side converts and splits the batch for two DP ranks.
+every attempt, trained or not, and the rollout side converts and splits the batch for two DP ranks. With
+``--opd-teacher-incremental`` the teacher scores the calls while their attempts run, to the same batch.
 """
 
 import asyncio
 import json
 import os
 import threading
+import time
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -24,8 +27,10 @@ from tests.fast.examples.on_policy_distillation.test_native_attempt import _fini
 from tests.fast.fixtures.rollout_fixtures import _build_args, _with_miles_router, _write_jsonl
 from tests.fast.rollout.inference_rollout.integration.utils import MODULAR_ROLLOUT_BASE_ARGV, load_and_call_train
 
+from examples.on_policy_distillation.native_attempt import recorded_calls
 from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
 from miles.backends.training_utils.loss.hub.sparse_reverse_kl import TOP_K
+from miles.rollout import opd_sparse_teacher
 from miles.ray.rollout.rollout_data_conversion import postprocess_rollout_data
 from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data, split_train_data_by_dp
 from miles.utils.function_registry import load_function
@@ -48,6 +53,10 @@ CALLS = [
     (2, TOOL_2, [26]),
     (3, NUDGE, [27, 28, 29]),
 ]
+# with --opd-teacher-incremental, an attempt's records from its call ``first`` on and its end follow only once the
+# teacher answered ``answers`` of its requests, so that it scores them while the attempt runs: attempt 1 with a tool
+# step open, 3 up to its rejection, 0 and 2, which train nothing, all their calls
+HOLDS = {0: (1, 1), 1: (1, 1), 2: (3, 2), 3: (3, 3)}
 
 
 def _attempts(path: Path) -> dict[int, Path]:
@@ -69,21 +78,47 @@ def _attempts(path: Path) -> dict[int, Path]:
     return paths
 
 
-def _executor(native: Path, attempts: dict[int, Path], stop: threading.Event):
-    """A pool that takes every ticket as ``native_pool`` does and publishes its attempt's done record at once."""
+def _executor(native: Path, staged: Path, holds: dict, answered: tuple, released: dict, stop: threading.Event):
+    """A pool that takes every ticket as ``native_pool`` does, names the attempt's records in its claim and runs it."""
     running = native / "running" / "job-1"
     while not stop.wait(0.2):
         for ticket in native.glob("tickets/[!.]*.json"):
             os.rename(ticket, running / ticket.name)
             claimed = json.loads((running / ticket.name).read_text())
-            index = claimed["sample_index"]
-            if index == NEVER_STARTED:
-                outcome = {"end_state": None, "reason": "step_start_refused"}
-            else:
-                outcome = _done(attempts[index])
-            record = {**claimed, "name": ticket.stem, "job": "job-1", "host": "stand-in", "stop_reason": None}
-            atomic_write_text(native / "done" / ticket.name, json.dumps({**record, **outcome}))
-            (running / ticket.name).unlink()
+            if claimed["sample_index"] != NEVER_STARTED:
+                claimed["attempt_path"] = str(native.parent / "attempts" / str(claimed["sample_index"]))
+                atomic_write_text(running / ticket.name, json.dumps(claimed))
+            run = (native, staged, claimed, holds, answered, released)
+            threading.Thread(target=_attempt, args=run, daemon=True).start()
+
+
+def _attempt(native: Path, staged: Path, claimed: dict, holds: dict, answered: tuple, released: dict):
+    """Publishes the attempt's records as the recorder links them, under its hold, and then its done record."""
+    index, name = claimed["sample_index"], f"{claimed['sample_index']}.json"
+    if index == NEVER_STARTED:
+        outcome = {"end_state": None, "reason": "step_start_refused"}
+    else:
+        path = Path(claimed["attempt_path"])
+        path.mkdir()
+        files = sorted((staged / str(index)).iterdir())
+        if index in holds:
+            first, answers = holds[index]
+            before = [file for file in files if file.name.startswith("call_") and int(file.name[5:9]) < first]
+            for file in before:
+                os.link(file, path / file.name)
+            deadline = time.monotonic() + 60
+            while (heard := sum(entry[0] == str(index) for entry in answered[0] + answered[1])) < answers:
+                if time.monotonic() > deadline:
+                    break
+                time.sleep(0.1)
+            released[index] = heard >= answers
+            files = files[len(before) :]
+        for file in files:
+            os.link(file, path / file.name)
+        outcome = _done(path)
+    record = {**claimed, "name": Path(name).stem, "job": "job-1", "host": "stand-in", "stop_reason": None}
+    atomic_write_text(native / "done" / name, json.dumps({**record, **outcome}))
+    (native / "running" / "job-1" / name).unlink()
 
 
 def _teacher(answered: list, seen: threading.Event, other: threading.Event | None = None) -> FastAPI:
@@ -117,13 +152,16 @@ def _teacher(answered: list, seen: threading.Event, other: threading.Event | Non
     return app
 
 
-@pytest.mark.parametrize("replica", [False, True], ids=["one_teacher", "two_teachers"])
-def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, monkeypatch, replica):
-    native = tmp_path / "native"
+def _rollout(path: Path, replica: bool, incremental: bool):
+    """One rollout of the attempts staged under ``path``: the sample indices it drew, its output and arguments, each
+    teacher's requests, and, ``incremental``, whether the teacher's answers released each hold within 60 s."""
+    native, staged = path / "native", path / "staged"
     for directory in ("tickets", "done", "stop", "pools", "running/job-1"):
         (native / directory).mkdir(parents=True)
-    attempts = _attempts(tmp_path)
-    data_path = str(tmp_path / "data.jsonl")
+    (path / "attempts").mkdir()
+    staged.mkdir()
+    _attempts(staged)
+    data_path = str(path / "data.jsonl")
     tasks = ["task-a", "task-a", "task-b", "task-c", "task-d", "task-e", "task-f"]
     # the harness reads a label key, which the production prompt data lacks
     rows = [{"input": task, "label": None, "metadata": {"family": "r2e_gym", "task_id": task}} for task in tasks]
@@ -139,9 +177,12 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
         )
         for i in range(2 if replica else 1)
     ]
-    stop = threading.Event()
-    executor = threading.Thread(target=_executor, args=(native, attempts, stop), daemon=True)
+    stop, released = threading.Event(), {}
+    run = (native, staged, HOLDS if incremental else {}, answered, released, stop)
+    executor = threading.Thread(target=_executor, args=run, daemon=True)
     SingletonMeta.clear_all_instances()
+    # each rollout has its own event loop, and a teacher may come back at an earlier one's port
+    opd_sparse_teacher._teacher_slots.cache_clear()
     for teacher in teachers:
         teacher.start()
     executor.start()
@@ -155,6 +196,7 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
                 str(native),
                 "--opd-native-students",
                 "1",
+                *(["--opd-teacher-incremental"] if incremental else []),
                 "--custom-rm-path",
                 "miles.rollout.opd_sparse_teacher.reward_func",
                 "--rm-url",
@@ -192,10 +234,31 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
         for teacher in teachers:
             teacher.stop()
         SingletonMeta.clear_all_instances()
+    return drawn, output, args, answered, released
+
+
+def _chains(output) -> list[list[Sample]]:
+    return [group[0] if isinstance(group[0], list) else group for group in output.samples]
+
+
+def _split(monkeypatch, args, output) -> tuple[dict, list[dict]]:
+    """The rollout side: the batch as train data, split for two DP ranks."""
+    _on_rank(monkeypatch, rank=0, dp_size=2)
+    trainer = object.__new__(FSDPTrainRayActor)
+    trainer.args = args
+    config = trainer.train_parallel_config
+    rows, metadata = postprocess_rollout_data(args, output.samples, train_parallel_config=config)
+    train_data = convert_samples_to_train_data(args, rows, metadata, None, None)
+    return train_data, split_train_data_by_dp(args, train_data, config)
+
+
+@pytest.mark.parametrize("replica", [False, True], ids=["one_teacher", "two_teachers"])
+def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, monkeypatch, replica):
+    drawn, output, args, answered, _ = _rollout(tmp_path, replica, incremental=False)
 
     # one draw of the rollout's attempts, and one result for each of them: no replacement
     assert drawn == [list(range(ATTEMPTS))]
-    samples = [group[0] if isinstance(group[0], list) else group for group in output.samples]
+    samples = _chains(output)
     assert [[chain.index for chain in chains] for chains in samples] == [[0], [1] * 3, [2], [3] * 2, [4], [5], [6] * 2]
     for index, chains in enumerate(samples):
         assert [chain.lineage.source_sample_index for chain in chains] == [index] * len(chains)
@@ -224,13 +287,7 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
 
     # the rollout side: eleven rows of seven attempts in one step, a filler row evens out the two DP ranks; every row's
     # teacher rows are its targets, and only attempts 1 and 6 have any
-    _on_rank(monkeypatch, rank=0, dp_size=2)
-    trainer = object.__new__(FSDPTrainRayActor)
-    trainer.args = args
-    config = trainer.train_parallel_config
-    rows, metadata = postprocess_rollout_data(args, output.samples, train_parallel_config=config)
-    train_data = convert_samples_to_train_data(args, rows, metadata, None, None)
-    shards = split_train_data_by_dp(args, train_data, config)
+    train_data, shards = _split(monkeypatch, args, output)
     assert train_data["rollout_ids"] == [0, 1, 1, 1, 2, 3, 3, 4, 5, 6, 6]
     assert [shard["num_microbatches"] for shard in shards] == [[6], [6]]
     targets = []
@@ -250,3 +307,58 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
                 targets.extend(trained.tolist())
     assert sum(list(shard["sample_indices"]).count(-1) for shard in shards) == 1
     assert sorted(targets) == sorted(token for *_, output in CALLS + CALLS[:3] for token in output)
+
+
+def _same(a, b) -> bool:
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same(a[key], b[key]) for key in a)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(_same(x, y) for x, y in zip(a, b))
+    if isinstance(a, torch.Tensor):
+        return torch.equal(a, b)
+    if isinstance(a, np.ndarray):
+        return np.array_equal(a, b)
+    return a == b
+
+
+def test_scoring_the_calls_while_their_attempts_run_trains_the_same_batch_on_the_same_requests(tmp_path, monkeypatch):
+    late = _rollout(tmp_path / "late", replica=True, incremental=False)
+    drawn, output, args, answered, released = _rollout(tmp_path / "incremental", replica=True, incremental=True)
+
+    # the teacher answered each held attempt's calls before its end: those of attempt 1 with a tool step open, those of
+    # 3 up to its rejection, and those of 0 and 2, which train nothing; reward_func took every scored row
+    assert released == {index: True for index in HOLDS}
+    assert opd_sparse_teacher.early_rows == {}
+    assert drawn == late[0]
+    # each teacher got the late scoring's requests, byte for byte and each once, plus those of attempts 0 and 2
+    for teacher, (late_answered, early_answered) in enumerate(zip(late[3], answered, strict=True)):
+        late_requests = Counter((salt, length, status, body) for salt, length, status, _, body in late_answered)
+        early_requests = Counter((salt, length, status, body) for salt, length, status, _, body in early_answered)
+        assert not late_requests - early_requests
+        extra = [("0", 43, 200), ("2", 41, 200), ("2", 93, 200)] if teacher == 0 else []
+        assert sorted(entry[:3] for entry in (early_requests - late_requests).elements()) == extra
+    # every request scores one answered call's prompt and generated IDs, from the first generated ID on
+    calls = {
+        (str(index), tuple(prompt + output_ids), len(prompt) - 1)
+        for index in range(ATTEMPTS)
+        if index != NEVER_STARTED
+        for _, _, prompt, output_ids in recorded_calls(tmp_path / "late" / "staged" / str(index))
+        if prompt is not None and output_ids
+    }
+    for salt, *_, body in late[3][0] + late[3][1] + answered[0] + answered[1]:
+        request = orjson.loads(body)
+        assert (salt, tuple(request["input_ids"]), request["logprob_start_len"]) in calls
+
+    # the same chains with the same teacher rows, and the same batch on each DP rank
+    for late_chains, chains in zip(_chains(late[1]), _chains(output), strict=True):
+        assert len(late_chains) == len(chains)
+        for late_chain, chain in zip(late_chains, chains):
+            fields = ("index", "tokens", "loss_mask", "metadata", "status", "reward", "remove_sample", "lineage")
+            assert [getattr(late_chain, name) for name in fields] == [getattr(chain, name) for name in fields]
+            for name in ("teacher_top_ids", "teacher_top_log_probs", "teacher_extra_log_probs"):
+                assert np.array_equal(getattr(late_chain, name), getattr(chain, name))
+    late_shards, shards = _split(monkeypatch, late[2], late[1])[1], _split(monkeypatch, args, output)[1]
+    for late_shard, shard in zip(late_shards, shards, strict=True):
+        assert late_shard.keys() == shard.keys()
+        for key in shard:
+            assert _same(late_shard[key], shard[key]), key

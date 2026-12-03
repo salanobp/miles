@@ -6,7 +6,9 @@ and answer. The recorded calls become chains to distill with ``miles.rollout.opd
 starts at a call's prompt and takes the call's generated IDs as targets; the next call joins it while its prompt starts
 with the chain so far, adding the new context masked, else it starts a new chain at its own full prompt. An attempt
 that cannot train stays in the batch as one short row without targets, so that every rollout trains on the attempts
-it drew and none it drew instead. Every attempt logs one ``opd_attempt_pack {json}`` line, trained or not.
+it drew and none it drew instead. Every attempt logs one ``opd_attempt_pack {json}`` line, trained or not. With
+``--opd-teacher-incremental`` the teacher scores each answered call while the attempt runs (``SourceScores``), and the
+reward function takes those rows.
 
 The attempts run in the resident executors of ``native_pool.py``, which share ``--opd-native-dir`` with this process.
 """
@@ -24,7 +26,8 @@ from pathlib import Path
 
 from miles.rollout.agentic.agent_function import call_agent_function
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
-from miles.rollout.opd_sparse_teacher import drop_targets
+from miles.rollout.opd_sparse_teacher import SourceScores, drop_targets, early_rows
+from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.file_utils import atomic_write_text
 from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample
@@ -85,9 +88,56 @@ def _withdraw(native: Path, ticket: Path, index: int) -> bool:
         return False
 
 
-async def run_attempt(state, sample: Sample) -> dict | None:
+def _claimed_path(native: Path, name: str) -> Path | None:
+    """The attempt's records, which its pool names in its claim of this caller's ticket before the worker starts."""
+    for claim in (native / "running").glob(f"*/{name}"):
+        try:
+            claimed = json.loads(claim.read_text())
+        except FileNotFoundError:
+            continue
+        if claimed.get("caller") == CALLER and "attempt_path" in claimed:
+            return Path(claimed["attempt_path"])
+    return None
+
+
+def _next_answered(path: Path, call: int) -> tuple[int, tuple | None]:
+    """From call ``call`` on, the first recorded answer with generated IDs as ``(call_index, prompt + output,
+    len(prompt))`` and the call after it, or None and the first call not answered yet: the recorder links an answer
+    under its name once it is complete, and a call ended without one once the next call's request exists."""
+    while True:
+        response = path / f"call_{call:04d}.response.json"
+        if response.exists():
+            _, prompt, output = recorded_answer(response)
+            if prompt is not None and output:
+                return call + 1, (call, prompt + output, len(prompt))
+        elif not (path / f"call_{call + 1:04d}.request.json").exists():
+            return call, None
+        call += 1
+
+
+async def _answered_calls(native: Path, name: str):
+    """The attempt's answered calls with generated IDs in order as its records show them, read off the rollout loop;
+    an unreadable record ends them, and what it costs is told by the read after done."""
+    path, call = None, 0
+    while True:
+        path = path or _claimed_path(native, name)
+        found = None
+        if path is not None:
+            try:
+                call, found = await asyncio.to_thread(_next_answered, path, call)
+            except Exception as error:
+                logger.warning("Native attempt %s: its records stay unread until done: %s", name, error)
+                return
+        if found is None:
+            await asyncio.sleep(2)
+        else:
+            yield found
+
+
+async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dict | None:
     """The done record of the sample's attempt, run by an executor on the student with the fewest running attempts;
-    None when it did not run, its pool died, or the rollout ended first, then only once its executor cleaned it up."""
+    None when it did not run, its pool died, or the rollout ended first, then only once its executor cleaned it up.
+    ``scores`` scores the attempt's answered calls meanwhile."""
     native = Path(state.args.opd_native_dir)
     if not _students:
         _students.extend([0] * state.args.opd_native_students)
@@ -109,6 +159,8 @@ async def run_attempt(state, sample: Sample) -> dict | None:
         ),
     )
     _students[student] += 1
+    if scores is not None:
+        scores.follow(_answered_calls(native, name))
     stopped = False
     try:
         checked = usable = time.monotonic()
@@ -126,6 +178,13 @@ async def run_attempt(state, sample: Sample) -> dict | None:
                 if _withdraw(native, ticket, sample.index):
                     return None
                 stopped = True
+            if scores is not None:
+                try:
+                    scores.check()
+                except Exception:
+                    # the teacher failed: the rollout loop ends the run on this error
+                    _withdraw(native, ticket, sample.index)
+                    raise
             if time.monotonic() - checked >= 30:
                 checked = time.monotonic()
                 claims = list((native / "running").glob(f"*/{name}"))
@@ -156,24 +215,29 @@ def recorded_calls(path: Path):
         if not response.exists():
             yield int(stem[5:]), None, None, None
             continue
-        record = json.loads(response.read_text())
-        try:
-            body = json.loads(record["body"]) if record["http_status"] == 200 else {}
-        except ValueError:
-            # a broken answer costs its call's targets, not the attempt's other records
-            body = {}
-        # the student engines return both (--return-input-ids, --return-output-ids)
-        sglext, usage = body.get("sglext") or {}, body.get("usage") or {}
-        prompt, outputs = sglext.get("input_ids"), sglext.get("output_ids")
-        if (
-            prompt is None
-            or not outputs
-            or len(prompt) != usage.get("prompt_tokens")
-            or len(outputs[0]) != usage.get("completion_tokens")
-        ):
-            yield int(stem[5:]), record["http_status"], None, None
-            continue
-        yield int(stem[5:]), record["http_status"], prompt, outputs[0]
+        yield int(stem[5:]), *recorded_answer(response)
+
+
+def recorded_answer(response: Path) -> tuple[int, list[int] | None, list[int] | None]:
+    """A recorded answer's HTTP status, prompt and generated IDs, these None unless a 200 answer carries the IDs of its
+    token usage."""
+    record = json.loads(response.read_text())
+    try:
+        body = json.loads(record["body"]) if record["http_status"] == 200 else {}
+    except ValueError:
+        # a broken answer costs its call's targets, not the attempt's other records
+        body = {}
+    # the student engines return both (--return-input-ids, --return-output-ids)
+    sglext, usage = body.get("sglext") or {}, body.get("usage") or {}
+    prompt, outputs = sglext.get("input_ids"), sglext.get("output_ids")
+    if (
+        prompt is None
+        or not outputs
+        or len(prompt) != usage.get("prompt_tokens")
+        or len(outputs[0]) != usage.get("completion_tokens")
+    ):
+        return record["http_status"], None, None
+    return record["http_status"], prompt, outputs[0]
 
 
 def damage(calls: list, record: dict, result: dict) -> str | None:
@@ -286,8 +350,18 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
 
 
 async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
-    sample = input.sample
-    record = await run_attempt(input.state, sample)
+    sample, args, scores = input.sample, input.state.args, None
+    if args.opd_teacher_incremental:
+        # with the reward function's own arguments, as rm_hub passes them
+        scores = SourceScores(compute_custom_function_config(args, args.custom_rm_path), sample)
+    try:
+        record = await run_attempt(input.state, sample, scores)
+        if scores is not None:
+            await scores.halt()
+    except BaseException:
+        if scores is not None and scores.task is not None:
+            scores.task.cancel()
+        raise
     end_state, damaged, (chains, counts) = None, None, pack([])
     if record is not None:
         try:
@@ -333,12 +407,20 @@ async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
         # COMPLETED whatever ended the attempt: a TRUNCATED chain with its reward of 0 could be masked out of the loss
         chain.status = Sample.Status.COMPLETED
         samples.append(chain)
+    if scores is not None:
+        # for reward_func; those of an attempt that trains nothing go with it, their work counted in their log lines
+        early_rows[sample.index] = scores.rows
     return GenerateFnOutput(samples=samples)
 
 
 def add_arguments(parser):
     parser.add_argument("--opd-native-dir", required=True, help="The <run>/native directory of the executors")
     parser.add_argument("--opd-native-students", type=int, required=True, help="Student engines, state/student-<j>")
+    parser.add_argument(
+        "--opd-teacher-incremental",
+        action="store_true",
+        help="Score each answered call with the teacher while its attempt runs, not after it ended",
+    )
 
 
 generate.add_arguments = add_arguments

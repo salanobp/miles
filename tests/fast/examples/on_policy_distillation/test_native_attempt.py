@@ -4,15 +4,22 @@ import importlib.util
 import itertools
 import json
 import os
+import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi import FastAPI
+from fastapi.responses import JSONResponse
 
 from examples.on_policy_distillation import native_attempt, native_pool
+from miles.rollout import opd_sparse_teacher
 from miles.rollout.base_types import GenerateFnInput
+from miles.utils.file_utils import atomic_write_text
+from miles.utils.http_utils import find_available_port
 from miles.utils.retry_utils import NonRetryableError
+from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
 from miles.utils.types import Sample
 
 # generated IDs of three real native calls, each ending with its stop token
@@ -284,12 +291,13 @@ def _generated(monkeypatch, path: Path, **fields) -> list[Sample]:
     """The samples ``native_attempt.generate`` makes of the finished attempt at ``path``, its done record with
     ``fields``."""
 
-    async def run_attempt(state, sample):
+    async def run_attempt(state, sample, scores):
         return {**_done(path), **fields}
 
     monkeypatch.setattr(native_attempt, "run_attempt", run_attempt)
     sample = Sample(index=3, metadata={"family": "r2e_gym", "task_id": "t"})
-    generate_input = GenerateFnInput(state=None, sample=sample, sampling_params={}, evaluation=False)
+    state = SimpleNamespace(args=SimpleNamespace(opd_teacher_incremental=False))
+    generate_input = GenerateFnInput(state=state, sample=sample, sampling_params={}, evaluation=False)
     output = asyncio.run(native_attempt.generate(generate_input))
     return output.samples if isinstance(output.samples, list) else [output.samples]
 
@@ -491,7 +499,7 @@ def test_a_ticket_no_executor_can_take_ends_the_run_while_a_live_pool_keeps_it_w
     monkeypatch.setattr(native_attempt, "NO_POOL_SECONDS", 60)
     monkeypatch.setattr(native_attempt, "_students", [])
     state = SimpleNamespace(args=SimpleNamespace(opd_native_dir=str(tmp_path), opd_native_students=1), aborted=False)
-    attempt = native_attempt.run_attempt(state, Sample(index=3, metadata={"family": "r2e_gym", "task_id": "t"}))
+    attempt = native_attempt.run_attempt(state, Sample(index=3, metadata={"family": "r2e_gym", "task_id": "t"}), None)
 
     if pool is not None and pool["quarantined"] < pool["slots"] and not pool["stopping"]:
         with pytest.raises(TimeoutError):
@@ -505,8 +513,75 @@ def test_a_ticket_no_executor_can_take_ends_the_run_while_a_live_pool_keeps_it_w
 def test_an_error_outside_the_attempts_records_ends_the_run(tmp_path, monkeypatch):
     """The executors' directory is gone: the ticket cannot be written, which every later attempt meets as well."""
     monkeypatch.setattr(native_attempt, "_students", [0])
-    state = SimpleNamespace(args=SimpleNamespace(opd_native_dir=str(tmp_path / "gone"), opd_native_students=1))
+    args = SimpleNamespace(opd_native_dir=str(tmp_path / "gone"), opd_native_students=1, opd_teacher_incremental=False)
+    state = SimpleNamespace(args=args)
     sample = Sample(index=3, metadata={"family": "r2e_gym", "task_id": "t"})
     generate_input = GenerateFnInput(state=state, sample=sample, sampling_params={}, evaluation=False)
     with pytest.raises(NonRetryableError, match="Native attempt 3: FileNotFoundError"):
         asyncio.run(native_attempt.generate(generate_input))
+
+
+def test_a_teacher_that_fails_every_try_ends_the_run_also_for_an_attempt_that_trains_nothing(tmp_path, monkeypatch):
+    """With ``--opd-teacher-incremental`` the teacher scores the attempt's answered call while it runs and fails its
+    last try only after the attempt ended in an infrastructure error, whose calls train nothing, and the generate
+    function saw its end: the run still ends."""
+    native, path = tmp_path / "native", tmp_path / "attempt"
+    for directory in ("tickets", "done", "stop", "running/job-1"):
+        (native / directory).mkdir(parents=True)
+    path.mkdir()
+    _record(path, 0, SYSTEM, [11, 12, 13])
+    done, tries = native / "done" / "0.json", []
+    app = FastAPI()
+
+    @app.post("/generate")
+    async def score():
+        tries.append(time.time())
+        while len(tries) == 2 and not done.exists():
+            await asyncio.sleep(0.1)
+        if len(tries) == 2:
+            # the generate function sees the end within its 2 s polling
+            await asyncio.sleep(5)
+        return JSONResponse({"error": {"message": "stand-in"}}, status_code=503)
+
+    def executor():
+        """Takes the ticket as ``native_pool`` does and ends the attempt once the teacher's last try is under way."""
+        claim = native / "running" / "job-1" / "0.json"
+        while not (native / "tickets" / "0.json").exists():
+            time.sleep(0.1)
+        os.rename(native / "tickets" / "0.json", claim)
+        claimed = {**json.loads(claim.read_text()), "attempt_path": str(path)}
+        atomic_write_text(claim, json.dumps(claimed))
+        while len(tries) < 2:
+            time.sleep(0.1)
+        _finish(path, "infrastructure_error", output_tokens=3)
+        record = {**claimed, "name": "0", "job": "job-1", "host": "stand-in", "stop_reason": None, **_done(path)}
+        atomic_write_text(done, json.dumps(record))
+        claim.unlink()
+
+    monkeypatch.setattr(opd_sparse_teacher, "TEACHER_TRIES", 2)
+    monkeypatch.setattr(native_attempt, "_students", [0])
+    # the reward function's own arguments are these
+    monkeypatch.setattr(native_attempt, "compute_custom_function_config", lambda args, function: args)
+    teacher = UvicornThreadServer(app, host="127.0.0.1", port=find_available_port(26000))
+    args = SimpleNamespace(
+        opd_native_dir=str(native),
+        opd_native_students=1,
+        opd_teacher_incremental=True,
+        custom_rm_path=None,
+        rm_url=f"{teacher.url}/generate",
+        opd_teacher_urls=None,
+        opd_teacher_replica_url=None,
+        opd_teacher_concurrency=1,
+        sglang_router_request_timeout_secs=60,
+    )
+    state = SimpleNamespace(args=args, aborted=False)
+    sample = Sample(index=0, metadata={"family": "r2e_gym", "task_id": "t"})
+    generate_input = GenerateFnInput(state=state, sample=sample, sampling_params={}, evaluation=False)
+    teacher.start()
+    threading.Thread(target=executor, daemon=True).start()
+    try:
+        with pytest.raises(NonRetryableError, match="attempt 0 call 0: the teacher failed 2 tries"):
+            asyncio.run(native_attempt.generate(generate_input))
+    finally:
+        teacher.stop()
+    assert len(tries) == 2 and json.loads(done.read_text())["end_state"] == "infrastructure_error"
