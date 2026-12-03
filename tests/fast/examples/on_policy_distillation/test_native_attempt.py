@@ -148,6 +148,30 @@ def test_a_lost_middle_call_damages_the_attempt_while_its_neighbours_still_count
     assert len(chains) == 1 and (counts["transitions"], counts["mismatches"], counts["chains"]) == (0, 0, 1)
 
 
+@pytest.mark.parametrize("lost", [None, "before_done", "after_done"])
+def test_a_timed_out_attempt_whose_last_answer_was_counted_cannot_pass_it_as_still_running(tmp_path, lost):
+    """The review's R2 case: a timed-out attempt with two answered one-token calls and an incomplete count of 2 output
+    tokens, its lower bound. The last answer is lost before the executor's done record or after it; without a loss
+    the last call was still running when the attempt ended, uncounted."""
+    _record(tmp_path, 0, SYSTEM, [11])
+    _record(tmp_path, 1, SYSTEM + [11] + TOOL_1, None if lost is None else [12])
+    result = {"status": "timeout", "token_count_complete": False, "output_tokens": 1 if lost is None else 2}
+    (tmp_path / "result.json").write_text(json.dumps(result))
+    if lost == "before_done":
+        (tmp_path / "call_0001.response.json").unlink()
+    record = _done(tmp_path)
+    if lost == "after_done":
+        (tmp_path / "call_0001.response.json").unlink()
+    end_state, damaged, chains, _ = asyncio.run(native_attempt._read_attempt(record))
+
+    assert end_state == "timeout" and chains == [(SYSTEM + [11], [[0, 40, 41]])]
+    assert damaged == {
+        None: None,
+        "before_done": "generated IDs 1, output tokens 2",
+        "after_done": "call 1: status None, output tokens 1",
+    }[lost]
+
+
 @pytest.mark.parametrize("broken", [{"input_ids": None}, {"output_ids": [OUTPUTS[0][:-1]]}])
 def test_an_answer_without_the_ids_of_its_usage_damages_the_attempt(tmp_path, broken):
     o0 = OUTPUTS[0]

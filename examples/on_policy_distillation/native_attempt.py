@@ -171,19 +171,22 @@ def recorded_calls(path: Path):
 def damage(calls: list, record: dict, result: dict) -> str | None:
     """Why the recorded calls may lack targets of the attempt, None if they hold all of them. The executor's done
     record lists each call's final HTTP status and output count as the native accounting knows them (None unknown):
-    a call without IDs must have a known zero output, except the last one, which may still have been running. With
-    a complete count in ``result.json``, the IDs hold exactly its output tokens."""
+    a call without IDs must have a known zero output, except the last one while neither its record nor the done record
+    shows an answer: it may still have been running. A complete count in ``result.json`` is exactly the IDs' output
+    tokens, an incomplete one the tokens of the calls it counted, so the IDs hold at least that many."""
     if "calls" not in record:
         return f"evidence: {record.get('evidence_error')}"
     indices = [index for index, *_ in calls]
     if indices != list(range(len(calls))) or [index for index, *_ in record["calls"]] != indices:
         return f"call indices {indices}"
-    for (index, status, prompt, _), (_, _, known) in zip(calls, record["calls"], strict=True):
-        if prompt is None and known != 0 and (status is not None or index < len(calls) - 1):
+    for (index, status, prompt, _), (_, recorded, known) in zip(calls, record["calls"], strict=True):
+        running = status is None and recorded is None and index == len(calls) - 1
+        if prompt is None and known != 0 and not running:
             return f"call {index}: status {status}, output tokens {known}"
     generated = sum(len(output) for *_, output in calls if output is not None)
-    if result.get("token_count_complete") is True and generated != result.get("output_tokens"):
-        return f"generated IDs {generated}, output tokens {result.get('output_tokens')}"
+    total, complete = result.get("output_tokens"), result.get("token_count_complete") is True
+    if (complete and generated != total) or (type(total) is int and generated < total):
+        return f"generated IDs {generated}, output tokens {total}"
     return None
 
 
