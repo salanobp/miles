@@ -377,7 +377,8 @@ def native_calls(calls):
     """One entry per native call: the HTTP chunks of a long call suffix share (sample_index, call_index) and the
     original prompt length, and the call is done with its last chunk. A line without call_index is a call of its own.
     A paired line (call_indices) gives one entry per member (REVIEW-51); its prefix_tokens is the first member's, the
-    second member's prefix is not in the line and stays open (prefix_open, prefix_tokens None).
+    second member's prefix is not in the line and stays open (prefix_open, prefix_tokens None); REVIEW-52: its bounds
+    a + cut_positions + 1 <= c <= a + physical_positions - 1 (both members non-empty) are kept as prefix_bounds.
     """
     out = {}
     for i, c in enumerate(calls):
@@ -386,7 +387,9 @@ def native_calls(calls):
             key = (c.get("sample_index"), m) if m is not None else i
             entry = dict(c, call_index=m, call_indices=[m]) if ids else dict(c)
             if k:
-                entry.update(prefix_tokens=None, prefix_open=True)
+                a, cut, phys = c.get("prefix_tokens"), c.get("cut_positions"), c.get("physical_positions")
+                entry.update(prefix_tokens=None, prefix_open=True,
+                             prefix_bounds=(a + cut + 1, a + phys - 1) if None not in (a, cut, phys) else None)
             call = out.setdefault(key, entry)
             call["t_done"] = max(call["t_done"], c["t_done"])
     return list(out.values())
@@ -1024,11 +1027,14 @@ def horizon_kpis(processes, calls, rejections, packs, requests, done, complete, 
     natives = [c for c in native_calls(calls) if c["sample_index"] not in dropped]
     open_prefix = {}
     for c in natives:
-        if lo <= c["t_done"] < hi and c.get("prefix_open"):
+        p, bounds = c.get("prefix_tokens"), c.get("prefix_bounds")
+        if p is None and bounds and segments(bounds[0]) == segments(bounds[1]):
+            p = bounds[0]  # REVIEW-52: both bounds of the open member prefix lie in one segment class
+        if lo <= c["t_done"] < hi and p is None and c.get("prefix_open"):
             open_prefix[c.get("family") or "?"] = open_prefix.get(c.get("family") or "?", 0) + 1
-        if lo <= c["t_done"] < hi and c.get("prefix_tokens") is not None:
+        if lo <= c["t_done"] < hi and p is not None:
             counts = by_family.setdefault(c.get("family") or "?", {})
-            counts[segments(c["prefix_tokens"])] = counts.get(segments(c["prefix_tokens"]), 0) + 1
+            counts[segments(p)] = counts.get(segments(p), 0) + 1
     if open_prefix:  # REVIEW-51: second pair members, their prefix is not in the line
         out["scored_calls_prefix_open"] = open_prefix
     out["scored_calls_by_prefix_segments"] = by_family or (
