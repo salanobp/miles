@@ -1165,6 +1165,8 @@ def request_rows(kpi, ka):
 
 
 def request_path(rows, lo, hi, ka):
+    # whether the engine runs MTP at all is a property of the whole export, not of the window
+    speculative = any(r["spec_verify_ct"] or r["spec_num_proposed_drafts"] for r in rows)
     rows = [r for r in rows if lo <= r["arrive"] < hi]
     stages = (
         "tokenize_dispatch",
@@ -1178,9 +1180,10 @@ def request_path(rows, lo, hi, ka):
     )
     # MTP acceptance per weight version (Orchestrator 02:23: OPD leaves the MTP head untrained), summed as SGLang
     # defines it per request: length = completion tokens / verify passes, rate = correct / proposed drafts. A request
-    # counts under the version it finished on; a version without verify passes or with a missing counter is unknown
+    # counts under the version it finished on; a version without verify passes or with a missing counter is unknown,
+    # and the rate takes every request with proposed drafts, a partial export's too
     mtp = {}
-    if any(r["spec_verify_ct"] for r in rows):
+    if speculative:
         for r in sorted(rows, key=lambda r: r["arrive"]):
             mtp.setdefault(r["weight_version"] or "?", []).append(r)
     return {
@@ -1195,14 +1198,16 @@ def request_path(rows, lo, hi, ka):
                     else None
                 ),
                 "accept_rate": (
-                    sum(r["spec_num_correct_drafts"] for r in spec) / sum(r["spec_num_proposed_drafts"] for r in spec)
-                    if spec
-                    and all(r["spec_num_correct_drafts"] is not None and r["spec_num_proposed_drafts"] for r in spec)
+                    sum(r["spec_num_correct_drafts"] for r in drafts)
+                    / sum(r["spec_num_proposed_drafts"] for r in drafts)
+                    if drafts
+                    and all(r["spec_num_correct_drafts"] is not None and r["spec_num_proposed_drafts"] for r in drafts)
                     else None
                 ),
             }
             for v, group in mtp.items()
             for spec in [[r for r in group if r["spec_verify_ct"]]]
+            for drafts in [[r for r in group if r["spec_verify_ct"] or r["spec_num_proposed_drafts"]]]
         },
     }
 
