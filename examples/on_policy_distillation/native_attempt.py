@@ -252,7 +252,8 @@ async def _read_attempt(record: dict) -> tuple[str | None, str | None, list, dic
 def _context_filled(path: Path, calls: list, record: dict, result: dict) -> bool:
     """The attempt ended at its last call, refused by the student for a prompt that fills its context: the call's own
     answer and the done record both show a 400 without output, and the native error is that 400's, which a cleanup
-    error would have replaced."""
+    error would have replaced. The context is the root's ``context_length``, as the native agent's capacity retry
+    binds it."""
     if not calls or result.get("error") != "RuntimeError: Inference HTTP 400":
         return False
     index, status, *_ = calls[-1]
@@ -263,7 +264,12 @@ def _context_filled(path: Path, calls: list, record: dict, result: dict) -> bool
         match = CONTEXT_FILLED.fullmatch(message)
     except (ValueError, KeyError, TypeError):
         return False
-    return match is not None and int(match[1]) >= int(match[2])
+    if match is None:
+        return False
+    # the attempt's path relative to its root
+    root = path.parents[len(Path(result["trajectory_path"]).parts) - 1]
+    context = json.loads((root / "config.json").read_text())["context_length"]
+    return int(match[2]) == context and int(match[1]) >= context
 
 
 async def generate(input: GenerateFnInput) -> GenerateFnOutput:
