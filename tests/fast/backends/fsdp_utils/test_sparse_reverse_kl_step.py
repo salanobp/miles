@@ -462,9 +462,16 @@ def test_an_attempts_chains_train_in_one_update_with_rows_without_targets_fillin
     train_data = convert_samples_to_train_data(args, samples, metadata, None, None)
     shards = split_train_data_by_dp(args, train_data, config)
     assert train_data["sample_indices"] == [10, 10, 11, 12, 13, 0, 1, 2, 3, 20, 21, 22, 23]
-    assert "opd_filler" not in train_data
     assert [shard["num_microbatches"] for shard in shards] == [[2, 1, 1]] * DP
-    assert sum(sum(shard["opd_filler"]) for shard in shards) == 3
+    # three filler rows, told by their sample index alone, with the typed empty teacher rows of a null source
+    placed = [(shard, row, index) for shard in shards for row, index in enumerate(shard["sample_indices"])]
+    fillers = [(shard, row) for shard, row, index in placed if index == -1]
+    null_shard, null_row = next((shard, row) for shard, row, index in placed if index in EMPTY_ATTEMPTS)
+    assert len(fillers) == 3
+    for shard, row in fillers:
+        for key in torch_native_actor.TEACHER_ROW_KEYS:
+            null = null_shard[key][null_row]
+            assert null.size == 0 and (shard[key][row].shape, shard[key][row].dtype) == (null.shape, null.dtype)
     assert not any("dynamic_global_batch_size" in shard for shard in shards)
     for rank, shard in enumerate(shards):
         (tmp_path / f"shard_{rank}.pkl").write_bytes(pickle.dumps(shard, protocol=5))

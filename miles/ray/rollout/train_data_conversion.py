@@ -51,7 +51,6 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "response_lengths": ValueSpec(codec="ndarray", dtype="int64"),
     "rewards": ValueSpec(codec="ndarray", dtype="float32"),
     "truncated": ValueSpec(codec="ndarray", dtype="int64"),
-    "opd_filler": ValueSpec(codec="ndarray", dtype="int64"),
     "round_number": ValueSpec(codec="ndarray", dtype="int64"),
     "sample_indices": ValueSpec(codec="ndarray", dtype="int64"),
     "lineage_source_sample_indices": ValueSpec(codec="ndarray", dtype="int64"),
@@ -111,7 +110,6 @@ SHARD_SAMPLE_KEYS = [
     "loss_weights",
     "advantages",
     "target_tokens",
-    "opd_filler",
 ]
 
 
@@ -521,7 +519,7 @@ def split_train_data_by_dp_scheduled_raw(
 def _fill_sparse_opd_steps(args, data: dict[str, Any], *, dp_size: int, rollouts: int) -> dict[str, Any]:
     """The sparse OPD trains every chain of an attempt in the attempt's one update, so a step can hold more chains
     than rollouts. Each step is filled up to a multiple of dp_size * micro_batch_size rows with short rows without
-    targets or teacher rows (``opd_filler``), each joining the step's last rollout: every rank then runs as many
+    targets or teacher rows (sample index -1), each joining the step's last rollout: every rank then runs as many
     micro-batches, and the step's target count stays that of its chains. As tinker/runtime.py pads to a DP multiple."""
     rollout_ids = list(dict.fromkeys(data["rollout_ids"]))
     last_rows = {rollout_id: row for row, rollout_id in enumerate(data["rollout_ids"])}
@@ -553,7 +551,7 @@ def _fill_sparse_opd_steps(args, data: dict[str, Any], *, dp_size: int, rollouts
     filled = {
         key: [*data[key], *(value(row) for row in donors)] for key, value in filler_values.items() if key in data
     }
-    return {**data, **filled, "opd_filler": [0] * len(data["tokens"]) + [1] * len(donors)}
+    return {**data, **filled}
 
 
 def _log_dp_schedule_trim(*, args, data: dict[str, Any], partitions: list[list[int]]) -> None:

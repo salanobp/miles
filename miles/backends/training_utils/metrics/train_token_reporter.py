@@ -37,7 +37,6 @@ def train_token_rows(
 ) -> list[TrainTokens]:
     max_seq_lens = rollout_data.get("max_seq_lens")
     truncated = rollout_data.get("truncated")
-    fillers = rollout_data.get("opd_filler")
     rows = []
     for i, sample_index in enumerate(rollout_data["sample_indices"]):
         total_length = int(rollout_data["total_lengths"][i])
@@ -59,7 +58,8 @@ def train_token_rows(
                 total_length=total_length,
                 reward=float(rollout_data["rewards"][i]),
                 truncated=None if truncated is None else bool(truncated[i]),
-                filler=fillers is not None and bool(fillers[i]),
+                # the sparse OPD's filler rows have the reserved sample index -1
+                filler=int(sample_index) == -1,
                 loss_mask=_numpy(rollout_data["loss_masks"][i]),
                 positions=positions,
                 **per_token,

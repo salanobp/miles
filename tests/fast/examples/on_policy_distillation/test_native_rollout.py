@@ -231,23 +231,22 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
     rows, metadata = postprocess_rollout_data(args, output.samples, train_parallel_config=config)
     train_data = convert_samples_to_train_data(args, rows, metadata, None, None)
     shards = split_train_data_by_dp(args, train_data, config)
-    assert train_data["rollout_ids"] == [0, 1, 1, 1, 2, 3, 3, 4, 5, 6, 6] and "opd_filler" not in train_data
+    assert train_data["rollout_ids"] == [0, 1, 1, 1, 2, 3, 3, 4, 5, 6, 6]
     assert [shard["num_microbatches"] for shard in shards] == [[6], [6]]
     targets = []
     for shard in shards:
-        for index, tokens, length, mask, top_ids, filler in zip(
+        for index, tokens, length, mask, top_ids in zip(
             shard["sample_indices"],
             shard["tokens"],
             shard["response_lengths"],
             shard["loss_masks"],
             shard["teacher_top_ids"],
-            shard["opd_filler"],
             strict=True,
         ):
             trained = np.asarray(tokens[len(tokens) - length :])[np.asarray(mask, bool)]
             assert np.asarray(top_ids).reshape(-1, TOP_K)[:, 0].tolist() == trained.tolist()
             if trained.size:
-                assert index in (TRAINED, RETRIED) and not filler
+                assert index in (TRAINED, RETRIED)
                 targets.extend(trained.tolist())
-    assert sum(sum(shard["opd_filler"]) for shard in shards) == 1
+    assert sum(list(shard["sample_indices"]).count(-1) for shard in shards) == 1
     assert sorted(targets) == sorted(token for *_, output in CALLS + CALLS[:3] for token in output)
