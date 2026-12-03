@@ -365,11 +365,13 @@ END = '{{"end":4,"t":{},"ok":false,"error":"SystemExit"}}\n'.format
 
 
 @pytest.mark.parametrize(
-    "end", [None, 1600.0, 1600.5, "damaged"], ids=["still_running", "ended_at_the_deadline", "ended_after", "damaged"]
+    "end",
+    [None, 1600.0, 1600.5, "damaged", "no_time", "vanished"],
+    ids=["still_running", "ended_at_the_deadline", "ended_after", "damaged", "no_time", "vanished"],
 )
 def test_the_pool_ends_only_the_final_verification_after_600_seconds_on_its_workers_clock(tmp_path, end):
     """The pool's poll finds only the final verification due after 600 s on the worker's clock, while it still runs;
-    a damaged line ends the attempt's timing for good."""
+    a damaged line, a time that is no number or a file that vanished ends the attempt's timing for good."""
     work = SimpleNamespace(path=tmp_path, dispatch=tmp_path / "dispatch", timing=0, inside=set(), verify=None)
     with (tmp_path / "timing.jsonl").open("w", buffering=1) as handle:
         handle.writelines(json.dumps(line) + "\n" for line in TIMING[:5])
@@ -382,11 +384,15 @@ def test_the_pool_ends_only_the_final_verification_after_600_seconds_on_its_work
         assert not native_pool.verify_due(work, 1599.9) and native_pool.verify_due(work, 1600.0)
         if end == "damaged":
             handle.write("\n" + END(1600.5))
+        elif end == "no_time":
+            handle.write('"t":null,"ok":false}\n')
+        elif end == "vanished":
+            (tmp_path / "timing.jsonl").unlink()
         elif end is not None:
             handle.write(END(end).removeprefix('{"end":4,'))
 
     assert native_pool.verify_due(work, 1600.2) == (end is None)
-    assert (native_pool.read_verify(work) is None) == (end == "damaged")
+    assert (native_pool.read_verify(work) is None) == (end in ("damaged", "no_time", "vanished"))
 
 
 RECOVERED = {"status": "infrastructure_error", "error": "Worker exited before terminal result"}
@@ -406,10 +412,12 @@ SOLVED = {"status": "completed", "correct": True}
         ("verify_timeout", END(1601.0), CLEANUP, "infrastructure_error"),
         ("pool_stop", END(1601.0), RECOVERED, "infrastructure_error"),
         (None, '{"end":5,\n' + END(1600.5), SOLVED, "completed"),
+        (None, '{"begin":6,"phase":"verify","parent":2,"t":null}\n' + END(1600.5), SOLVED, "completed"),
     ],
     ids=[
         "stopped_while_verifying", "stopped_and_killed", "exited_unstopped", "ended_at_the_deadline", "ended_after",
         "ended_after_with_a_cleanup_error", "stopped_with_a_cleanup_error", "pool_stop", "damaged_timing",
+        "verification_without_time",
     ],
 )
 def test_an_attempt_whose_verification_ran_out_trains_its_calls_as_a_verifier_error(

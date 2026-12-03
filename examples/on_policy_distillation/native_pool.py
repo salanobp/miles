@@ -26,6 +26,7 @@ Its workers start as the pipeline's own bounded steps (``ResourcePool``, 2 CPUs 
 import argparse
 import hashlib
 import json
+import math
 import os
 import signal
 import socket
@@ -76,12 +77,19 @@ def attempt_outcome(path: Path, response_usage, retry_responses) -> dict:
     return outcome
 
 
+def worker_time(value) -> float:
+    """A time read from a worker's ``timing.jsonl``; anything but a finite number makes its line damaged."""
+    if type(value) not in (int, float) or not math.isfinite(value):
+        raise ValueError(f"No worker time: {value!r}")
+    return value
+
+
 def read_verify(work: SimpleNamespace) -> list | None:
     """The attempt's final verification as ``[span, begin, end]`` on its worker's ``time.monotonic``, the end None
     while it runs: the last ``verify`` span inside ``adapter_run`` of the worker's ``timing.jsonl``
     (``common.PhaseTiming``), not the readiness check's under ``image_preflight``. Reads on from ``work.timing``, the
-    offset after the last complete line read; a file it cannot read or a damaged line ends the reading for good, and
-    the attempt has no verification the pool could time."""
+    offset after the last complete line read; a file it cannot read or that vanished after the first read, or a
+    damaged line, ends the reading for good, and the attempt has no verification the pool could time."""
     if work.timing is None:
         return None
     try:
@@ -95,14 +103,16 @@ def read_verify(work: SimpleNamespace) -> list | None:
             if "phase" in span and (span["phase"] == "adapter_run" or span["parent"] in work.inside):
                 work.inside.add(span["begin"])
                 if span["phase"] == "verify":
-                    work.verify = [span["begin"], span["t"], None]
+                    work.verify = [span["begin"], worker_time(span["t"]), None]
             elif "end" in span:
                 work.inside.discard(span["end"])
                 if work.verify is not None and span["end"] == work.verify[0]:
-                    work.verify[2] = span["t"]
+                    work.verify[2] = worker_time(span["t"])
         work.timing += len(lines)
     except FileNotFoundError:
-        pass
+        # the worker has not yet written its first line
+        if work.timing:
+            work.timing = work.verify = None
     except (OSError, ValueError, KeyError, TypeError):
         work.timing = work.verify = None
     return work.verify
@@ -286,6 +296,9 @@ def main():
             return None
         worker, timed_out = work.worker, reason == "timeout"
         killed = reason is not None and worker.poll() is None
+        if reason == "verify_timeout" and not killed:
+            # the worker ended by itself after verify_stoppable: the pool stops nothing
+            reason = work.reason = None
         stopped = time.monotonic()
         if killed and timed_out and work.kind == "prepare":
             # as shared_campaign's poll_preparation: the timeout receipt is a file in the evidence directory
