@@ -255,53 +255,42 @@ def test_the_forward_scores_only_target_rows_against_a_float64_reference(monkeyp
     assert ((grad - reference_grad).norm() / reference_grad.norm()).item() <= 1e-4
 
 
-def test_a_step_without_any_target_on_any_rank_is_skipped(monkeypatch):
-    """A step whose samples were all removed has no target on any rank: it runs no forward, no backward and no
-    optimizer step, and the rollout's next step trains on its own samples."""
-    samples, _ = _samples()
-    for sample in samples[:2]:
-        sample.remove_sample = True
-    trainer_args = _trainer_args(micro_batch_size=1, global_batch_size=2)
-    actor = _actor(_model(torch.float32), trainer_args)
-    _on_rank(monkeypatch, rank=0, dp_size=1)
-    monkeypatch.setattr(torch_native_actor.dist, "get_rank", lambda: 0)
-    monkeypatch.setattr(torch_native_actor.dist, "all_reduce", lambda counts, group: None)
-    [rollout_data] = _rollout_data_per_rank(samples, 1, trainer_args)
-    steps = []
-
-    runner = actor._step_runner()
-    data_iterator, num_microbatches = actor._score_rollout(runner, rollout_data)
-    assert num_microbatches == [2, 2]
-    actor._forward_backward_steps(
-        runner, data_iterator, num_microbatches, finish_step=lambda step_id, logs: steps.append((step_id, logs))
-    )
-    # step 0 holds the removed samples 0 and 1; step 1 the removed sample 2 and sample 3 with its single target
-    [(step_id, logs)] = steps
-    assert step_id == 1
-    values = torch.stack([log["values"] for log in logs])
-    assert values[:, 0].sum().item() == 1 and values.isfinite().all()
-
-
 # ----------------------------- an attempt's chains in one update -----------------------------
 
 DP = 4
 o0, o1, o2 = OUTPUTS
 # each attempt's answered calls as (call index, generated IDs); attempt 10 times out after a prompt rewrite, so its
-# calls pack into two chains: five chains of four rollouts on four DP ranks
+# calls pack into two chains: five chains of four rollouts on four DP ranks. Attempts 0 to 3 ended in an infrastructure
+# error before their first call, so the second step holds no target on any rank; the third trains again
 ATTEMPT_CALLS = {
     10: [(0, o0), (1, o1), (3, [STOP]), (4, o2)],
     11: [(0, o1)],
     12: [(0, o0[:20])],
     13: [(0, o2[:8])],
+    20: [(0, o2)],
+    21: [(0, o1[:12])],
+    22: [(0, o0[:5])],
+    23: [(0, o1)],
 }
+EMPTY_ATTEMPTS = range(4)
+STEPS = [[10, 11, 12, 13], list(EMPTY_ATTEMPTS), [20, 21, 22, 23]]
 
 
 def _native_attempts(path: Path) -> dict[int, Path]:
-    """The recorded attempts of ``ATTEMPT_CALLS``."""
-    for index in ATTEMPT_CALLS:
+    """The recorded attempts of ``EMPTY_ATTEMPTS`` and ``ATTEMPT_CALLS``."""
+    for index in [index for step in STEPS for index in step]:
         (path / str(index)).mkdir()
-    paths = {10: _timed_out_attempt(path / "10")}
-    for index, prompt, end_state in [(11, SYSTEM, "completed"), (12, TOOL_1, "truncated"), (13, TOOL_2, "completed")]:
+    paths = {index: _finish(path / str(index), "infrastructure_error", output_tokens=0) for index in EMPTY_ATTEMPTS}
+    paths[10] = _timed_out_attempt(path / "10")
+    for index, prompt, end_state in [
+        (11, SYSTEM, "completed"),
+        (12, TOOL_1, "truncated"),
+        (13, TOOL_2, "completed"),
+        (20, SYSTEM, "completed"),
+        (21, TOOL_1, "completed"),
+        (22, TOOL_2, "truncated"),
+        (23, SYSTEM, "completed"),
+    ]:
         [(call_index, output)] = ATTEMPT_CALLS[index]
         _record(path / str(index), call_index, prompt, output)
         paths[index] = _finish(path / str(index), end_state)
@@ -351,12 +340,20 @@ def _train_on_dp_rank(rank: int, root: str) -> None:
         actor.lr_scheduler = torch.optim.lr_scheduler.LambdaLR(actor.optimizer, lambda step: 1.0)
         scheduler_steps = actor.lr_scheduler.last_epoch
         params = list(model.parameters())
-        gradients, forwards, step_tokens, logs = [], [], [], []
+        gradients, forwards, step_tokens, logs, before, after = [], [], [], [], [], []
         actor.optimizer.register_step_pre_hook(
             lambda optimizer, args, kwargs: gradients.append(
                 torch.cat([p.grad.full_tensor().flatten() for p in params])
             )
         )
+
+        def weights_and_adam():
+            # this rank's shards of the weights and of AdamW's moments and step counts
+            tensors = [t for p in params for t in (p, *actor.optimizer.state[p].values())]
+            return torch.cat([getattr(t, "to_local", t.detach)().detach().flatten().float() for t in tensors])
+
+        actor.optimizer.register_step_pre_hook(lambda optimizer, args, kwargs: before.append(weights_and_adam()))
+        actor.optimizer.register_step_post_hook(lambda optimizer, args, kwargs: after.append(weights_and_adam()))
 
         def forward(batch):
             # each target's teacher tag with the token it predicts
@@ -386,6 +383,8 @@ def _train_on_dp_rank(rank: int, root: str) -> None:
             "num_microbatches": rollout_data["num_microbatches"],
             "forwards": forwards,
             "optimizer_steps": len(gradients),
+            # the weights and AdamW's state the empty step left
+            "empty_step_kept_the_update": torch.equal(after[0], before[1]),
             "scheduler_steps": actor.lr_scheduler.last_epoch - scheduler_steps,
             "step_tokens": [counts.tolist() for counts in step_tokens],
             "logs": logs,
@@ -403,7 +402,8 @@ def test_an_attempts_chains_train_in_one_update_with_rows_without_targets_fillin
     micro-batch. The rollout side fills the step with three short rows without targets or teacher rows, so every rank
     runs two micro-batches and the step stays one update: four processes each take one optimizer and one scheduler
     step, every recorded target is trained once, and the gradient and the logged KL are those of the unpadded step over
-    its target count."""
+    its target count. The next step holds four attempts without any target: no rank runs its forward, and neither the
+    weights nor AdamW nor the scheduler move on it; the third step trains again."""
     paths = _native_attempts(tmp_path)
 
     async def run_attempt(args, sample):
@@ -422,12 +422,16 @@ def test_an_attempts_chains_train_in_one_update_with_rows_without_targets_fillin
         rewards_normalization=False,
     )
     groups, tags = [], {}
-    for index in ATTEMPT_CALLS:
+    for index in [index for step in STEPS for index in step]:
         sample = Sample(index=index, metadata={"family": "r2e_gym", "task_id": f"task-{index}"})
         generate_input = GenerateFnInput(
             state=SimpleNamespace(args=args), sample=sample, sampling_params={}, evaluation=False
         )
         chains = asyncio.run(native_attempt.generate(generate_input)).samples
+        groups.append([chains])
+        if index in EMPTY_ATTEMPTS:
+            # one row without targets, which generate already gave its reward
+            continue
         # the teacher scorer's rows (its own tests below), each tagged with its target
         for chain in chains:
             targets = [
@@ -441,14 +445,13 @@ def test_an_attempts_chains_train_in_one_update_with_rows_without_targets_fillin
                 chain_tags
             )
             chain.reward = 0.0
-        groups.append([chains])
     source = Counter(
         (index, call, offset, token)
         for index, calls in ATTEMPT_CALLS.items()
         for call, output in calls
         for offset, token in enumerate(output)
     )
-    step_tokens = sum(source.values())
+    step_tokens = [sum(n for (index, *_), n in source.items() if index in step) for step in STEPS]
 
     # the rollout side splits by the trainer's parallel config
     _on_rank(monkeypatch, rank=0, dp_size=DP)
@@ -458,8 +461,9 @@ def test_an_attempts_chains_train_in_one_update_with_rows_without_targets_fillin
     samples, metadata = postprocess_rollout_data(args, groups, train_parallel_config=config)
     train_data = convert_samples_to_train_data(args, samples, metadata, None, None)
     shards = split_train_data_by_dp(args, train_data, config)
-    assert train_data["sample_indices"] == [10, 10, 11, 12, 13] and "opd_filler" not in train_data
-    assert [shard["num_microbatches"] for shard in shards] == [[2]] * DP
+    assert train_data["sample_indices"] == [10, 10, 11, 12, 13, 0, 1, 2, 3, 20, 21, 22, 23]
+    assert "opd_filler" not in train_data
+    assert [shard["num_microbatches"] for shard in shards] == [[2, 1, 1]] * DP
     assert sum(sum(shard["opd_filler"]) for shard in shards) == 3
     assert not any("dynamic_global_batch_size" in shard for shard in shards)
     for rank, shard in enumerate(shards):
@@ -477,9 +481,10 @@ def test_an_attempts_chains_train_in_one_update_with_rows_without_targets_fillin
     results = [pickle.loads((tmp_path / f"result_{rank}.pkl").read_bytes()) for rank in range(DP)]
 
     for result in results:
-        assert result["num_microbatches"] == [2] and len(result["forwards"]) == 2
-        assert result["optimizer_steps"] == 1 and result["scheduler_steps"] == 1
-        assert result["step_tokens"] == [[step_tokens]]
+        assert result["num_microbatches"] == [2, 1, 1] and len(result["forwards"]) == 3
+        assert result["optimizer_steps"] == 2 and result["scheduler_steps"] == 2
+        assert result["empty_step_kept_the_update"]
+        assert step_tokens[1] == 0 and result["step_tokens"] == [step_tokens]
     # every recorded target, each with the token it was generated as, trained once
     consumed = Counter(
         (*tags[tag], token) for result in results for forward in result["forwards"] for tag, token in forward
@@ -487,26 +492,28 @@ def test_an_attempts_chains_train_in_one_update_with_rows_without_targets_fillin
     assert consumed == source
     # the train-token rows: each chain once, and the filler rows of two tokens without a target
     rows = [row for result in results for row in result["rows"]]
-    assert sorted(row[0] for row in rows if not row[2]) == [10, 10, 11, 12, 13]
+    assert sorted(row[0] for row in rows if not row[2]) == [*EMPTY_ATTEMPTS, 10, 10, 11, 12, 13, 20, 21, 22, 23]
+    assert all(row[3] == 0 for row in rows if row[0] in EMPTY_ATTEMPTS)
     assert [row for row in rows if row[2]] == [(-1, 2, True, 0)] * 3
 
-    # the reference: the unpadded step, each chain's forward on its own over the step's target count
+    # the reference: the unpadded first step, each chain's forward on its own over the step's target count
     _on_rank(monkeypatch, rank=0, dp_size=1)
     trainer_args = _dp_args()
-    [rollout_data] = _rollout_data_per_rank(samples, 1, trainer_args)
+    chains = [sample for sample in samples if sample.index in STEPS[0]]
+    [rollout_data] = _rollout_data_per_rank(chains, 1, trainer_args)
     data_iterator = data_module.DataIterator(rollout_data, micro_batch_size=1)
     model = _model(torch.float32)
     actor = _actor(model, trainer_args)
-    kl = sum(actor._forward(_batch(data_iterator)).sum() for _ in samples)
+    kl = sum(actor._forward(_batch(data_iterator)).sum() for _ in chains)
     params = list(model.parameters())
-    reference = torch.cat([grad.flatten() for grad in torch.autograd.grad(kl / step_tokens, params)])
+    reference = torch.cat([grad.flatten() for grad in torch.autograd.grad(kl / step_tokens[0], params)])
 
     gradient = results[0]["gradient"]
     assert reference.norm() > 0
     assert ((gradient - reference).norm() / reference.norm()).item() <= 1e-4
     for result in results:
-        [logged] = result["logs"]
-        assert abs(logged["sparse_reverse_kl"] - kl.item() / step_tokens) <= 2e-5
+        logged, _ = result["logs"]
+        assert abs(logged["sparse_reverse_kl"] - kl.item() / step_tokens[0]) <= 2e-5
 
 
 # ----------------------------- teacher scorer -----------------------------
