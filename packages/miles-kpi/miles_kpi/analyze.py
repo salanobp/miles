@@ -359,13 +359,28 @@ def log_records(patterns, marker):
     return records
 
 
+def members(c):
+    """The native call indices a teacher line scores: call_index up to miles 81d9900a76, call_indices (one call or a
+    pair in one physical request) after it; None without either."""
+    if c.get("call_indices"):
+        return list(c["call_indices"])
+    return [c["call_index"]] if c.get("call_index") is not None else None
+
+
+def work(c):
+    """Teacher positions a line delivered: positions up to miles 81d9900a76, physical_positions (the cut rows between
+    pair members included) after it."""
+    return c["positions"] if "positions" in c else c["physical_positions"]
+
+
 def native_calls(calls):
     """One entry per native call: the HTTP chunks of a long call suffix share (sample_index, call_index) and the
     original prompt length, and the call is done with its last chunk. A line without call_index is a call of its own.
+    A paired line (call_indices) is one physical request and one entry.
     """
     out = {}
     for i, c in enumerate(calls):
-        key = (c.get("sample_index"), c["call_index"]) if c.get("call_index") is not None else i
+        key = (c.get("sample_index"), tuple(members(c))) if members(c) is not None else i
         call = out.setdefault(key, dict(c))
         call["t_done"] = max(call["t_done"], c["t_done"])
     return list(out.values())
@@ -387,7 +402,9 @@ def teacher_kpis(calls, by_id, checked, lo, hi, ka):
     # bound. Pairs come from the client's call list: a pair without both server records or without cached_tokens is
     # uncovered, never a miss. Only neighbor calls (i, i + 1) are compared (AP-4 review R1) and the scorer sends one
     # request per call in order, so a pair is one only with both call indices and the second the next one (Planner
-    # 00:47); any other pair is none, like one of a mismatched attempt.
+    # 00:47); any other pair is none, like one of a mismatched attempt. A paired line holds two members in one request
+    # and has no cache transition inside; the transition between two physical requests is from the last member of the
+    # first to the first member of the next (Planner 16:56).
     attempts, reusable, hit, pairs, covered, unchecked = {}, 0, 0, 0, 0, 0
     for c in calls:
         if c.get("sample_index") is not None:
@@ -400,10 +417,7 @@ def teacher_kpis(calls, by_id, checked, lo, hi, ka):
         for prev, call in zip(chain, chain[1:], strict=False):
             if not lo <= call["t_done"] < hi:
                 continue
-            if (
-                None in (prev.get("call_index"), call.get("call_index"))
-                or call["call_index"] != prev["call_index"] + 1
-            ):
+            if None in (members(prev), members(call)) or members(call)[0] != members(prev)[-1] + 1:
                 continue
             pairs += 1
             before, now = by_id.get(prev.get("request_id")), by_id.get(call.get("request_id"))
@@ -423,10 +437,10 @@ def teacher_kpis(calls, by_id, checked, lo, hi, ka):
         "status": "INSTRUMENTED",
         "calls_done_in_window": len(done),
         "megabytes_per_wall_second": sum(c["response_bytes"] for c in done) / 1e6 / (hi - lo),
-        "positions_per_wall_second": sum(c["positions"] for c in done) / (hi - lo),
+        "positions_per_wall_second": sum(work(c) for c in done) / (hi - lo),
         "share_of_wall_time_with_open_call": union(clipped(overlapping, lo, hi)) / (hi - lo),
         "calls_in_flight": sampled(overlapping, lo, hi, ka),
-        "positions": ka.dist([c["positions"] for c in done]),
+        "positions": ka.dist([work(c) for c in done]),
         "prefix_tokens": ka.dist([c["prefix_tokens"] for c in done if c.get("prefix_tokens") is not None]),
         "response_megabytes": ka.dist([c["response_bytes"] / 1e6 for c in done]),
         "round_trip_seconds": ka.dist([c["t_done"] - c["t_send"] for c in done]),
@@ -796,13 +810,13 @@ def pack_kpis(packs, calls, dropped, lo, hi):
     reach the teacher, a line without the field is counted apart) and no teacher rejection dropped (not the calls
     ending in the window of the horizon histogram): of their native calls ('calls', those without generated IDs
     included) the (sample_index, call_index) pairs with an 'opd_teacher_call' line anywhere in the log; a line without
-    call_index pairs with no call and marks its attempt as unpaired."""
+    call_index pairs with no call and marks its attempt as unpaired; a paired line covers both members."""
     scored, unpaired = {}, set()
     for c in calls:
-        if c.get("call_index") is None:
+        if members(c) is None:
             unpaired.add(c["sample_index"])
         else:
-            scored.setdefault(c["sample_index"], set()).add(c["call_index"])
+            scored.setdefault(c["sample_index"], set()).update(members(c))
     out = {}
     for pack in (p for p in packs if lo <= p["t"] < hi):
         row = out.setdefault(
@@ -968,8 +982,8 @@ def rejection_kpis(calls, rejections, settled, lo, hi):
         row["rejected_response_bytes"] = sum(r["response_bytes"] for r in here)
         row["scored_calls_of_dropped_attempts"] = f"{sum(c['sample_index'] in dropped for c in own)} / {len(own)}"
         row["scored_positions_of_dropped_attempts"] = (
-            f"{sum(c['positions'] for c in answers if c['sample_index'] in dropped)} / "
-            f"{sum(c['positions'] for c in answers)}"
+            f"{sum(work(c) for c in answers if c['sample_index'] in dropped)} / "
+            f"{sum(work(c) for c in answers)}"
         )
     return out
 
