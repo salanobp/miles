@@ -45,6 +45,7 @@ class FakeRolloutExecutor:
         self.generation_gates: dict[int, asyncio.Event] = {}
         self.generation_errors: list[BaseException | None] = []
         self.generation_packs: list[RolloutDataPack] = []
+        self.students_done: defaultdict[int, asyncio.Event] = defaultdict(asyncio.Event)
         self.get = FakeRemoteMethod(self._get)
         self.eval = FakeRemoteMethod(self._eval)
         self.save = FakeRemoteMethod(self._save)
@@ -54,6 +55,8 @@ class FakeRolloutExecutor:
 
     async def _get(self, rollout_id: int) -> RolloutDataPack:
         self.events.append(f"generate_start:{rollout_id}")
+        # as a cohort's student phase, which only a begun get ends; the gate then holds the rest of the generation
+        self.students_done[rollout_id].set()
         if (gate := self.generation_gates.get(rollout_id)) is not None:
             await gate.wait()
         if self.generation_errors and (error := self.generation_errors.pop(0)) is not None:
@@ -62,6 +65,9 @@ class FakeRolloutExecutor:
         pack = self.generation_packs.pop(0) if self.generation_packs else RolloutDataPack()
         self.events.append(f"generate_done:{rollout_id}")
         return pack
+
+    async def wait_student_done(self, rollout_id: int) -> None:
+        await self.students_done[rollout_id].wait()
 
     async def _eval(self, rollout_id: int, **_kwargs: Any) -> None:
         self.events.append(f"eval:{rollout_id}")

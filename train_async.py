@@ -91,13 +91,22 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         await inference_controller.prepare_rollout(rollout_id)
         return await rollout_executor.get(rollout_id)
 
+    async def wait_student_done(rollout_id, generation):
+        # its students are done, or its generation failed first, maybe before the executor's get began
+        students = asyncio.ensure_future(rollout_executor.wait_student_done(rollout_id))
+        await asyncio.wait([students, generation], return_when=asyncio.FIRST_COMPLETED)
+        if generation.done() and (error := generation.exception()) is not None:
+            students.cancel()
+            raise error
+        await students
+
     # async train loop.
     rollout_data_next_future = await eager_create_task(prepare_and_generate(args.start_rollout_id))
     # with --opd-cohort-overlap, the rollout after the next one, started once the next one's students are done
     rollout_data_ahead_future = None
     if args.opd_cohort_overlap and args.start_rollout_id + 1 < args.num_rollout:
         # the first boundary: the second rollout's students start on the first one's weights
-        await rollout_executor.wait_student_done(args.start_rollout_id)
+        await wait_student_done(args.start_rollout_id, rollout_data_next_future)
         rollout_data_ahead_future = await eager_create_task(prepare_and_generate(args.start_rollout_id + 1))
     for rollout_id in range(args.start_rollout_id, args.num_rollout):
         # Sync the last generation
@@ -166,7 +175,7 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             if args.opd_cohort_overlap:
                 # the next rollout's students are done; its teacher work goes on while the weights ship
                 if rollout_data_next_future is not None:
-                    await rollout_executor.wait_student_done(rollout_id + 1)
+                    await wait_student_done(rollout_id + 1, rollout_data_next_future)
             elif not args.fully_async:
                 # sync generate before update weights to prevent update weight in the middle of generation
                 rollout_data_curr_ref = (await x) if (x := rollout_data_next_future) is not None else None

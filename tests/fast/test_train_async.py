@@ -223,6 +223,55 @@ class TestPipelinedGeneration:
         assert events.index("update_weights:1") < events.index("generate_start:2")
         assert components.actor_model.trained == [0, 1, 2]
 
+    @pytest.mark.parametrize("failing", [0, 1])
+    async def test_cohort_overlap_raises_a_rollout_failure_before_its_executor_get(
+        self, monkeypatch: pytest.MonkeyPatch, failing: int
+    ):
+        """Such a rollout never ends its student phase, so the driver must raise its error instead of waiting on it."""
+        events: list[str] = []
+        args = _make_args(opd_cohort_overlap=True, num_rollout=3, update_weights_interval=1)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        prepare_rollout = components.inference_controller.prepare_rollout
+
+        async def failing_prepare_rollout(rollout_id: int) -> None:
+            await prepare_rollout(rollout_id)
+            # a controller RPC that fails after the driver began to wait on this rollout's students
+            await asyncio.sleep(0.1)
+            if rollout_id == failing:
+                raise ConnectionError(f"prepare_rollout {rollout_id}")
+
+        monkeypatch.setattr(components.inference_controller, "prepare_rollout", failing_prepare_rollout)
+
+        # rollout 0 fails at the first student boundary, rollout 1 at the one after rollout 0 trained
+        with pytest.raises(ConnectionError, match=f"prepare_rollout {failing}"):
+            await asyncio.wait_for(with_disposer(train_async_driver.train, _startup_info(args)), timeout=10)
+
+        assert f"generate_start:{failing}" not in events
+        assert components.actor_model.trained == list(range(failing))
+
+    async def test_cohort_overlap_raises_a_failed_rollout_while_the_next_one_runs(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        """A failed rollout ends the driver with its error although the rollout after it still generates."""
+        events: list[str] = []
+        args = _make_args(opd_cohort_overlap=True, num_rollout=3, update_weights_interval=1)
+        components = _install_driver_fakes(monkeypatch, args, events)
+        executor = components.rollout_executor
+        executor.generation_gates = {1: asyncio.Event(), 2: asyncio.Event()}
+        executor.generation_errors = [None, RuntimeError("rollout 1 failed")]
+
+        driver = asyncio.create_task(with_disposer(train_async_driver.train, _startup_info(args)))
+        # rollout 2 starts on the weights rollout 0 trained, while rollout 1 is still held
+        await asyncio.wait_for(executor.students_done[2].wait(), timeout=10)
+        executor.generation_gates[1].set()
+
+        with pytest.raises(RuntimeError, match="rollout 1 failed"):
+            await asyncio.wait_for(driver, timeout=10)
+
+        assert "generate_done:2" not in events
+        assert components.actor_model.trained == [0]
+        executor.generation_gates[2].set()
+
 
 class TestCriticValuesHandoff:
     async def test_async_critic_outputs_reach_the_actor_and_are_released_after_training(
