@@ -1,0 +1,218 @@
+"""One rollout of native attempts along the production rollout function: ``InferenceRolloutFn`` draws its attempts once,
+``generate_and_rm`` runs each through ``native_attempt.generate`` against a stand-in executor, which publishes the done
+records of recorded attempts through the native accounting, and scores the trainable ones with
+``opd_sparse_teacher.reward_func`` against a stand-in teacher; the rollout's prefilters keep every attempt, trained or
+not, and the rollout side converts and splits the batch for two DP ranks.
+"""
+
+import json
+import os
+import threading
+from pathlib import Path
+
+import numpy as np
+import orjson
+import requests
+import torch
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from tests.fast.backends.fsdp_utils.test_sparse_reverse_kl_step import VOCAB, _on_rank, _wire_response
+from tests.fast.examples.on_policy_distillation.test_native_attempt import NUDGE, SYSTEM, TOOL_1, TOOL_2, _done
+from tests.fast.examples.on_policy_distillation.test_native_attempt import _finish, _record
+from tests.fast.fixtures.rollout_fixtures import _build_args, _with_miles_router, _write_jsonl
+from tests.fast.rollout.inference_rollout.integration.utils import MODULAR_ROLLOUT_BASE_ARGV, load_and_call_train
+
+from examples.on_policy_distillation import native_pool
+from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
+from miles.backends.training_utils.loss.hub.sparse_reverse_kl import TOP_K
+from miles.ray.rollout.rollout_data_conversion import postprocess_rollout_data
+from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data, split_train_data_by_dp
+from miles.utils.function_registry import load_function
+from miles.utils.http_utils import find_available_port
+from miles.utils.misc import SingletonMeta
+from miles.utils.test_utils.mock_sglang_server import with_mock_server
+from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
+from miles.utils.types import Sample
+
+# the attempts by the sample index the rollout draws: 0 ended in an infrastructure error after one answered call, 1
+# trains three chains (calls 2 and 3 start new ones), 2 lost the answer of its middle call, 3 is attempt 1 without its
+# last call and the teacher rejects its second chain, 4 never started, and 5 has no answer with generated IDs; 0 and 1
+# run the same task
+ATTEMPTS = 6
+TRAINED, REJECTED, NEVER_STARTED = 1, 3, 4
+CALLS = [
+    (0, SYSTEM, [21, 22, 23]),
+    (1, SYSTEM + [21, 22, 23] + TOOL_1, [24, 25]),
+    (2, TOOL_2, [26]),
+    (3, NUDGE, [27, 28, 29]),
+]
+
+
+def _attempts(path: Path) -> dict[int, Path]:
+    paths = {index: path / str(index) for index in range(ATTEMPTS) if index != NEVER_STARTED}
+    for attempt in paths.values():
+        attempt.mkdir()
+    _record(paths[0], 0, SYSTEM, [11, 12, 13])
+    _finish(paths[0], "infrastructure_error", output_tokens=3)
+    for index, calls in [(TRAINED, CALLS), (REJECTED, CALLS[:3])]:
+        for call_index, prompt, output in calls:
+            _record(paths[index], call_index, prompt, output)
+        _finish(paths[index], "completed", output_tokens=sum(len(output) for *_, output in calls))
+    _record(paths[2], 0, SYSTEM, [31])
+    _record(paths[2], 1, SYSTEM + [31] + TOOL_1, None)
+    _record(paths[2], 2, SYSTEM + [31] + TOOL_1 + [32] + TOOL_2, [33])
+    _finish(paths[2], "completed", output_tokens=3)
+    _record(paths[5], 0, SYSTEM, [], status=400)
+    _finish(paths[5], "completed", output_tokens=0)
+    return paths
+
+
+def _executor(native: Path, attempts: dict[int, Path], stop: threading.Event):
+    """A pool that takes every ticket as ``native_pool`` does and publishes its attempt's done record at once."""
+    running = native / "running" / "job-1"
+    while not stop.wait(0.2):
+        for ticket in native.glob("tickets/[!.]*.json"):
+            os.rename(ticket, running / ticket.name)
+            claimed = json.loads((running / ticket.name).read_text())
+            index = claimed["sample_index"]
+            outcome = (
+                {"end_state": None, "reason": "step_start_refused"} if index == NEVER_STARTED else _done(attempts[index])
+            )
+            record = {**claimed, "name": ticket.stem, "job": "job-1", "host": "stand-in", "stop_reason": None}
+            native_pool.write_json(native / "done" / ticket.name, {**record, **outcome})
+            (running / ticket.name).unlink()
+
+
+def _teacher(answered: list) -> FastAPI:
+    """The patched SGLang's prefill: each scored position's first Top-512 ID is the token it predicts, so a row tells
+    its target. It rejects the chain of attempt ``REJECTED`` that starts at ``TOOL_2`` as too long."""
+    g = torch.Generator().manual_seed(0)
+    base = 2 * torch.randn(VOCAB, generator=g, dtype=torch.float64)
+    app = FastAPI()
+
+    @app.post("/generate")
+    async def generate(http_request: Request):
+        request = orjson.loads(await http_request.body())
+        tokens = request["input_ids"]
+        rejected = request["cache_salt"] == str(REJECTED) and tokens[: len(TOOL_2)] == TOOL_2
+        answered.append((request["cache_salt"], len(tokens), 400 if rejected else 200))
+        if rejected:
+            return JSONResponse({"error": {"message": "longer than the context"}}, status_code=400)
+        teacher = {}
+        for position in range(request["logprob_start_len"] + 1, len(tokens)):
+            teacher[position] = base.clone()
+            teacher[position][tokens[position]] += 30
+        return JSONResponse(_wire_response(request, teacher, f"req-{len(answered)}"))
+
+    return app
+
+
+def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, monkeypatch):
+    native = tmp_path / "native"
+    for directory in ("tickets", "done", "stop", "pools", "running/job-1"):
+        (native / directory).mkdir(parents=True)
+    attempts = _attempts(tmp_path)
+    data_path = str(tmp_path / "data.jsonl")
+    tasks = ["task-a", "task-a", "task-b", "task-c", "task-d", "task-e"]
+    # the harness reads a label key, which the production prompt data lacks
+    rows = [{"input": task, "label": None, "metadata": {"family": "r2e_gym", "task_id": task}} for task in tasks]
+    _write_jsonl(data_path, rows)
+
+    answered = []
+    teacher = UvicornThreadServer(_teacher(answered), host="127.0.0.1", port=find_available_port(24000))
+    stop = threading.Event()
+    executor = threading.Thread(target=_executor, args=(native, attempts, stop), daemon=True)
+    SingletonMeta.clear_all_instances()
+    teacher.start()
+    executor.start()
+    try:
+        with with_mock_server() as mock_server:
+            # the production flags of miles-cmd.sh that reach the rollout and its split
+            extra_argv = MODULAR_ROLLOUT_BASE_ARGV + [
+                "--custom-generate-function-path",
+                "examples.on_policy_distillation.native_attempt.generate",
+                "--opd-native-dir",
+                str(native),
+                "--opd-native-students",
+                "1",
+                "--custom-rm-path",
+                "miles.rollout.opd_sparse_teacher.reward_func",
+                "--rm-url",
+                f"{teacher.url}/generate",
+                "--loss-type",
+                "sparse_reverse_kl",
+                "--calculate-per-token-loss",
+                "--micro-batch-size",
+                "1",
+                "--global-batch-size",
+                str(ATTEMPTS),
+                "--rollout-batch-size",
+                str(ATTEMPTS),
+                "--no-rollout-shuffle",
+            ]
+            args = _build_args(data_path=data_path, router_port=find_available_port(20000), extra_argv=extra_argv)
+            with _with_miles_router(args) as router:
+                requests.post(f"{router.url}/add_worker", params={"url": mock_server.url}, timeout=5.0).raise_for_status()
+                data_source = load_function(args.data_source_path)(args)
+                drawn, get_samples = [], data_source.get_samples
+
+                def draw(num_samples):
+                    groups = get_samples(num_samples)
+                    drawn.append([sample.index for group in groups for sample in group])
+                    return groups
+
+                data_source.get_samples = draw
+                output = load_and_call_train(args, data_source)
+    finally:
+        stop.set()
+        teacher.stop()
+        SingletonMeta.clear_all_instances()
+
+    # one draw of the rollout's attempts, and one result for each of them: no replacement
+    assert drawn == [list(range(ATTEMPTS))]
+    samples = [group[0] if isinstance(group[0], list) else group for group in output.samples]
+    assert [[chain.index for chain in chains] for chains in samples] == [[0], [1] * 3, [2], [3] * 2, [4], [5]]
+    for index, chains in enumerate(samples):
+        assert [chain.lineage.source_sample_index for chain in chains] == [index] * len(chains)
+        assert all(chain.reward == 0.0 for chain in chains)
+        if index == TRAINED:
+            assert all(chain.status == Sample.Status.COMPLETED and not chain.remove_sample for chain in chains)
+            continue
+        for chain in chains:
+            assert (chain.tokens, chain.loss_mask, chain.metadata["opd_calls"]) == ([0, 0], [0], [])
+            assert chain.status == Sample.Status.FAILED and chain.remove_sample
+            assert chain.teacher_top_ids.shape == (0, TOP_K) and chain.teacher_extra_log_probs.shape[0] == 0
+    # the teacher scored only the trainable attempts, each call once by its prefix length; the rejected attempt's
+    # answered first chain stays counted as teacher work
+    trained = [("1", 43, 200), ("1", 75, 200), ("1", 21, 200), ("1", 15, 200)]
+    assert sorted(answered) == sorted(trained + [("3", 43, 200), ("3", 75, 200), ("3", 21, 400)])
+
+    # the rollout side: nine rows of six attempts in one step, a filler row evens out the two DP ranks; every row's
+    # teacher rows are its targets, and only attempt 1 has any
+    _on_rank(monkeypatch, rank=0, dp_size=2)
+    trainer = object.__new__(FSDPTrainRayActor)
+    trainer.args = args
+    config = trainer.train_parallel_config
+    rows, metadata = postprocess_rollout_data(args, output.samples, train_parallel_config=config)
+    train_data = convert_samples_to_train_data(args, rows, metadata, None, None)
+    shards = split_train_data_by_dp(args, train_data, config)
+    assert train_data["rollout_ids"] == [0, 1, 1, 1, 2, 3, 3, 4, 5] and "opd_filler" not in train_data
+    assert [shard["num_microbatches"] for shard in shards] == [[5], [5]]
+    targets = []
+    for shard in shards:
+        for index, tokens, length, mask, top_ids, filler in zip(
+            shard["sample_indices"],
+            shard["tokens"],
+            shard["response_lengths"],
+            shard["loss_masks"],
+            shard["teacher_top_ids"],
+            shard["opd_filler"],
+            strict=True,
+        ):
+            trained = np.asarray(tokens[len(tokens) - length :])[np.asarray(mask, bool)]
+            assert np.asarray(top_ids).reshape(-1, TOP_K)[:, 0].tolist() == trained.tolist()
+            if trained.size:
+                assert index == TRAINED and not filler
+                targets.extend(trained.tolist())
+    assert sum(sum(shard["opd_filler"]) for shard in shards) == 1
+    assert sorted(targets) == sorted(token for *_, output in CALLS for token in output)
