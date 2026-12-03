@@ -16,6 +16,7 @@ import bisect
 import glob
 import json
 import math
+import os
 import sys
 from datetime import datetime
 from pathlib import Path
@@ -513,12 +514,19 @@ def worker_timing(timings, patterns, lo, hi, last, ka):
     }
 
 
-def native_outcomes(timings, lo, hi, gpus):
+def native_outcomes(timings, lo, hi, gpus, done_dir):
     """Native results beside the attempt timing.jsonl, by rollout-pipeline live_kpis' rule: finished when result.json
     was persisted, valid if completed and not stopped, `correct` boolean, validation eligible and no quarantine. While
-    a finished attempt lacks its validation or its persist time the rate stays missing, never a lower count."""
+    a finished attempt lacks its validation or its persist time the rate stays missing, never a lower count.
+    A done record with `verify_timeout` (miles 791a17d9fe, 600-s cap on the final verify) has no verdict, even when a
+    verify that ended late by itself left `correct` in result.json (Coder 06:32)."""
     from live_kpis import result_time
 
+    late = set()
+    for record in done_dir.glob("[0-9]*.json"):  # prepare-*.json are readiness records
+        value = json.loads(record.read_text())
+        if "verify_timeout" in value and value.get("attempt_path"):
+            late.add(os.path.realpath(value["attempt_path"]))
     out = {}
     for path, _, _ in timings:
         attempt = path.parent
@@ -531,6 +539,7 @@ def native_outcomes(timings, lo, hi, gpus):
                 "native_valid": 0,
                 "missing_validation": 0,
                 "missing_result_timestamp": 0,
+                "verify_timeout_without_verdict": 0,
                 "by_status": {},
             },
         )
@@ -548,8 +557,11 @@ def native_outcomes(timings, lo, hi, gpus):
         row["finished"] += 1
         row["by_status"][value["status"]] = row["by_status"].get(value["status"], 0) + 1
         row["missing_validation"] += audit is None
+        timed_out = os.path.realpath(attempt) in late
+        row["verify_timeout_without_verdict"] += timed_out
         row["native_valid"] += bool(
-            audit is not None
+            not timed_out
+            and audit is not None
             and not stopped
             and value["status"] == "completed"
             and type(value.get("correct")) is bool
@@ -1683,7 +1695,7 @@ def main():
         "optimizer_steps": None if lossy else len(optimizer_steps),
         "throughput": throughput(updates, done, rollout_tokens, partial_tokens, lossy, len(visible), lo, hi, ka),
         "micro_batches": micro_batch_kpis(processes, finished, updates, done, rollout_tokens, lossy, lo, hi, ka),
-        "native_outcomes": native_outcomes(timings, lo, hi, len(visible)),
+        "native_outcomes": native_outcomes(timings, lo, hi, len(visible), args.kpi.parent / "native/done"),
         "memory": (
             {
                 "samples": len(window_memory),

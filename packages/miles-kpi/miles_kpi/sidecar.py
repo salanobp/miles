@@ -128,7 +128,7 @@ def main():
                 subprocess.Popen(
                     [
                         "nvidia-smi",
-                        "--query-gpu=timestamp,index,utilization.gpu,memory.used,power.draw",
+                        "--query-gpu=timestamp,index,utilization.gpu,memory.used,power.draw,clocks.sm,clocks.max.sm,power.limit,temperature.gpu,clocks_throttle_reasons.active",
                         "--format=csv,noheader,nounits",
                         "-lms",
                         "1000",
