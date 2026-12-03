@@ -89,7 +89,7 @@ def _samples() -> tuple[list[Sample], list[torch.Tensor]]:
         tokens = torch.randint(1, VOCAB, (prompt + len(mask),), generator=g)
         targets = [prompt + j for j, one in enumerate(mask) if one]
         teacher = 2 * torch.randn(len(targets), VOCAB, generator=g, dtype=torch.float64)
-        teacher[torch.arange(len(targets)), tokens[targets]] += 30  # each row's first Top-512 ID is its target
+        teacher[torch.arange(len(targets)), tokens[targets]] += 30  # each row's first Top-64 ID is its target
         top_ids, top_logprobs, specials, tail = _teacher_rows(teacher)
         sample = make_sample(
             index=index, tokens=tokens.tolist(), response_length=len(mask), loss_mask=list(mask), reward=0.0
@@ -297,7 +297,7 @@ def _native_attempts(path: Path) -> dict[int, Path]:
 
 
 def _tagged_teacher_rows(tags: list[int]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """One teacher row per tag whose first Top-512 ID is the tag, so a consumed row tells its target."""
+    """One teacher row per tag whose first Top-64 ID is the tag, so a consumed row tells its target."""
     g = torch.Generator().manual_seed(tags[0])
     parts = []
     for chunk in torch.tensor(tags).split(64):
@@ -532,9 +532,9 @@ ATTEMPT = 7
 
 
 def _wire_response(request: dict, teacher_by_position: dict[int, torch.Tensor], request_id: str) -> dict:
-    """What the patched SGLang returns for a prefill whose targets follow ``logprob_start_len``."""
+    """What the patched SGLang returns for a prefill whose targets follow ``logprob_start_len``: Top-512 rows."""
     tokens, start = request["input_ids"], request["logprob_start_len"] + 1
-    rows = _teacher_rows(torch.stack([teacher_by_position[p] for p in range(start, len(tokens))]))
+    rows = _teacher_rows(torch.stack([teacher_by_position[p] for p in range(start, len(tokens))]), top=512)
     top_ids, top_logprobs, specials, tail = (row.numpy() for row in rows)
     tail_slot = request["token_ids_logprob"]
     extra = np.concatenate([specials, tail[:, None]], axis=1)
@@ -627,8 +627,15 @@ def _attempt() -> tuple[list[Sample], dict[int, torch.Tensor]]:
 
 def test_the_scorer_decodes_each_calls_rows_in_mask_order_and_logs_one_line_per_request(caplog):
     chains, teacher_by_position = _attempt()
-    # The first scored row must count this special only once, even though it also occurs in the Top-512.
+    # The first scored row must count this special only once, even though it also occurs in the Top-64.
     teacher_by_position[5][SPECIAL_IDS.start] = 18.0
+    # Specials on the teacher's ranks 64, 65, 512 and 513: the first stays in the Top-64, the next two must not fold
+    # into the tail and the last is outside the teacher's Top-512, so each keeps its own slot.
+    row = teacher_by_position[12]
+    for rank, special in zip([64, 65, 512, 513], SPECIAL_IDS[1:5], strict=True):
+        other = int(row.argsort(descending=True)[rank - 1])
+        row[[other, special]] = row[[special, other]]
+    assert row.argsort(descending=True)[[63, 64, 511, 512]].tolist() == list(SPECIAL_IDS[1:5])
     with caplog.at_level(logging.INFO, logger=opd_sparse_teacher.__name__):
         rewards, requests = _score(chains, teacher_by_position)
 
@@ -650,8 +657,9 @@ def test_the_scorer_decodes_each_calls_rows_in_mask_order_and_logs_one_line_per_
         )
         assert chain.teacher_top_ids.tobytes() == top_ids.astype("<i4").tobytes()
         assert chain.teacher_top_log_probs.tobytes() == top_logprobs.astype("<f4").tobytes()
-        extra = np.concatenate([specials, tail[:, None]], axis=1).astype("<f4")
-        assert chain.teacher_extra_log_probs.tobytes() == extra.tobytes()
+        assert chain.teacher_extra_log_probs[:, :-1].tobytes() == specials.astype("<f4").tobytes()
+        # the Top-512's other ranks folded into the teacher's tail: the mass outside the Top-64 and the specials
+        np.testing.assert_allclose(chain.teacher_extra_log_probs[:, -1], tail, rtol=0, atol=1e-6)
         assert not chain.remove_sample
 
     lines = [
@@ -684,7 +692,7 @@ def test_a_teacher_4xx_fails_the_whole_attempt_and_a_5xx_is_retried(caplog):
     for chain in chains:
         assert chain.status == Sample.Status.FAILED and chain.remove_sample
         assert (chain.tokens, chain.loss_mask, chain.metadata["opd_calls"]) == ([0, 0], [0], [])
-        assert chain.teacher_top_ids.shape == (0, 512) and chain.teacher_extra_log_probs.shape == (0, 34)
+        assert chain.teacher_top_ids.shape == (0, 64) and chain.teacher_extra_log_probs.shape == (0, 34)
     [line] = [
         json.loads(r.getMessage().split(" ", 1)[1])
         for r in caplog.records

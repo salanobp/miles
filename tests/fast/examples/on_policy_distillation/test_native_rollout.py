@@ -369,7 +369,7 @@ def test_scoring_the_calls_while_their_attempts_run_trains_the_same_batch_on_the
         request = orjson.loads(body)
         assert (salt, tuple(request["input_ids"]), request["logprob_start_len"]) in calls
 
-    # the same chains with the same teacher rows, Top-512 IDs and logprobs, specials and tail, each row at its target,
+    # the same chains with the same teacher rows, Top-64 IDs and logprobs, specials and tail, each row at its target,
     # and the same batch on each DP rank
     for late_chains, chains in zip(_chains(late[1]), _chains(output), strict=True):
         assert len(late_chains) == len(chains)

@@ -5,7 +5,8 @@
 sample's loss-mask ones. Each call is one prefill of ``tokens[:end]`` on the teacher at ``--rm-url`` or on one of its
 replicas at ``--opd-teacher-replica-url``, the same for all calls of an attempt: an SGLang patched by the rollout
 pipeline's ``tools/vollbestand_logits/prefix-runtime.py``, which returns for every target its Top-512 logprobs,
-the logprobs of the special IDs and, in their repeated last slot, the logprob of the rest of the vocabulary.
+the logprobs of the special IDs and, in their repeated last slot, the logprob of the rest of the vocabulary. The
+rows keep the Top-``TOP_K`` of them and fold the other ranks into the tail, except special IDs, which keep their slots.
 The rows land on the sample in loss-mask order and the reward is 0: the trainer distills against the rows. Every
 answered request logs one ``opd_teacher_call {json}`` line. A request the teacher answers with a 4xx, such as one
 longer than its context, logs one ``opd_teacher_rejection {json}`` line and fails its whole attempt, whose chains then
@@ -40,6 +41,8 @@ logger = logging.getLogger(__name__)
 
 # the patched teacher reads the repeated first special ID as the tail
 TAIL_SLOT = [*SPECIAL_IDS, SPECIAL_IDS[0]]
+# the patched teacher's tail is the mass outside its Top-512, so the requests keep asking for them
+TEACHER_TOP_K = 512
 EMPTY_ROWS = (
     np.empty((0, TOP_K), np.int32),
     np.empty((0, TOP_K), np.float32),
@@ -248,15 +251,15 @@ async def _score_chain(args: Namespace, sample: Sample, url: str, early: dict | 
 async def _score_call(
     args: Namespace, url: str, attempt: int, family: str | None, call_index: int, tokens: list[int], start: int
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """The teacher rows of the targets ``tokens[start:]`` of call ``call_index`` of source ``attempt``: Top-512 IDs and
-    logprobs, special and tail logprobs; None if the teacher rejects the call with a 4xx."""
+    """The teacher rows of the targets ``tokens[start:]`` of call ``call_index`` of source ``attempt``: Top-``TOP_K``
+    IDs and logprobs, special and tail logprobs; None if the teacher rejects the call with a 4xx."""
     payload = {
         "input_ids": tokens,
         "sampling_params": {"max_new_tokens": 0, "temperature": 1.0, "top_p": 1.0},
         "return_logprob": True,
         # the distribution predicting target p comes from input position p - 1
         "logprob_start_len": start - 1,
-        "top_logprobs_num": TOP_K,
+        "top_logprobs_num": TEACHER_TOP_K,
         "token_ids_logprob": TAIL_SLOT,
         "return_flat_raw_top_logprobs": True,
         "return_flat_raw_top_logprobs_b64": True,
@@ -309,9 +312,9 @@ async def _score_call(
     first, *labels = meta["input_token_logprobs"]
     if first[0] is not None or [label[1] for label in labels] != tokens[start:]:
         raise ValueError(f"attempt {attempt} call {call_index}: the teacher's target IDs differ from the sample's")
-    shape = [len(tokens) - start, TOP_K]
+    shape = [len(tokens) - start, TEACHER_TOP_K]
     if meta["input_top_logprobs_shape"] != shape or meta["input_top_logprobs_null_prefix"] != 1:
-        raise ValueError(f"attempt {attempt} call {call_index}: unexpected teacher Top-{TOP_K} alignment")
+        raise ValueError(f"attempt {attempt} call {call_index}: unexpected teacher Top-{TEACHER_TOP_K} alignment")
     top_ids = np.frombuffer(base64.b64decode(meta["input_top_logprobs_idx_flat_b64"]), "<i4").reshape(shape)
     top_logprobs = np.frombuffer(base64.b64decode(meta["input_top_logprobs_val_flat_b64"]), "<f4").reshape(shape)
     extra = meta["input_token_ids_logprobs"][1:]
@@ -321,7 +324,8 @@ async def _score_call(
 
     # each row holds the whole distribution: its Top-512, the special IDs outside them, the tail
     special_index = top_ids - SPECIAL_IDS.start
-    row, column = np.nonzero((special_index >= 0) & (special_index < len(SPECIAL_IDS)))
+    special = (special_index >= 0) & (special_index < len(SPECIAL_IDS))
+    row, column = np.nonzero(special)
     outside_top = np.ones((len(labels), len(SPECIAL_IDS)), dtype=bool)
     outside_top[row, special_index[row, column]] = False
     mass = (
@@ -332,6 +336,12 @@ async def _score_call(
     # written so that a NaN anywhere in a row fails it as well
     if not (error := float(np.abs(mass - 1).max())) <= 1e-5:
         raise ValueError(f"attempt {attempt} call {call_index}: teacher rows miss probability mass ({error})")
+    # the Top-512's ranks past TOP_K that hold no special ID fold into the tail in float64; the kept rows are copies,
+    # so that no view holds on to the decoded Top-512 until the pack
+    rest = top_logprobs[:, TOP_K:].astype(np.float64)
+    rest[special[:, TOP_K:]] = -np.inf
+    extra_logprobs[:, -1] = np.logaddexp(extra_logprobs[:, -1], np.logaddexp.reduce(rest, axis=1))
+    rows = top_ids[:, :TOP_K].copy(), top_logprobs[:, :TOP_K].copy(), extra_logprobs
 
     logger.info(
         "opd_teacher_call %s",
@@ -352,4 +362,4 @@ async def _score_call(
             }
         ),
     )
-    return top_ids, top_logprobs, extra_logprobs
+    return rows

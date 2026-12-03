@@ -1,7 +1,7 @@
-"""Reverse KL(student || teacher) against compact teacher rows: the teacher's Top-512, the special tokens and the rest.
+"""Reverse KL(student || teacher) against compact teacher rows: the teacher's Top-64, the special tokens and the rest.
 
-A teacher row is SGLang's prefill logprobs at T = 1: the Top-512 IDs and logprobs, the logprobs of the special IDs
-and the logprob of the remaining mass. Each row's classes are the Top-512 IDs, the special IDs not already among
+A teacher row is SGLang's prefill logprobs at T = 1: the Top-64 IDs and logprobs, the logprobs of the special IDs
+and the logprob of the remaining mass. Each row's classes are the Top-64 IDs, the special IDs not already among
 them, and one tail class for the rest of the vocabulary; the loss sums ``p_s(c) * (log p_s(c) - log p_t(c))`` over
 them. The student's tail is a logsumexp over the complement, never ``1 - sum``, so a tiny tail stays finite.
 """
@@ -10,8 +10,8 @@ import torch
 from torch.utils.checkpoint import checkpoint
 
 # the teacher's highest-logprob IDs per row
-TOP_K = 512
-# Qwen3.5's special tokens, scored by the teacher next to its Top-512
+TOP_K = 64
+# Qwen3.5's special tokens, scored by the teacher next to its Top-64
 SPECIAL_IDS = range(248044, 248077)
 # target rows whose student logits exist at once: a block's projection and loss are recomputed in the backward
 TARGET_BLOCK_ROWS = 256
@@ -25,7 +25,7 @@ def top512_special_tail_reverse_kl(
     tail_logprob: torch.Tensor,
 ) -> torch.Tensor:
     """Per-row reverse KL ``[R]`` of the student ``logits`` ``[R, V]`` against the teacher rows, differentiable in
-    ``logits``: ``top_ids``/``top_logprobs`` ``[R, 512]``, ``special_logprobs`` ``[R, len(SPECIAL_IDS)]``,
+    ``logits``: ``top_ids``/``top_logprobs`` ``[R, TOP_K]``, ``special_logprobs`` ``[R, len(SPECIAL_IDS)]``,
     ``tail_logprob`` ``[R]``. The caller passes a bounded block of rows, since the temporaries are ``[R, V]``."""
     x = logits.float()
     top_ids = top_ids.long()
@@ -35,7 +35,7 @@ def top512_special_tail_reverse_kl(
     log_tail = torch.logsumexp(x.masked_fill(in_class, -torch.inf), dim=-1, keepdim=True)
     log_s = torch.cat([x.gather(-1, class_ids), log_tail], dim=-1) - torch.logsumexp(x, dim=-1, keepdim=True)
     log_t = torch.cat([top_logprobs, special_logprobs, tail_logprob.unsqueeze(-1)], dim=-1)
-    # a special among the Top-512 counts once
+    # a special among the Top-64 counts once
     duplicate = torch.zeros_like(log_s, dtype=torch.bool)
     duplicate[:, top_ids.size(1) : -1] = (top_ids.unsqueeze(-1) == special.unsqueeze(1)).any(dim=1)
     return (torch.exp(log_s) * (log_s - log_t)).masked_fill(duplicate, 0).sum(dim=-1)
