@@ -14,8 +14,9 @@ Its workers start as the pipeline's own bounded steps (``ResourcePool``, 2 CPUs 
   heartbeat; an attempt stops once its caller's heartbeat is older than 60 s or another caller writes it.
 - ``stop/<sample_index>`` holding the caller: stops that attempt.
 - ``done/<name>.json``: written after the work's native cleanup; an attempt's names its ``attempt_path`` with a
-  ``result.json`` (one is recovered as timeout or infrastructure_error when the worker left none), or none when
-  the attempt never ran.
+  ``result.json`` (one is recovered as timeout or infrastructure_error when the worker left none) and its ``calls``
+  (``attempt_outcome``), or none when the attempt never ran. A worker whose cleanup is not confirmed keeps its slot
+  taken for good, as the native campaign quarantines it, and its done record says ``quarantined``.
 - ``pools/<job>.json``: this pool, rewritten every 10 s while it runs and removed when it ends.
 
 ``<run>/pool-stop`` or SIGTERM stops every running worker, cleans it up and ends the executor.
@@ -46,6 +47,32 @@ def code_digest(root: Path) -> str:
     return digest.hexdigest()
 
 
+def attempt_outcome(path: Path, response_usage, retry_responses) -> dict:
+    """The done record's outcome of the attempt at ``path`` after its confirmed cleanup: its end state and its recorded
+    calls as ``[call_index, http_status, completion_tokens]`` in the native accounting of ``common``, the final
+    answer's status and known output count (None unknown), both None without an answer. An unreadable record, or HTTP
+    retries that do not bind their zero output, give an ``evidence_error`` instead: they cost the attempt, not the
+    slot."""
+    outcome = {"attempt_path": str(path)}
+    try:
+        outcome["end_state"] = json.loads((path / "result.json").read_text())["status"]
+        calls = []
+        for request in sorted(path.glob("call_*.request.json")):
+            index = int(request.name[5:].split(".")[0])
+            retry_responses(path, index, lambda file: json.loads(file.read_text()))
+            response = path / f"call_{index:04d}.response.json"
+            status = completion = None
+            if response.exists():
+                record = json.loads(response.read_text())
+                status = record.get("http_status")
+                completion = response_usage(status, record.get("body"))[1]
+            calls.append([index, status, completion])
+        outcome["calls"] = calls
+    except Exception as error:
+        outcome["evidence_error"] = f"{type(error).__name__}: {error}"
+    return outcome
+
+
 def write_json(path: Path, value):
     temporary = path.with_name(f".{path.name}.{os.getpid()}")
     temporary.write_text(json.dumps(value))
@@ -63,7 +90,7 @@ def main():
         raise SystemExit(f"The roots' code/ differs: {digests}")
     sys.path.insert(0, str(next(iter(roots.values())) / "code"))
     import run_dataset as runner
-    from common import _write_new, attempt_timeout_seconds
+    from common import _write_new, attempt_timeout_seconds, response_usage, retry_responses
     from resources import ResourceBudget, ResourcePool, WorkerLimits, allocation_limits
     from shared_campaign import (
         PREPARE_TIMEOUT_SECONDS,
@@ -142,11 +169,11 @@ def main():
             server = runner._load_server(family.root, family.config, f"state/student-{ticket['student']}.json")
             spec.update(rollout_index=index, server=server, evidence=None)
             work.limit = family.timeout
-        # the attempt's clock starts here, not when miles wrote its ticket
-        work.started = spec["spawned_at"]
         work.worker = runner._launch_worker(
             pool, family.root, spec, work.dispatch, python=family.python, adapter=family.adapter
         )
+        # an attempt's clock starts once its worker runs, as in run_dataset, not when miles wrote its ticket
+        work.started = time.monotonic() if kind == "attempt" else spec["spawned_at"]
         return work
 
     def finish(work: SimpleNamespace, reason: str | None) -> dict:
@@ -188,8 +215,7 @@ def main():
             work.family.adapter, work.path, worker, ticket["task_id"], ticket["sample_index"],
             work.dispatch / "process_limit.json", timed_out,
         )
-        end_state = json.loads((work.path / "result.json").read_text())["status"]
-        return {"end_state": end_state, "attempt_path": str(work.path)}
+        return attempt_outcome(work.path, response_usage, retry_responses)
 
     def publish(name: str, ticket: dict, outcome: dict):
         write_json(native / "done" / f"{name}.json", {**ticket, "name": name, "job": job, "host": host, **outcome})
@@ -197,7 +223,16 @@ def main():
 
     stop_signal = []
     signal.signal(signal.SIGTERM, lambda *_: stop_signal.append(True))
-    active, pool_file, published = {}, native / "pools" / f"{job}.json", 0.0
+    active, pool_file, published, quarantined = {}, native / "pools" / f"{job}.json", [0.0], 0
+
+    def beat(stopping: bool):
+        """Rewrites this pool's file every HEARTBEAT_SECONDS, between the launches of one admission pass as well."""
+        if time.monotonic() - published[0] >= HEARTBEAT_SECONDS:
+            write_json(pool_file, {"job": job, "host": host, "pid": os.getpid(), "cpus": allocation["cpus"],
+                                   "memory_mib": allocation["memory_mib"], "slots": slots, "active": len(active),
+                                   "quarantined": quarantined, "stopping": stopping, "time": time.time()})
+            published[0] = time.monotonic()
+
     cleaner = ThreadPoolExecutor(16)
     try:
         while True:
@@ -230,6 +265,11 @@ def main():
                     outcome = (
                         work.future.result() if error is None else {"error": f"{type(error).__name__}: {error}"}
                     )
+                    if error is not None:
+                        # the worker's cleanup is unconfirmed: its slot is never given to another worker
+                        traceback.print_exception(error)
+                        quarantined += 1
+                        outcome["quarantined"] = True
                     publish(name, work.ticket, {"stop_reason": work.reason, **outcome})
                     del active[name]
             if stopping and not active:
@@ -241,8 +281,9 @@ def main():
                     key=lambda stem: (0, stem) if stem.startswith("prepare-") else (1, int(stem)),
                 )
                 for name in names:
-                    if len(active) >= slots:
+                    if len(active) + quarantined >= slots:
                         break
+                    beat(stopping)
                     path = native / "tickets" / f"{name}.json"
                     try:
                         ticket = json.loads(path.read_text())
@@ -258,16 +299,12 @@ def main():
                         publish(name, ticket, {"error": f"{type(error).__name__}: {error}"})
                         if pool.uncertain:
                             break
-            if time.monotonic() - published >= HEARTBEAT_SECONDS:
-                write_json(pool_file, {"job": job, "host": host, "pid": os.getpid(), "cpus": allocation["cpus"],
-                                       "memory_mib": allocation["memory_mib"], "slots": slots,
-                                       "active": len(active), "stopping": stopping, "time": time.time()})
-                published = time.monotonic()
+            beat(stopping)
             time.sleep(1)
     finally:
         pool_file.unlink(missing_ok=True)
         cleaner.shutdown(wait=True)
-    return 1 if pool.uncertain else 0
+    return 1 if pool.uncertain or quarantined else 0
 
 
 if __name__ == "__main__":

@@ -7,8 +7,8 @@ set -euo pipefail
 source "$RUN_DIR/run.env"
 B=/ictstr01/scratch/users/franz.srambical/salan/distillation-rollouts
 
-# 48 attempts per student engine; one update per rollout: the global batch counts attempts (rollout_ids), and the
-# rollout replaces dropped attempts with the next prompts until it holds the full batch
+# 48 attempts per student engine; one update per rollout: the global batch counts attempts (rollout_ids), and an
+# attempt that cannot train stays in it as a row without targets, so a rollout draws no replacements
 batch=${ROLLOUT_BATCH:-$((48 * STUDENTS))}
 offload=()
 if [[ $TRAINERS == 2 || ${OPD_OFFLOAD:-0} == 1 ]]; then

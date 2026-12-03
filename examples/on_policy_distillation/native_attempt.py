@@ -4,8 +4,9 @@ Each training sample (``metadata`` with ``family`` and ``task_id``) runs one att
 pipeline's runtime root of its family; the pipeline's agent talks to a student engine and records every call's request
 and answer. The recorded calls become chains to distill with ``miles.rollout.opd_sparse_teacher.reward_func``: a chain
 starts at a call's prompt and takes the call's generated IDs as targets; the next call joins it while its prompt starts
-with the chain so far, adding the new context unmasked, else it starts a new chain at its own full prompt. Every
-attempt logs one ``opd_attempt_pack {json}`` line, trained or not.
+with the chain so far, adding the new context masked, else it starts a new chain at its own full prompt. An attempt
+that cannot train stays in the batch as one short row without targets, so that every rollout trains on the attempts
+it drew and none it drew instead. Every attempt logs one ``opd_attempt_pack {json}`` line, trained or not.
 
 The attempts run in the resident executors of ``native_pool.py``, which share ``--opd-native-dir`` with this process.
 """
@@ -22,6 +23,8 @@ from pathlib import Path
 
 from miles.rollout.agentic.agent_function import call_agent_function
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
+from miles.rollout.opd_sparse_teacher import drop_targets
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
@@ -35,6 +38,8 @@ TRAINED_END_STATES = frozenset({"completed", "truncated", "timeout", "verifier_e
 CALLER = f"{socket.gethostname()}:{os.getpid()}:{time.time_ns()}"
 # running attempts per student engine
 _students: list[int] = []
+# a waiting ticket fails the run once no executor could take it for this long
+NO_POOL_SECONDS = 300
 
 
 def _heartbeat(path: Path):
@@ -53,9 +58,33 @@ def _pool_gone(native: Path, job: str) -> bool:
         return True
 
 
-async def run_attempt(state, sample: Sample) -> Path | None:
-    """The directory of the sample's attempt, run by an executor on the student with the fewest running attempts;
-    None when it did not run, its pool died, or the rollout ended first."""
+def _usable_pool(native: Path) -> bool:
+    """Some executor takes tickets: its pool file is fresh, it is not stopping, and not all its slots are held by
+    workers whose cleanup it could not confirm."""
+    for path in (native / "pools").glob("*.json"):
+        try:
+            pool = json.loads(path.read_text())
+            fresh = time.time() - path.stat().st_mtime <= 120
+        except FileNotFoundError:
+            continue
+        if fresh and not pool["stopping"] and pool.get("quarantined", 0) < pool["slots"]:
+            return True
+    return False
+
+
+def _withdraw(native: Path, ticket: Path, index: int) -> bool:
+    """Withdraws the attempt: True if no executor had taken its ticket, else asks the executor to stop it."""
+    try:
+        ticket.unlink()
+        return True
+    except FileNotFoundError:
+        (native / "stop" / str(index)).write_text(CALLER)
+        return False
+
+
+async def run_attempt(state, sample: Sample) -> dict | None:
+    """The done record of the sample's attempt, run by an executor on the student with the fewest running attempts;
+    None when it did not run, its pool died, or the rollout ended first, then only once its executor cleaned it up."""
     native = Path(state.args.opd_native_dir)
     if not _students:
         _students.extend([0] * state.args.opd_native_students)
@@ -77,48 +106,54 @@ async def run_attempt(state, sample: Sample) -> Path | None:
     )
     os.replace(temporary, ticket)
     _students[student] += 1
+    stopped = False
     try:
-        checked = time.monotonic()
+        checked = usable = time.monotonic()
         while True:
             await asyncio.sleep(2)
             done = native / "done" / name
             if done.exists():
                 record = json.loads(done.read_text())
                 if record.get("caller") == CALLER:
-                    if record.get("attempt_path") is None:
-                        logger.warning("Native attempt %s did not run: %s", sample.index, record)
+                    if stopped or record.get("attempt_path") is None:
+                        logger.warning("Native attempt %s did not run to its end: %s", sample.index, record)
                         return None
-                    return Path(record["attempt_path"])
-            if state.aborted:
-                try:
-                    # not taken by a pool yet
-                    ticket.unlink()
-                except FileNotFoundError:
-                    (native / "stop" / str(sample.index)).write_text(CALLER)
-                return None
+                    return record
+            if state.aborted and not stopped:
+                if _withdraw(native, ticket, sample.index):
+                    return None
+                stopped = True
             if time.monotonic() - checked >= 30:
                 checked = time.monotonic()
                 claims = list((native / "running").glob(f"*/{name}"))
-                if claims and all(_pool_gone(native, claim.parent.name) for claim in claims):
-                    logger.warning("Native attempt %s lost its pool: %s", sample.index, claims)
-                    return None
+                if claims:
+                    if all(_pool_gone(native, claim.parent.name) for claim in claims):
+                        logger.warning("Native attempt %s lost its pool: %s", sample.index, claims)
+                        return None
+                elif _usable_pool(native):
+                    usable = checked
+                elif checked - usable > NO_POOL_SECONDS:
+                    # every later attempt would wait the same: the rollout loop ends the run on this error only
+                    raise NonRetryableError(f"No native executor could take {ticket} for {NO_POOL_SECONDS} s")
+    except asyncio.CancelledError:
+        _withdraw(native, ticket, sample.index)
+        raise
     finally:
         _students[student] -= 1
 
 
-def recorded_calls(path: Path, strict: bool):
-    """The attempt's recorded calls in order as ``(call_index, prompt_ids, generated_ids)``; a call without a 200
-    answer, such as a context overflow the agent sent again as a new call or the call still running when the attempt
-    ended, has None for both. ``strict``: a 200 answer must carry the IDs matching its token usage, else only an
-    answer that does counts."""
+def recorded_calls(path: Path):
+    """The attempt's recorded calls in order as ``(call_index, http_status, prompt_ids, generated_ids)``: the status
+    is None without an answer, such as the call still running when the attempt ended, and the IDs are None unless a
+    200 answer carries the IDs of its token usage."""
     for request in sorted(path.glob("call_*.request.json"), key=lambda p: int(p.name[5:].split(".")[0])):
         stem = request.name.split(".")[0]
         response = path / f"{stem}.response.json"
-        record = json.loads(response.read_text()) if response.exists() else None
-        if record is None or record["http_status"] != 200:
-            yield int(stem[5:]), None, None
+        if not response.exists():
+            yield int(stem[5:]), None, None, None
             continue
-        body = json.loads(record["body"])
+        record = json.loads(response.read_text())
+        body = json.loads(record["body"]) if record["http_status"] == 200 else {}
         # the student engines return both (--return-input-ids, --return-output-ids)
         sglext, usage = body.get("sglext") or {}, body.get("usage") or {}
         prompt, outputs = sglext.get("input_ids"), sglext.get("output_ids")
@@ -128,61 +163,85 @@ def recorded_calls(path: Path, strict: bool):
             or len(prompt) != usage.get("prompt_tokens")
             or len(outputs[0]) != usage.get("completion_tokens")
         ):
-            if strict:
-                raise ValueError(f"{response}: the student's answer lacks the IDs of its token usage")
-            yield int(stem[5:]), None, None
+            yield int(stem[5:]), record["http_status"], None, None
             continue
-        yield int(stem[5:]), prompt, outputs[0]
+        yield int(stem[5:]), record["http_status"], prompt, outputs[0]
+
+
+def damage(calls: list, record: dict, result: dict) -> str | None:
+    """Why the recorded calls may lack targets of the attempt, None if they hold all of them. The executor's done
+    record lists each call's final HTTP status and output count as the native accounting knows them (None unknown):
+    a call without IDs must have a known zero output, except the last one, which may still have been running. With
+    a complete count in ``result.json``, the IDs hold exactly its output tokens."""
+    if "calls" not in record:
+        return f"evidence: {record.get('evidence_error')}"
+    indices = [index for index, *_ in calls]
+    if indices != list(range(len(calls))) or [index for index, *_ in record["calls"]] != indices:
+        return f"call indices {indices}"
+    for (index, status, prompt, _), (_, _, known) in zip(calls, record["calls"], strict=True):
+        if prompt is None and known != 0 and (status is not None or index < len(calls) - 1):
+            return f"call {index}: status {status}, output tokens {known}"
+    generated = sum(len(output) for *_, output in calls if output is not None)
+    if result.get("token_count_complete") is True and generated != result.get("output_tokens"):
+        return f"generated IDs {generated}, output tokens {result.get('output_tokens')}"
+    return None
 
 
 def pack(calls) -> tuple[list[tuple[list[int], list[list[int]]]], dict]:
     """The chains with targets as ``(tokens, opd_calls)``, each cut after its last target, and the attempt's pack
-    counts."""
-    chains, tokens = [], None
-    counts = {"calls": 0, "observed": 0, "mismatches": 0, "generated_tokens": 0}
+    counts: a transition is a pair of observed calls with adjacent indices, a mismatch one whose later prompt does not
+    start with the chain so far, and ``extra_prefix_tokens`` sums the full prompts of the chains started after the
+    first, which the teacher and the trainer compute again."""
+    chains, tokens, previous = [], None, None
+    counts = dict.fromkeys(
+        ["calls", "observed", "transitions", "mismatches", "generated_tokens", "extra_prefix_tokens"], 0
+    )
     for call_index, prompt, output in calls:
         counts["calls"] += 1
         if prompt is None:
             continue
         counts["observed"] += 1
         counts["generated_tokens"] += len(output)
-        if tokens is not None and prompt[: len(tokens)] == tokens:
+        joined = tokens is not None and prompt[: len(tokens)] == tokens
+        if joined:
             tokens.extend(prompt[len(tokens) :])
         else:
-            counts["mismatches"] += tokens is not None
+            counts["extra_prefix_tokens"] += 0 if tokens is None else len(prompt)
             tokens, spans = list(prompt), []
             chains.append((tokens, spans))
+        if previous == call_index - 1:
+            counts["transitions"] += 1
+            counts["mismatches"] += not joined
+        previous = call_index
         if output:
             spans.append([call_index, len(tokens), len(tokens) + len(output)])
             tokens.extend(output)
     chains = [(tokens[: spans[-1][2]], spans) for tokens, spans in chains if spans]
-    counts["transitions"] = max(counts["observed"] - 1, 0)
     counts["chains"] = len(chains)
-    # the prefixes the teacher and the trainer compute again because the attempt did not stay one chain
-    counts["extra_prefix_tokens"] = sum(len(tokens) for tokens, _ in chains[:-1])
     return chains, counts
 
 
-async def _read_attempt(path: str) -> tuple[str | None, list[tuple[list[int], list[list[int]]]], dict]:
-    """The attempt's end state, chains and pack counts; runs in a child process, off the rollout loop."""
-    path = Path(path)
-    result = path / "result.json"
-    end_state = json.loads(result.read_text())["status"] if result.exists() else None
-    # an attempt that cannot train only reports what its answers show
-    return end_state, *pack(recorded_calls(path, strict=end_state in TRAINED_END_STATES))
+async def _read_attempt(record: dict) -> tuple[str | None, str | None, list, dict]:
+    """The attempt's end state, why its calls may lack targets, its chains and pack counts; runs in a child process,
+    off the rollout loop."""
+    path = Path(record["attempt_path"])
+    result = json.loads((path / "result.json").read_text())
+    calls = list(recorded_calls(path))
+    chains, counts = pack((index, prompt, output) for index, _, prompt, output in calls)
+    return result["status"], damage(calls, record, result), chains, counts
 
 
 async def generate(input: GenerateFnInput) -> GenerateFnOutput:
     sample = input.sample
-    path = await run_attempt(input.state, sample)
-    if path is None:
-        end_state, (chains, counts) = None, pack([])
-    else:
-        end_state, chains, counts = await call_agent_function(_read_attempt, mode="subproc", path=str(path))
-    trained = end_state in TRAINED_END_STATES and bool(chains)
-    if not trained:
-        # nothing of it is distilled, so none of its chains costs anything
-        counts.update(chains=0, extra_prefix_tokens=0)
+    record = await run_attempt(input.state, sample)
+    end_state, damaged, (chains, counts) = None, None, pack([])
+    if record is not None:
+        try:
+            end_state, damaged, chains, counts = await call_agent_function(_read_attempt, mode="subproc", record=record)
+        except Exception as error:
+            # an unreadable attempt costs the attempt, not the rollout
+            damaged = f"unreadable: {type(error).__name__}: {error}"
+    trained = end_state in TRAINED_END_STATES and damaged is None and bool(chains)
     logger.info(
         "opd_attempt_pack %s",
         json.dumps(
@@ -191,6 +250,7 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
                 "family": sample.metadata["family"],
                 "task_id": sample.metadata["task_id"],
                 "end_state": end_state,
+                "damaged": damaged,
                 "trained": trained,
                 **counts,
                 "t": time.time(),
@@ -198,10 +258,10 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
         ),
     )
     if not trained:
-        # the teacher never sees it, and the aborted filter drops its group
-        aborted = deepcopy(sample)
-        aborted.status = Sample.Status.ABORTED
-        return GenerateFnOutput(samples=aborted)
+        # no teacher call and no target: with a set reward the row passes the rollout's filters as it is
+        drop_targets(sample)
+        sample.metadata["end_state"], sample.reward = end_state, 0.0
+        return GenerateFnOutput(samples=sample)
 
     samples = []
     for tokens, calls in chains:

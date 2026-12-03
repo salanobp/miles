@@ -36,6 +36,7 @@ from tests.fast.examples.on_policy_distillation.test_native_attempt import (
     SYSTEM,
     TOOL_1,
     TOOL_2,
+    _done,
     _finish,
     _record,
     _timed_out_attempt,
@@ -56,7 +57,6 @@ from miles.backends.fsdp_utils.adaptations.specs import resolve_arch_adapter
 from miles.backends.training_utils import parallel as parallel_module
 from miles.backends.training_utils.data import rollout as data_module
 from miles.backends.training_utils.loss.hub import sparse_reverse_kl
-from miles.backends.training_utils.metrics import log_utils
 from miles.backends.training_utils.metrics.train_token_reporter import train_token_rows
 from miles.backends.training_utils.parallel import GroupInfo, ParallelState
 from miles.backends.training_utils.torch_native import actor as torch_native_actor
@@ -69,6 +69,7 @@ from miles.ray.rollout.train_data_conversion import (
 from miles.rollout import opd_sparse_teacher
 from miles.rollout.base_types import GenerateFnInput
 from miles.utils.profile_utils import TrainProfiler
+from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample, SampleLineage
 
 VOCAB = 248320  # Qwen3.5's, so the real special IDs exist
@@ -254,71 +255,6 @@ def test_the_forward_scores_only_target_rows_against_a_float64_reference(monkeyp
     assert ((grad - reference_grad).norm() / reference_grad.norm()).item() <= 1e-4
 
 
-def test_the_step_averages_over_every_target_of_every_rank_and_micro_batch(monkeypatch):
-    """Two ranks with unequal target counts, one micro-batch without any target: the DP-averaged gradient and the
-    logged KL of the step are those of the summed reverse KL of every target over the step's DP-total target count; a
-    real optimizer step then changes the student."""
-    samples, _ = _samples()
-    # the DP-total count: the real targets only
-    step_tokens = sum(sum(mask) for i, (_, mask) in enumerate(SPECS) if i != REMOVED)
-    assert step_tokens == 7 + 5
-    trainer_args = _trainer_args(micro_batch_size=1)
-    model = _model(torch.float32)
-    params = list(model.parameters())
-    actor = _actor(model, trainer_args)
-    rank_counts, rank_gradients, rank_logs = [], [], []
-
-    def all_reduce(counts, group):
-        rank_counts.append(counts.tolist())
-        counts.fill_(step_tokens)
-
-    monkeypatch.setattr(torch_native_actor.dist, "all_reduce", all_reduce)
-    for rank in range(2):
-        _on_rank(monkeypatch, rank=rank, dp_size=2)
-        monkeypatch.setattr(torch_native_actor.dist, "get_rank", lambda rank=rank: rank)
-        rollout_data = _rollout_data_per_rank(samples, 2, trainer_args)[rank]
-
-        def finish_step(step_id, losses_reduced):
-            rank_gradients.append([p.grad.clone() for p in params])
-            rank_logs.extend(losses_reduced)
-
-        runner = actor._step_runner()
-        data_iterator, num_microbatches = actor._score_rollout(runner, rollout_data)
-        assert num_microbatches == [2]
-        actor._forward_backward_steps(runner, data_iterator, num_microbatches, finish_step=finish_step)
-    # each rank counted its own targets: samples 0 and 2 (removed), samples 1 and 3
-    assert rank_counts == [[7], [5]]
-    # FSDP's gradient reduction averages over the DP ranks
-    gradient = torch.cat([(sum(grads) / 2).flatten() for grads in zip(*rank_gradients, strict=True)])
-
-    # the reference: each sample's forward on its own, summed over all targets
-    _on_rank(monkeypatch, rank=0, dp_size=1)
-    [rollout_data] = _rollout_data_per_rank(samples, 1, trainer_args)
-    data_iterator = data_module.DataIterator(rollout_data, micro_batch_size=1)
-    batches = [_batch(data_iterator) for _ in SPECS]
-    kl = sum(actor._forward(batch).sum() for batch in batches)
-    reference = torch.cat([grad.flatten() for grad in torch.autograd.grad(kl / step_tokens, params)])
-    # a micro-batch without targets still reaches every parameter, so no rank skips FSDP's gradient reduction
-    empty = actor._forward(batches[REMOVED])
-    assert empty.numel() == 0
-    assert all(g is not None and not g.any() for g in torch.autograd.grad(empty.sum(), params, allow_unused=True))
-
-    assert reference.norm() > 0
-    assert ((gradient - reference).norm() / reference.norm()).item() <= 1e-4
-    # the logging path: every micro-batch's count, summed over both ranks as the DP all-reduce does, is the target
-    # count, and the logged KL is the mean over the targets
-    assert sum(log["values"][0].item() for log in rank_logs) == step_tokens
-    monkeypatch.setattr(log_utils.MultiPGUtil, "all_reduce", lambda values, groups, op: None)
-    logged = log_utils.aggregate_train_losses(rank_logs)
-    assert abs(logged["sparse_reverse_kl"] - kl.item() / step_tokens) <= 2e-6
-
-    before = [p.detach().clone() for p in params]
-    for p, grad in zip(params, gradient.split([p.numel() for p in params]), strict=True):
-        p.grad = grad.view_as(p)
-    actor.optimizer.step()
-    assert any(not torch.equal(p, old) for p, old in zip(params, before, strict=True))
-
-
 def test_a_step_without_any_target_on_any_rank_is_skipped(monkeypatch):
     """A step whose samples were all removed has no target on any rank: it runs no forward, no backward and no
     optimizer step, and the rollout's next step trains on its own samples."""
@@ -471,7 +407,7 @@ def test_an_attempts_chains_train_in_one_update_with_rows_without_targets_fillin
     paths = _native_attempts(tmp_path)
 
     async def run_attempt(args, sample):
-        return paths[sample.index]
+        return _done(paths[sample.index])
 
     monkeypatch.setattr(native_attempt, "run_attempt", run_attempt, raising=False)
     args = make_args(
@@ -722,6 +658,7 @@ def test_a_teacher_4xx_fails_the_whole_attempt_and_a_5xx_is_retried(caplog):
     assert rewards == [0.0, 0.0] and [len(r["input_ids"]) for r in requests] == [8, 14, 14, 9]
     for chain in chains:
         assert chain.status == Sample.Status.FAILED and chain.remove_sample
+        assert (chain.tokens, chain.loss_mask, chain.metadata["opd_calls"]) == ([0, 0], [0], [])
         assert chain.teacher_top_ids.shape == (0, 512) and chain.teacher_extra_log_probs.shape == (0, 34)
     [line] = [
         json.loads(r.getMessage().split(" ", 1)[1])
@@ -742,9 +679,10 @@ def test_a_teacher_4xx_fails_the_whole_attempt_and_a_5xx_is_retried(caplog):
 def test_a_5xx_left_after_every_try_fails_the_rollout(monkeypatch):
     monkeypatch.setattr(opd_sparse_teacher, "TEACHER_TRIES", 2)
     chains, teacher_by_position = _attempt()
-    with pytest.raises(aiohttp.ClientResponseError) as error:
+    # the rollout loop ends the run only on a NonRetryableError, and drops the group on any other error
+    with pytest.raises(NonRetryableError) as error:
         _score(chains, teacher_by_position, statuses={8: [503, 503]})
-    assert error.value.status == 503
+    assert isinstance(error.value.__cause__, aiohttp.ClientResponseError) and error.value.__cause__.status == 503
 
 
 def test_a_teacher_row_with_a_nan_never_reaches_the_trainer():

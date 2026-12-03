@@ -1,15 +1,34 @@
 import asyncio
+import hashlib
+import importlib.util
 import json
+import os
 from pathlib import Path
 
 import pytest
 
-from examples.on_policy_distillation import native_attempt
+from examples.on_policy_distillation import native_attempt, native_pool
 
 # generated IDs of three real native calls, each ending with its stop token
 OUTPUTS = json.loads((Path(__file__).parent / "native_outputs.json").read_text())["outputs"]
 SYSTEM, TOOL_1, TOOL_2, NUDGE = (list(range(start, start + n)) for start, n in [(1000, 40), (2000, 30), (3000, 20)] + [(4000, 12)])
 STOP = 248046
+# the frozen runtime roots' code/, whose native accounting the executor applies (native_pool.attempt_outcome)
+NATIVE_CODE = Path(
+    os.environ.get(
+        "OPD_NATIVE_CODE",
+        "/ictstr01/scratch/users/franz.srambical/salan/distillation-rollouts/runtimes/opd-full-8gpu/swe_smith/code",
+    )
+)
+
+
+def _native_common():
+    if not (NATIVE_CODE / "common.py").exists():
+        pytest.skip(f"no frozen runtime root at {NATIVE_CODE}")
+    spec = importlib.util.spec_from_file_location("native_common", NATIVE_CODE / "common.py")
+    common = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(common)
+    return common
 
 
 def _record(path: Path, call_index: int, prompt: list[int], output: list[int] | None, status: int = 200, **sglext):
@@ -31,9 +50,21 @@ def _record(path: Path, call_index: int, prompt: list[int], output: list[int] | 
     )
 
 
-def _finish(path: Path, status: str) -> Path:
-    (path / "result.json").write_text(json.dumps({"status": status, "rollout_index": 7}))
+def _finish(path: Path, status: str, output_tokens: int | None = None) -> Path:
+    """The attempt's result; ``output_tokens`` given, its count of generated tokens is complete."""
+    result = {"status": status, "rollout_index": 7, "token_count_complete": output_tokens is not None}
+    (path / "result.json").write_text(json.dumps({**result, "output_tokens": output_tokens or 0}))
     return path
+
+
+def _done(path: Path) -> dict:
+    """The executor's done record of the finished attempt at ``path``, without the ticket's fields."""
+    common = _native_common()
+    return native_pool.attempt_outcome(path, common.response_usage, common.retry_responses)
+
+
+def _read(path: Path):
+    return asyncio.run(native_attempt._read_attempt(_done(path)))
 
 
 def _timed_out_attempt(path: Path) -> Path:
@@ -50,25 +81,27 @@ def _timed_out_attempt(path: Path) -> Path:
     p4 = SYSTEM + o0[50:] + TOOL_1 + o1 + TOOL_2 + [STOP] + NUDGE
     _record(path, 4, p4, o2)
     _record(path, 5, p4 + o2 + TOOL_1, None)
-    return _finish(path, "timeout")
+    return _finish(path, "timeout", output_tokens=len(o0) + len(o1) + 1 + len(o2))
 
 
 def test_a_timed_out_attempt_keeps_its_answered_calls_and_starts_a_new_chain_where_the_prompt_was_rewritten(tmp_path):
     o0, o1, o2 = OUTPUTS
-    end_state, chains, counts = asyncio.run(native_attempt._read_attempt(str(_timed_out_attempt(tmp_path))))
+    end_state, damaged, chains, counts = _read(_timed_out_attempt(tmp_path))
 
-    assert end_state == "timeout"
+    # the overflow's 400 has a known zero output, and the last call was still running
+    assert end_state == "timeout" and damaged is None
     first = SYSTEM + o0 + TOOL_1 + o1 + TOOL_2 + [STOP]
     second = SYSTEM + o0[50:] + TOOL_1 + o1 + TOOL_2 + [STOP] + NUDGE + o2
     assert chains == [(first, [[0, 40, 150], [1, 180, 226], [3, 246, 247]]), (second, [[4, 209, 301]])]
+    # comparable pairs are only the observed neighbours (0, 1) and (3, 4); the new chain starts at call 4's prompt
     assert counts == {
         "calls": 6,
         "observed": 4,
+        "transitions": 2,
         "mismatches": 1,
         "generated_tokens": 110 + 46 + 1 + 92,
-        "transitions": 3,
+        "extra_prefix_tokens": 209,
         "chains": 2,
-        "extra_prefix_tokens": len(first),
     }
 
 
@@ -77,30 +110,71 @@ def test_a_call_without_generated_ids_adds_its_context_but_no_target(tmp_path):
     _record(tmp_path, 0, SYSTEM, [])
     _record(tmp_path, 1, SYSTEM + TOOL_1, o1)
     _record(tmp_path, 2, SYSTEM + TOOL_1 + o1 + TOOL_2, [])
-    end_state, chains, counts = asyncio.run(native_attempt._read_attempt(str(_finish(tmp_path, "completed"))))
+    end_state, damaged, chains, counts = _read(_finish(tmp_path, "completed", output_tokens=46))
 
     # the chain ends with its last target
-    assert end_state == "completed" and chains == [(SYSTEM + TOOL_1 + o1, [[1, 70, 116]])]
+    assert end_state == "completed" and damaged is None and chains == [(SYSTEM + TOOL_1 + o1, [[1, 70, 116]])]
     assert counts == {
         "calls": 3,
         "observed": 3,
+        "transitions": 2,
         "mismatches": 0,
         "generated_tokens": 46,
-        "transitions": 2,
-        "chains": 1,
         "extra_prefix_tokens": 0,
+        "chains": 1,
     }
 
 
+@pytest.mark.parametrize("request_lost", [False, True], ids=["answer_lost", "request_lost"])
+def test_a_lost_middle_call_damages_the_attempt_while_its_neighbours_still_count(tmp_path, request_lost):
+    """The review's counter-example: a completed attempt of three one-token answers whose middle answer, or also its
+    request, is missing; its token sits as masked context in call 2's prompt."""
+    _record(tmp_path, 0, SYSTEM, [11])
+    _record(tmp_path, 1, SYSTEM + [11] + TOOL_1, None)
+    if request_lost:
+        (tmp_path / "call_0001.request.json").unlink()
+    _record(tmp_path, 2, SYSTEM + [11] + TOOL_1 + [12] + TOOL_2, [13])
+    end_state, damaged, chains, counts = _read(_finish(tmp_path, "completed", output_tokens=3))
+
+    assert end_state == "completed"
+    assert damaged == ("call indices [0, 2]" if request_lost else "call 1: status None, output tokens None")
+    # no observed neighbours, one chain across the gap
+    assert len(chains) == 1 and (counts["transitions"], counts["mismatches"], counts["chains"]) == (0, 0, 1)
+
+
 @pytest.mark.parametrize("broken", [{"input_ids": None}, {"output_ids": [OUTPUTS[0][:-1]]}])
-def test_an_answer_without_the_ids_of_its_usage_fails_a_trainable_attempt_and_is_skipped_otherwise(tmp_path, broken):
+def test_an_answer_without_the_ids_of_its_usage_damages_the_attempt(tmp_path, broken):
     o0 = OUTPUTS[0]
     _record(tmp_path, 0, SYSTEM, o0)
     _record(tmp_path, 1, SYSTEM + o0 + TOOL_1, o0, **broken)
-    with pytest.raises(ValueError, match="call_0001.response.json"):
-        asyncio.run(native_attempt._read_attempt(str(_finish(tmp_path, "truncated"))))
+    end_state, damaged, chains, counts = _read(_finish(tmp_path, "truncated"))
 
-    (tmp_path / "result.json").unlink()
-    end_state, chains, counts = asyncio.run(native_attempt._read_attempt(str(_finish(tmp_path, "infrastructure_error"))))
-    assert end_state == "infrastructure_error" and chains == [(SYSTEM + o0, [[0, 40, 150]])]
+    assert end_state == "truncated" and damaged == "call 1: status 200, output tokens 110"
+    # its counts still report what the answers show
+    assert chains == [(SYSTEM + o0, [[0, 40, 150]])]
     assert (counts["calls"], counts["observed"], counts["generated_tokens"]) == (2, 1, 110)
+
+
+def test_generated_ids_short_of_the_complete_output_count_damage_the_attempt(tmp_path):
+    _record(tmp_path, 0, SYSTEM, OUTPUTS[0])
+    _, damaged, _, _ = _read(_finish(tmp_path, "completed", output_tokens=111))
+    assert damaged == "generated IDs 110, output tokens 111"
+
+
+@pytest.mark.parametrize("bound", [True, False])
+def test_an_http_retry_counts_only_with_its_zero_output_bound_to_the_call(tmp_path, bound):
+    """A call first met a 429 with a known zero output; the native accounting binds the retry to the request's body."""
+    o0 = OUTPUTS[0]
+    _record(tmp_path, 0, SYSTEM, o0)
+    request = json.loads((tmp_path / "call_0000.request.json").read_text())
+    digest = hashlib.sha256(request["body"].encode() if bound else b"another request").hexdigest()
+    retry_body = {"error": "rate limited", "usage": {"prompt_tokens": len(SYSTEM), "completion_tokens": 0}}
+    (tmp_path / "call_0000.retry_0000.json").write_text(
+        json.dumps({"retry_index": 0, "http_status": 429, "headers": {}, "body": json.dumps(retry_body), "request_body_sha256": digest})
+    )
+    response = json.loads((tmp_path / "call_0000.response.json").read_text())
+    (tmp_path / "call_0000.response.json").write_text(json.dumps({**response, "http_retry_count": 1}))
+    _, damaged, chains, _ = _read(_finish(tmp_path, "completed", output_tokens=110))
+
+    assert chains == [(SYSTEM + o0, [[0, 40, 150]])]
+    assert damaged == (None if bound else "evidence: ValueError: HTTP retry lacks bound, known zero-output usage")

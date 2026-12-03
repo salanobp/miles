@@ -7,8 +7,9 @@ by the rollout pipeline's ``tools/vollbestand_logits/prefix-runtime.py``, which 
 logprobs, the logprobs of the special IDs and, in their repeated last slot, the logprob of the rest of the vocabulary.
 The rows land on the sample in loss-mask order and the reward is 0: the trainer distills against the rows. Every
 answered request logs one ``opd_teacher_call {json}`` line. A request the teacher answers with a 4xx, such as one
-longer than its context, logs one ``opd_teacher_rejection {json}`` line and fails its whole attempt, which is then not
-trained; a 5xx, a timeout or a lost connection is retried and, once the tries are spent, fails the rollout.
+longer than its context, logs one ``opd_teacher_rejection {json}`` line and fails its whole attempt, whose chains then
+stay in the batch as short rows without targets (``drop_targets``); a 5xx, a timeout or a lost connection is retried
+and, once the tries are spent, fails the rollout.
 """
 
 import asyncio
@@ -26,7 +27,7 @@ import orjson
 
 from miles.backends.training_utils.loss.hub.sparse_reverse_kl import SPECIAL_IDS, TOP_K
 from miles.rollout.on_policy_distillation import _teacher_url_for_sample
-from miles.utils.retry_utils import retry
+from miles.utils.retry_utils import NonRetryableError, retry
 from miles.utils.types import Sample
 
 logger = logging.getLogger(__name__)
@@ -57,10 +58,18 @@ async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: 
             if not await _score_chain(args, chain):
                 # a teacher 4xx is a technical failure of the whole attempt: none of its chains trains
                 for chain in chains:
-                    chain.status, chain.remove_sample = Sample.Status.FAILED, True
-                    chain.teacher_top_ids, chain.teacher_top_log_probs, chain.teacher_extra_log_probs = EMPTY_ROWS
+                    drop_targets(chain)
                 break
     return [0.0] * len(chains) if isinstance(sample, list) else 0.0
+
+
+def drop_targets(sample: Sample) -> None:
+    """Keeps ``sample`` in the batch as a short row without targets or teacher rows: its attempt still counts toward
+    the rollout's one update, and it trains nothing."""
+    sample.tokens, sample.response, sample.response_length, sample.loss_mask = [0, 0], "", 1, [0]
+    sample.metadata = {**sample.metadata, "opd_calls": []}
+    sample.status, sample.remove_sample = Sample.Status.FAILED, True
+    sample.teacher_top_ids, sample.teacher_top_log_probs, sample.teacher_extra_log_probs = EMPTY_ROWS
 
 
 async def _score_chain(args: Namespace, sample: Sample) -> bool:
@@ -119,7 +128,12 @@ async def _score_call(
                     response.raise_for_status()
                 return response, body, t_send, t_headers, time.time()
 
-    response, body, t_send, t_headers, t_done = await retry(request, max_attempts=TEACHER_TRIES)
+    try:
+        response, body, t_send, t_headers, t_done = await retry(request, max_attempts=TEACHER_TRIES)
+    except Exception as error:
+        # the teacher fails, not the attempt: the rollout loop ends the run only on a NonRetryableError
+        message = f"attempt {attempt} call {call_index}: the teacher failed {TEACHER_TRIES} tries"
+        raise NonRetryableError(message) from error
     if response.status >= 400:
         logger.warning(
             "opd_teacher_rejection %s",

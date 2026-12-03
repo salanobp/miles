@@ -21,17 +21,16 @@ def main():
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
 
-    rows = []
-    for item in args.root:
-        family, root = item.split("=", 1)
-        root = Path(root)
-        sys.path.insert(0, str(root / "code"))
-        from task_manifest import load_manifest
+    roots = [(family, Path(root)) for family, root in (item.split("=", 1) for item in args.root)]
+    # the roots' frozen code/ is the same, so one import serves them all
+    sys.path.insert(0, str(roots[0][1] / "code"))
+    from task_manifest import load_manifest
 
+    rows = []
+    for family, root in roots:
         config = json.loads((root / "config.json").read_text())
         with load_manifest(root, family, config) as manifest:
             rows += [(family, task["task_id"]) for task in manifest.iter_tasks()]
-        sys.path.pop(0)
     random.Random(args.seed).shuffle(rows)
 
     with open(args.out, "x") as f:
