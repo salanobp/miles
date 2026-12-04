@@ -587,6 +587,43 @@ def test_a_ticket_no_executor_can_take_ends_the_run_while_a_live_pool_keeps_it_w
     assert not (tmp_path / "tickets" / "3.json").exists() and not any((tmp_path / "stop").iterdir())
 
 
+def test_attempts_started_at_once_spread_over_the_students_and_withdraw_tickets_still_being_written(
+    tmp_path, monkeypatch
+):
+    """A rollout starts its attempts in one event-loop round and their tickets are written in threads: each attempt
+    picks the student with the fewest attempts counted so far, and one cancelled while its ticket is still being written
+    withdraws the ticket once it exists, instead of leaving it to an executor."""
+    for directory in ("tickets", "done", "stop", "pools"):
+        (tmp_path / directory).mkdir()
+    students = []
+
+    def write(path, text):
+        if path.parent.name == "tickets":
+            time.sleep(0.5)
+            students.append(json.loads(text)["student"])
+        atomic_write_text(path, text)
+
+    monkeypatch.setattr(native_attempt, "atomic_write_text", write)
+    monkeypatch.setattr(native_attempt, "_students", [])
+    state = SimpleNamespace(args=SimpleNamespace(opd_native_dir=str(tmp_path), opd_native_students=2), aborted=False)
+
+    async def run():
+        attempts = [
+            asyncio.ensure_future(
+                native_attempt.run_attempt(state, Sample(index=index, metadata={"family": "r2e_gym", "task_id": "t"}), None)
+            )
+            for index in range(4)
+        ]
+        await asyncio.sleep(0.1)
+        for attempt in attempts:
+            attempt.cancel()
+        return await asyncio.gather(*attempts, return_exceptions=True)
+
+    assert all(isinstance(outcome, asyncio.CancelledError) for outcome in asyncio.run(run()))
+    assert sorted(students) == [0, 0, 1, 1] and native_attempt._students == [0, 0]
+    assert not any((tmp_path / "tickets").iterdir()) and not any((tmp_path / "stop").iterdir())
+
+
 def test_an_error_outside_the_attempts_records_ends_the_run(tmp_path, monkeypatch):
     """The executors' directory is gone: the ticket cannot be written, which every later attempt meets as well."""
     monkeypatch.setattr(native_attempt, "_students", [0])

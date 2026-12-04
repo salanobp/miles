@@ -47,6 +47,8 @@ CONTEXT_FILLED = re.compile(r"The input \((\d+) tokens\) is longer than the mode
 CALLER = f"{socket.gethostname()}:{os.getpid()}:{time.time_ns()}"
 # running attempts per student engine
 _students: list[int] = []
+# the reward function's arguments, for the args they were computed from
+_rm_config: tuple = (None, None)
 # a waiting ticket fails the run once no executor could take it for this long
 NO_POOL_SECONDS = 300
 # with --opd-teacher-incremental and --opd-teacher-token-budgets, the call whose published answer starts the scoring of
@@ -153,24 +155,30 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
     student = _students.index(min(_students))
     name = f"{sample.index}.json"
     ticket = native / "tickets" / name
-    # written as <name>.<random>.tmp, which the executors' tickets/[!.]*.json never takes
-    atomic_write_text(
-        ticket,
-        json.dumps(
-            {
-                "family": sample.metadata["family"],
-                "task_id": sample.metadata["task_id"],
-                "sample_index": sample.index,
-                "caller": CALLER,
-                "student": student,
-            }
-        ),
+    # written as <name>.<random>.tmp, which the executors' tickets/[!.]*.json never takes, in a thread: a rollout starts
+    # all its attempts at once, whose writes would else hold the event loop one after another
+    write = asyncio.ensure_future(
+        asyncio.to_thread(
+            atomic_write_text,
+            ticket,
+            json.dumps(
+                {
+                    "family": sample.metadata["family"],
+                    "task_id": sample.metadata["task_id"],
+                    "sample_index": sample.index,
+                    "caller": CALLER,
+                    "student": student,
+                }
+            ),
+        )
     )
+    # counted before the first await, so that the next attempt picks its student by it
     _students[student] += 1
-    if scores is not None:
-        scores.follow(_answered_calls(native, name, EARLY_CALL if scores.args.opd_teacher_token_budgets else None))
     stopped = False
     try:
+        await asyncio.shield(write)
+        if scores is not None:
+            scores.follow(_answered_calls(native, name, EARLY_CALL if scores.args.opd_teacher_token_budgets else None))
         checked = usable = time.monotonic()
         while True:
             await asyncio.sleep(2)
@@ -207,6 +215,8 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
                     _withdraw(native, ticket, sample.index)
                     raise NonRetryableError(f"No native executor could take {ticket} for {NO_POOL_SECONDS} s")
     except asyncio.CancelledError:
+        # a cancelled write runs on in its thread: the ticket is withdrawn once it exists
+        await asyncio.wait([write])
         _withdraw(native, ticket, sample.index)
         raise
     finally:
@@ -360,8 +370,11 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
 async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
     sample, args, scores = input.sample, input.state.args, None
     if args.opd_teacher_incremental:
-        # with the reward function's own arguments, as rm_hub passes them
-        scores = SourceScores(compute_custom_function_config(args, args.custom_rm_path), sample)
+        # with the reward function's own arguments, as rm_hub passes them, once for the process's args
+        global _rm_config
+        if _rm_config[0] is not args:
+            _rm_config = (args, compute_custom_function_config(args, args.custom_rm_path))
+        scores = SourceScores(_rm_config[1], sample)
     try:
         record = await run_attempt(input.state, sample, scores)
         if scores is not None:
