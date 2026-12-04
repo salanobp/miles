@@ -515,7 +515,7 @@ async def _score_call(
         )
     except BaseException as error:
         # an answer that breaks the rows' contract is not sent again; one halted while it is decoded ends its try too
-        server_request_id = getattr(error, "request_id", None)
+        server_request_id = getattr(error, "request_id", None)  # config-access-exempt: set on decoder errors only
         failed(
             error, try_index, response.status, body, t_send, t_headers, t_done, client_request_id, server_request_id
         )
