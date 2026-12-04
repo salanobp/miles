@@ -98,10 +98,22 @@ class SparseTeacherConfig(BaseConfig):
                 "teacher that, with them, stays within its budget and holds fewest, or on an idle one alone. With "
                 "--opd-teacher-incremental an attempt scored while it runs holds the student's context and only "
                 "where room for one more stays free, which packed attempts take first; the calls its rows miss stay "
-                "on its teacher while it has room and else go to the one with most room left."
+                "on its teacher while it has room and else go to the one with most room left. With them "
+                "--opd-teacher-concurrency does not apply: the budgets alone bound the attempts a teacher scores "
+                "at once."
             ),
         ),
     ] = None
+    opd_teacher_early_budget_promille: A[
+        int,
+        Arg(
+            help=(
+                "With --opd-teacher-token-budgets, the thousandths of each teacher's budget within which attempts "
+                "scored while they run take and grow their context, the room for one more included; packed attempts "
+                "take the whole budget."
+            )
+        ),
+    ] = 1000
     opd_teacher_catchup_block_rows: A[
         int,
         Arg(
@@ -129,20 +141,24 @@ def _teacher_tokens(urls: tuple[str, ...]) -> tuple[asyncio.Condition, dict[str,
     return asyncio.Condition(), dict.fromkeys(urls, 0), []
 
 
-def _admit(waiting: list[SimpleNamespace], active: dict[str, int], budgets: dict[str, int]) -> None:
+def _admit(
+    waiting: list[SimpleNamespace], active: dict[str, int], budgets: dict[str, int], early_promille: int
+) -> None:
     """Grants the waiting requests in their order each a teacher among its URLs that stays within its budget with its
-    tokens, or an idle one: the one that scored its attempt while it ran if that one does, else the one with most
-    budget left, and without such a teacher the one that holds fewest, equals in random order; a request no teacher
-    fits leaves them to the later ones. Each grant logs one 'opd_teacher_admission' line, the teachers numbered in
-    their configured order and the rollout null without --opd-cohort-overlap."""
+    tokens, those of an attempt scored while it runs within ``early_promille`` thousandths of it, or an idle one: the
+    one that scored its attempt while it ran if that one does, else the one with most budget left, and without such a
+    teacher the one that holds fewest, equals in random order; a request no teacher fits leaves them to the later ones.
+    Each grant logs one 'opd_teacher_admission' line, the teachers numbered in their configured order and the rollout
+    null without --opd-cohort-overlap."""
     for request in waiting:
         # an attempt scored while it runs leaves room for one more context, which packed attempts may take, also on an
-        # idle teacher
-        reserve = HORIZON if request.early else 0
+        # idle teacher, and the part of the budget beyond its share stays to packed attempts
+        reserve, share = (HORIZON, early_promille) if request.early else (0, 1000)
         fits = [
             url
             for url in request.urls
-            if active[url] + request.tokens + reserve <= budgets[url] or not (active[url] or request.early)
+            if active[url] + request.tokens + reserve <= budgets[url] * share // 1000
+            or not (active[url] or request.early)
         ]
         if fits:
             # equals in random order, so that ties, such as idle teachers, do not all fall to the first configured one
@@ -221,7 +237,7 @@ async def _teacher(
         t_enter=time.time(),
     )
     bisect.insort(waiting, request, key=lambda waiter: (waiter.rollout or 0, waiter.early, not waiter.grow))
-    _admit(waiting, active, budgets)
+    _admit(waiting, active, budgets, args.opd_teacher_early_budget_promille)
     try:
         async with condition:
             await condition.wait_for(lambda: request.url is not None)
@@ -232,7 +248,7 @@ async def _teacher(
             waiting[:] = [waiter for waiter in waiting if waiter is not request]
         else:
             active[request.url] -= tokens
-        _admit(waiting, active, budgets)
+        _admit(waiting, active, budgets, args.opd_teacher_early_budget_promille)
         async with condition:
             condition.notify_all()
         raise
@@ -242,7 +258,7 @@ async def _teacher(
     finally:
         # given back and granted to the waiting requests before the first await, so that no cancellation keeps them
         active[url] -= tokens
-        _admit(waiting, active, budgets)
+        _admit(waiting, active, budgets, args.opd_teacher_early_budget_promille)
         async with condition:
             condition.notify_all()
 

@@ -809,7 +809,7 @@ def test_with_token_budgets_equally_fitting_teachers_are_granted_in_random_order
                 url=None,
                 t_enter=0,
             )
-            opd_sparse_teacher._admit([request], {"t0": 10, "t1": 0, "t2": 0}, budgets)
+            opd_sparse_teacher._admit([request], {"t0": 10, "t1": 0, "t2": 0}, budgets, 1000)
             picks.add(request.url)
         assert picks == {"t1", "t2"}
 
@@ -866,6 +866,7 @@ def test_with_token_budgets_an_attempt_waits_for_the_teacher_holding_fewest_toke
             opd_teacher_urls=None,
             opd_teacher_replica_url=urls[1:],
             opd_teacher_token_budgets=[12, 10, 8],
+            opd_teacher_early_budget_promille=1000,
             opd_teacher_catchup_block_rows=0,
             opd_teacher_key="opd_teacher",
             opd_teacher_concurrency=1,
@@ -963,6 +964,7 @@ def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_its_context_an
             opd_teacher_urls=None,
             opd_teacher_replica_url=[],
             opd_teacher_token_budgets=[20],
+            opd_teacher_early_budget_promille=1000,
             opd_teacher_catchup_block_rows=1,
             opd_teacher_key="opd_teacher",
             opd_teacher_concurrency=1,
@@ -1041,6 +1043,130 @@ def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_its_context_an
     ]
 
 
+def test_with_token_budgets_a_packed_attempt_takes_the_budget_beyond_the_early_share_where_the_others_wait(
+    monkeypatch, caplog
+):
+    """One teacher of 40 prefix tokens, of which attempts scored while they run take 550 thousandths, 22, with a
+    student's context of 10: a packed attempt of 19 takes the room beyond that share next to one such attempt's 4,
+    where that attempt's growth and a new one wait although the whole budget would fit them. Once the packed attempt
+    gives its tokens back, both are granted."""
+    monkeypatch.setattr(opd_sparse_teacher, "HORIZON", 10)
+    monkeypatch.setattr(opd_sparse_teacher, "EARLY_TOKENS", 4)
+    _, teacher_by_position = _attempt()
+    g = torch.Generator().manual_seed(6)
+    samples = {}
+    for index, length in ((0, 6), (1, 6), (3, 19)):
+        tokens = torch.randint(1, VOCAB, (length,), generator=g).tolist()
+        samples[index] = make_sample(index=index, tokens=tokens, response_length=1, loss_mask=[1], reward=None)
+        samples[index].metadata = {"family": "r2e_gym"}
+    # source 3 is packed, its one call scored after its attempt ended
+    samples[3].metadata["opd_calls"] = [[0, 18, 19]]
+    teacher_by_position[18] = 2 * torch.randn(VOCAB, generator=g, dtype=torch.float64)
+    samples[3].lineage = SampleLineage(source_sample_index=3, output_index=0, output_count=1)
+    # each request's source and input tokens; the packed attempt's waits until it is released
+    requests = []
+
+    async def run():
+        release = asyncio.Event()
+
+        async def generate(http_request):
+            request = orjson.loads(await http_request.read())
+            requests.append((request["cache_salt"], len(request["input_ids"])))
+            if request["cache_salt"] == "3":
+                await release.wait()
+            return web.json_response(_wire_response(request, teacher_by_position, f"req-{len(requests)}"))
+
+        app = web.Application(client_max_size=2**30)
+        app.router.add_post("/generate", generate)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/generate"
+        args = Namespace(
+            rm_url=url,
+            opd_teacher_urls=None,
+            opd_teacher_replica_url=[],
+            opd_teacher_token_budgets=[40],
+            opd_teacher_early_budget_promille=550,
+            opd_teacher_catchup_block_rows=1,
+            opd_teacher_key="opd_teacher",
+            opd_teacher_concurrency=1,
+            sglang_router_request_timeout_secs=60,
+        )
+        _, active, waiting = opd_sparse_teacher._teacher_tokens((url,))
+        scores, queues = {}, {}
+
+        async def answered(queue, sample):
+            # the attempt's answered calls as native_attempt reads them
+            while True:
+                call_index, start, end = await queue.get()
+                yield call_index, sample.tokens[:end], start
+
+        def follow(index, call):
+            scores[index], queues[index] = opd_sparse_teacher.SourceScores(args, samples[index]), asyncio.Queue()
+            queues[index].put_nowait(call)
+            scores[index].follow(answered(queues[index], samples[index]))
+
+        async def arrival(entry):
+            deadline = time.monotonic() + 30
+            while entry not in requests:
+                assert time.monotonic() < deadline, entry
+                await asyncio.sleep(0.05)
+
+        async def waits(entry):
+            await asyncio.sleep(0.5)
+            assert entry not in requests
+
+        try:
+            # a context of 3 holds 4 and room for 10 more, 14 within the share
+            follow(0, [0, 2, 3])
+            await arrival(("0", 3))
+            # the packed attempt's 19 fit only beyond the share
+            packed = asyncio.create_task(opd_sparse_teacher.reward_func(args, [samples[3]]))
+            await arrival(("3", 19))
+            assert active[url] == 23
+            # source 0's next call, of 6, waits for 3 more, then source 1 for its 4, each with room for 10 more
+            queues[0].put_nowait([1, 5, 6])
+            deadline = time.monotonic() + 30
+            while [waiter.source for waiter in waiting] != [0]:
+                assert time.monotonic() < deadline, waiting
+                await asyncio.sleep(0.05)
+            follow(1, [0, 2, 3])
+            await waits(("0", 6))
+            await waits(("1", 3))
+            assert [waiter.source for waiter in waiting] == [0, 1] and active[url] == 23
+            # the packed attempt's 19 go back: 4 + 3 + 10 and then 7 + 4 + 10 stay within the share
+            release.set()
+            assert await asyncio.wait_for(packed, 30) == [0.0]
+            await arrival(("0", 6))
+            await arrival(("1", 3))
+            assert waiting == [] and active[url] == 11
+            await scores[0].halt()
+            await scores[1].halt()
+            return active[url]
+        finally:
+            release.set()
+            for source in scores.values():
+                source.task.cancel()
+            await runner.cleanup()
+
+    with caplog.at_level(logging.INFO, logger=opd_sparse_teacher.__name__):
+        assert asyncio.run(run()) == 0
+
+    assert requests == [("0", 3), ("3", 19), ("0", 6), ("1", 3)]
+    lines = [
+        json.loads(r.getMessage().split(" ", 1)[1])
+        for r in caplog.records
+        if r.getMessage().startswith("opd_teacher_admission ")
+    ]
+    assert [(line["sample_index"], line["early"], line["tokens"], line["grow"]) for line in lines] == [
+        (0, True, 4, False),
+        (3, False, 19, False),
+        (0, True, 3, True),
+        (1, True, 4, False),
+    ]
+
 def test_under_cohort_overlap_freed_teacher_tokens_go_to_the_older_rollouts_waiting_attempt_first(monkeypatch, caplog):
     """One teacher of 8 prefix tokens, two of rollout 1's attempts holding 4 each: freed tokens go to the waiting
     attempt of rollout 0 that fits them before one of rollout 1 that came earlier, and to that one before rollout 0's
@@ -1086,6 +1212,7 @@ def test_under_cohort_overlap_freed_teacher_tokens_go_to_the_older_rollouts_wait
             opd_teacher_urls=None,
             opd_teacher_replica_url=[],
             opd_teacher_token_budgets=[8],
+            opd_teacher_early_budget_promille=1000,
             opd_teacher_catchup_block_rows=0,
             opd_teacher_key="opd_teacher",
             opd_teacher_concurrency=1,
@@ -1219,6 +1346,7 @@ def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_c
             opd_teacher_urls=None,
             opd_teacher_replica_url=urls[1:],
             opd_teacher_token_budgets=[20, 20],
+            opd_teacher_early_budget_promille=1000,
             opd_teacher_catchup_block_rows=0,
             opd_teacher_key="opd_teacher",
             opd_teacher_concurrency=1,
