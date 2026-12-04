@@ -68,6 +68,7 @@ from miles.ray.rollout.train_data_conversion import (
 )
 from miles.rollout import opd_sparse_teacher
 from miles.rollout.base_types import GenerateFnInput
+from miles.rollout.cohort import COHORT, Cohort
 from miles.utils.profile_utils import TrainProfiler
 from miles.utils.retry_utils import NonRetryableError
 from miles.utils.types import Sample, SampleLineage
@@ -777,7 +778,7 @@ def test_with_token_budgets_an_attempt_waits_for_the_teacher_holding_fewest_toke
             opd_teacher_concurrency=1,
             sglang_router_request_timeout_secs=60,
         )
-        _, active = opd_sparse_teacher._teacher_tokens(tuple(urls))
+        _, active, _ = opd_sparse_teacher._teacher_tokens(tuple(urls))
 
         async def start(index, admitted):
             tasks[index] = asyncio.create_task(opd_sparse_teacher.reward_func(args, sources[index]))
@@ -830,6 +831,82 @@ def test_with_token_budgets_an_attempt_waits_for_the_teacher_holding_fewest_toke
     assert sources[1][0].loss_mask == [0]
     for index in (0, 2, 3, 4, 6, 8, ATTEMPT):
         assert all(chain.teacher_top_ids.shape[0] == sum(chain.loss_mask) > 0 for chain in sources[index])
+
+
+def test_under_cohort_overlap_freed_teacher_tokens_go_to_the_older_rollouts_waiting_attempt_first():
+    """One teacher of 8 prefix tokens, two of rollout 1's attempts holding 4 each: freed tokens go to the waiting
+    attempt of rollout 0 that fits them before one of rollout 1 that came earlier, and to that one before rollout 0's
+    attempt of 8, which fits only once the teacher is idle. Every request asks for its rollout's priority."""
+    g = torch.Generator().manual_seed(4)
+    _, teacher_by_position = _attempt()
+    # by source index, its rollout and its one chain's IDs, the last one trained
+    attempts = {0: (1, 4), 1: (1, 4), 2: (1, 4), 3: (0, 8), 4: (0, 4)}
+    sources = {}
+    for index, (_, length) in attempts.items():
+        tokens = torch.randint(1, VOCAB, (length,), generator=g).tolist()
+        sample = make_sample(index=index, tokens=tokens, response_length=1, loss_mask=[1], reward=None)
+        sample.metadata = {"opd_calls": [[0, length - 1, length]], "family": "r2e_gym"}
+        sample.lineage = SampleLineage(source_sample_index=index, output_index=0, output_count=1)
+        sources[index] = [sample]
+    # each request's source and priority; a source's request waits until it is released
+    requests = []
+
+    async def run():
+        arrived = {str(index): asyncio.Event() for index in sources}
+        release = {str(index): asyncio.Event() for index in sources}
+
+        async def generate(http_request):
+            request = orjson.loads(await http_request.read())
+            requests.append((request["cache_salt"], request["priority"]))
+            arrived[request["cache_salt"]].set()
+            await release[request["cache_salt"]].wait()
+            return web.json_response(_wire_response(request, teacher_by_position, f"req-{len(requests)}"))
+
+        app = web.Application(client_max_size=2**30)
+        app.router.add_post("/generate", generate)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/generate"
+        args = Namespace(
+            rm_url=url,
+            opd_teacher_urls=None,
+            opd_teacher_replica_url=[],
+            opd_teacher_token_budgets=[8],
+            opd_teacher_key="opd_teacher",
+            opd_teacher_concurrency=1,
+            sglang_router_request_timeout_secs=60,
+        )
+
+        async def score(index):
+            # the rollout executor's context for the rollout of the attempt
+            COHORT.set(Cohort(attempts[index][0]))
+            return await opd_sparse_teacher.reward_func(args, sources[index])
+
+        try:
+            tasks = []
+            for index in sources:
+                tasks.append(asyncio.create_task(score(index)))
+                if index < 2:
+                    await asyncio.wait_for(arrived[str(index)].wait(), 30)
+                else:
+                    await asyncio.sleep(0.5)
+            for index, admitted in [(0, "4"), (1, "2"), (4, None), (2, "3")]:
+                release[str(index)].set()
+                if admitted is not None:
+                    await asyncio.wait_for(arrived[admitted].wait(), 30)
+            release["3"].set()
+            return await asyncio.wait_for(asyncio.gather(*tasks), 60)
+        finally:
+            for event in release.values():
+                event.set()
+            await runner.cleanup()
+
+    assert asyncio.run(run()) == [[0.0]] * 5
+    assert requests == [("0", -1), ("1", -1), ("4", 0), ("2", -1), ("3", 0)]
+    for chains in sources.values():
+        assert all(chain.teacher_top_ids.shape[0] == sum(chain.loss_mask) == 1 for chain in chains)
 
 
 def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_context_on_one_teacher(monkeypatch):
@@ -888,7 +965,7 @@ def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_c
             opd_teacher_concurrency=1,
             sglang_router_request_timeout_secs=60,
         )
-        _, active = opd_sparse_teacher._teacher_tokens(tuple(urls))
+        _, active, _ = opd_sparse_teacher._teacher_tokens(tuple(urls))
 
         async def answered(queue, chain):
             # the attempt's answered calls as native_attempt reads them

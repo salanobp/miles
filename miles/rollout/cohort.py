@@ -1,18 +1,20 @@
 """The rollouts of ``train_async.py`` under --opd-cohort-overlap: the driver starts a rollout's students once the
 previous rollout's students are done and its update is published, while the previous rollout's teacher work goes on;
-the teacher work of a rollout starts only once the previous rollout's has ended."""
+the teacher work of a rollout starts only once the previous rollout's has ended, or, on teachers that admit by tokens,
+goes after the previous rollout's waiting teacher work."""
 
 import asyncio
 from contextvars import ContextVar
 
 
 class Cohort:
-    """One training rollout: each source it drew reports when it is back from its student, and its teacher work waits
-    for ``teacher_gate``, the previous rollout's ``teacher_done``."""
+    """Training rollout ``rollout_id``: each source it drew reports when it is back from its student, and its teacher
+    work waits for ``teacher_gate``, the previous rollout's ``teacher_done``, or, with token budgets, ranks by
+    ``rollout_id``."""
 
-    def __init__(self) -> None:
+    def __init__(self, rollout_id: int) -> None:
         loop = asyncio.get_running_loop()
-        self.drawn, self.reported, self.teacher_gate = 0, 0, None
+        self.rollout_id, self.drawn, self.reported, self.teacher_gate = rollout_id, 0, 0, None
         self.students_back, self.students_done, self.teacher_done = (loop.create_future() for _ in range(3))
 
     def student_done(self) -> None:

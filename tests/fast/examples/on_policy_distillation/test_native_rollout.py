@@ -536,7 +536,7 @@ def _positions(kind: str, rollout: int) -> list[int]:
 
 
 # rollout 1's teacher work stays open at attempt 1's copy while rollout 2's students run, each attempt of rollouts 0
-# and 2 held until the teacher answered calls of it: the early scoring of rollout 2 waits for rollout 1's teacher
+# and 2 held until the teacher answered calls of it: the early scoring of rollout 2 takes the teachers' free tokens
 def test_overlapping_rollouts_train_the_same_batches_each_on_data_at_most_one_update_old(tmp_path, monkeypatch):
     monkeypatch.setattr("examples.on_policy_distillation.native_attempt.EARLY_CALL", 0)
     holds = {**HOLDS, **{index + 2 * ATTEMPTS: hold for index, hold in HOLDS.items()}}
@@ -561,10 +561,9 @@ def test_overlapping_rollouts_train_the_same_batches_each_on_data_at_most_one_up
             await asyncio.sleep(3)
             assert not _positions("claim", 2)
             publish.set()
-            # rollout 2's students run, its early scoring waiting while rollout 1's teacher work holds on
-            await until(lambda: len(_positions("claim", 2)) == ATTEMPTS, "rollout 2 did not start")
-            await asyncio.sleep(5)
-            assert "request:8" in EVENTS and not _positions("request", 2)
+            # rollout 2's students and their early scoring run while rollout 1's teacher work holds on
+            await until(lambda: len(_positions("done", 2)) == ATTEMPTS, "rollout 2 waited for rollout 1's teacher")
+            assert "request:8" in EVENTS
             EVENTS.append("release")
         finally:
             publish.set()
@@ -572,7 +571,7 @@ def test_overlapping_rollouts_train_the_same_batches_each_on_data_at_most_one_up
 
     path = tmp_path / "overlap"
     argv = ("--num-rollout", "3", "--opd-cohort-overlap")
-    _, (drawn, shards), _, _, released = _rollout(
+    _, (drawn, shards), _, answered, released = _rollout(
         path, **flags, held=({"8"}, held), argv=argv, call=_train(monkeypatch, path, control)
     )
 
@@ -588,14 +587,18 @@ def test_overlapping_rollouts_train_the_same_batches_each_on_data_at_most_one_up
     ]
     trained = [version(EVENTS.index(f"actor_train:{rollout}")) for rollout in range(3)]
     assert generated == [{0}, {0}, {1}] and trained == [0, 1, 2]
-    # a rollout's students start once the previous rollout's students are done, its teacher work once the previous
-    # rollout's has ended; rollout 1's students ended and rollout 2's ran while its teacher work went on
+    # a rollout's students start once the previous rollout's students are done, its teacher work once a teacher has
+    # room; rollout 2's students and their teacher work ran while rollout 1's teacher work held on
     assert min(_positions("claim", 1)) > max(_positions("done", 0))
     assert min(_positions("claim", 2)) > max(_positions("done", 1))
-    assert min(_positions("request", 1)) > max(_positions("request", 0))
-    assert max(_positions("claim", 2)) < EVENTS.index("release") < min(_positions("request", 2))
-    # the teacher's answers released each held attempt, those of rollout 2 only after rollout 1's teacher work
+    assert max(_positions("done", 2)) < EVENTS.index("release") < EVENTS.index("actor_train:1")
+    # the teacher's answers released each held attempt, those of rollout 2 while rollout 1's teacher work held on
     assert released == {index: True for index in holds}
+    # every request, scored while its attempt ran or after, ranks its rollout at the teachers; none without the overlap
+    assert [orjson.loads(body)["priority"] for salt, *_, body in answered[0] + answered[1]] == [
+        -(int(salt) // ATTEMPTS) for salt, *_ in answered[0] + answered[1]
+    ]
+    assert not any("priority" in orjson.loads(body) for *_, body in plain[3][0] + plain[3][1])
 
     # the draws and the batches each step trained on, DP shard by DP shard, are those without the overlap
     assert drawn == plain[1][0] == [list(range(rollout * ATTEMPTS, (rollout + 1) * ATTEMPTS)) for rollout in range(3)]

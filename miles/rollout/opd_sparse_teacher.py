@@ -18,6 +18,7 @@ With ``--opd-teacher-incremental`` the generate function scores each answered ca
 
 import asyncio
 import base64
+import bisect
 import contextlib
 import functools
 import hashlib
@@ -25,6 +26,7 @@ import json
 import logging
 import time
 from argparse import Namespace
+from types import SimpleNamespace
 from typing import Any
 
 import aiohttp
@@ -94,17 +96,30 @@ def _teacher_slots(url: str, concurrency: int) -> asyncio.Semaphore:
 
 
 @functools.cache
-def _teacher_tokens(urls: tuple[str, ...]) -> tuple[asyncio.Condition, dict[str, int]]:
-    """The prefix tokens this process's attempts hold on the teachers at ``urls``, by URL."""
-    return asyncio.Condition(), dict.fromkeys(urls, 0)
+def _teacher_tokens(urls: tuple[str, ...]) -> tuple[asyncio.Condition, dict[str, int], list[SimpleNamespace]]:
+    """The prefix tokens this process's attempts hold on the teachers at ``urls``, by URL, and the requests waiting
+    for them, the oldest rollout's first and each rollout's in their arrival order."""
+    return asyncio.Condition(), dict.fromkeys(urls, 0), []
+
+
+def _admit(waiting: list[SimpleNamespace], active: dict[str, int], budgets: dict[str, int]) -> None:
+    """Grants the waiting requests in their order each the teacher among its URLs that stays within its budget with
+    its tokens and holds fewest, or an idle one; a request no teacher fits leaves them to the later ones."""
+    for request in waiting:
+        if fits := [url for url in request.urls if not active[url] or active[url] + request.tokens <= budgets[url]]:
+            request.url = min(fits, key=active.__getitem__)
+            active[request.url] += request.tokens
+    waiting[:] = [request for request in waiting if request.url is None]
 
 
 @contextlib.asynccontextmanager
 async def _teacher(args: Namespace, sample: Sample, url: str, tokens: int, bound: bool = False):
     """Holds a teacher for calls and tries of one attempt and yields its URL: one of --opd-teacher-concurrency slots
     on ``url``, or, with --opd-teacher-token-budgets, ``tokens`` on the teacher that stays within its budget with them
-    and holds fewest, or on an idle one, among all or, ``bound``, only ``url``; no tokens hold none."""
-    if (cohort := COHORT.get()) is not None and cohort.teacher_gate is not None:
+    and holds fewest, or on an idle one, among all or, ``bound``, only ``url``; no tokens hold none. Under
+    --opd-cohort-overlap with token budgets the older rollout's waiting requests go first, those the teachers can
+    take at once."""
+    if (cohort := COHORT.get()) is not None and cohort.teacher_gate is not None and not args.opd_teacher_token_budgets:
         # under --opd-cohort-overlap the previous rollout's teacher work ends first; shielded, so that a scoring
         # halted meanwhile leaves the gate to the others
         await asyncio.shield(cohort.teacher_gate)
@@ -117,18 +132,31 @@ async def _teacher(args: Namespace, sample: Sample, url: str, tokens: int, bound
         return
     urls = [_teacher_url_for_sample(args, sample), *(args.opd_teacher_replica_url or [])]
     budgets = dict(zip(urls, args.opd_teacher_token_budgets, strict=True))
-    condition, active = _teacher_tokens(tuple(urls))
-    urls = [url] if bound else urls
-    async with condition:
-        while not (fits := [other for other in urls if not active[other] or active[other] + tokens <= budgets[other]]):
-            await condition.wait()
-        url = min(fits, key=active.__getitem__)
-        active[url] += tokens
+    condition, active, waiting = _teacher_tokens(tuple(urls))
+    rollout = 0 if cohort is None else cohort.rollout_id
+    request = SimpleNamespace(rollout=rollout, urls=[url] if bound else urls, tokens=tokens, url=None)
+    bisect.insort(waiting, request, key=lambda waiter: waiter.rollout)
+    _admit(waiting, active, budgets)
+    try:
+        async with condition:
+            await condition.wait_for(lambda: request.url is not None)
+    except BaseException:
+        # halted while it waits or once granted: its place or its tokens go to the others, once
+        if request.url is None:
+            waiting.remove(request)
+        else:
+            active[request.url] -= tokens
+        _admit(waiting, active, budgets)
+        async with condition:
+            condition.notify_all()
+        raise
+    url = request.url
     try:
         yield url
     finally:
-        # given back before the first await, so that no cancellation keeps them
+        # given back and granted to the waiting requests before the first await, so that no cancellation keeps them
         active[url] -= tokens
+        _admit(waiting, active, budgets)
         async with condition:
             condition.notify_all()
 
@@ -295,6 +323,10 @@ async def _score_call(
         # one prefix cache namespace per attempt
         "cache_salt": str(attempt),
     }
+    if args.opd_teacher_token_budgets and (cohort := COHORT.get()) is not None:
+        # under --opd-cohort-overlap the older rollout's requests first at a teacher that schedules by priority, larger
+        # values first; every try of the call with it
+        payload["priority"] = -cohort.rollout_id
     timeout = aiohttp.ClientTimeout(total=args.sglang_router_request_timeout_secs)
 
     async def request(_try: int) -> tuple[aiohttp.ClientResponse, bytes, float, float, float]:
