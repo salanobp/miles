@@ -19,7 +19,8 @@ Its workers start as the pipeline's own bounded steps (``ResourcePool``, 1 core 
   (``attempt_outcome``), or none when the attempt never ran. A worker whose cleanup is not confirmed keeps its slot
   taken for good, as the native campaign quarantines it, and its done record says ``quarantined``. An attempt whose
   final verification gave no verdict within ``VERIFY_SECONDS`` says ``verify_timeout``.
-- ``pools/<job>.json``: this pool, rewritten every 10 s while it runs and removed when it ends.
+- ``pools/<job>.json``: this pool, rewritten every 10 s while it runs and removed when it ends. A pool whose QoS
+  preemption can take (``*_preemptible``) takes tickets only while no other pool has a free slot.
 - ``student-<j>.json``: the server record of miles' student engine j, which its attempts run against.
 
 ``<run>/pool-stop`` or SIGTERM stops every running worker, cleans it up and ends the executor.
@@ -187,6 +188,20 @@ def supervise(work: SimpleNamespace, now: float, stopping: bool, fresh: bool, ca
     return True
 
 
+def free_slot_beyond_preemption(pools: Path) -> bool:
+    """Some pool that preemption cannot take keeps a free slot: its pool file is fresh and it is not stopping."""
+    for path in pools.glob("*.json"):
+        try:
+            pool = json.loads(path.read_text())
+            fresh = time.time() - path.stat().st_mtime <= STALE_SECONDS
+        except FileNotFoundError:
+            continue
+        if fresh and not pool["preemptible"] and not pool["stopping"]:
+            if pool["active"] + pool["quarantined"] < pool["slots"]:
+                return True
+    return False
+
+
 def pool_budget(allocation: dict):
     """The workers an allocation of physical cores holds: one worker is 1 core and 8 GiB, the executor keeps 4 cores
     and 16 GiB, at most 48 workers; ``-c 104 --mem 400G`` (52 cores, 409600 MiB) holds all 48."""
@@ -219,6 +234,8 @@ def main():
     )
 
     job, host = os.environ["SLURM_JOB_ID"], socket.gethostname().split(".")[0]
+    # gpu_preemptible and cpu_preemptible: such a pool leaves the tickets to the others until they are full
+    preemptible = os.environ["SLURM_JOB_QOS"].endswith("_preemptible")
     native = args.run_dir / "native"
     running = native / "running" / job
     for directory in ("tickets", "done", "stop", "pools", "readiness"):
@@ -364,7 +381,7 @@ def main():
             runner._atomic_json(pool_file, {"job": job, "host": host, "pid": os.getpid(), "cpus": allocation["cpus"],
                                             "memory_mib": allocation["memory_mib"], "slots": slots,
                                             "active": len(active), "quarantined": quarantined, "stopping": stopping,
-                                            "time": time.time()})
+                                            "preemptible": preemptible, "time": time.time()})
             published[0] = time.monotonic()
 
     cleaner = ThreadPoolExecutor(16)
@@ -393,7 +410,7 @@ def main():
                     del active[name]
             if stopping and not active:
                 break
-            if not stopping:
+            if not stopping and not (preemptible and free_slot_beyond_preemption(native / "pools")):
                 # preparations first, then attempts in miles' order
                 names = sorted(
                     (path.stem for path in (native / "tickets").glob("[!.]*.json")),
