@@ -451,14 +451,17 @@ def main():
         if time.monotonic() - published[0] >= HEARTBEAT_SECONDS:
             runner._atomic_json(pool_file, {"job": job, "host": host, "pid": os.getpid(), "cpus": allocation["cpus"],
                                             "memory_mib": allocation["memory_mib"], "slots": slots,
-                                            "active": len(active), "quarantined": quarantined, "stopping": stopping,
+                                            "active": len(active) + len(launching), "quarantined": quarantined,
+                                            "stopping": stopping,
                                             "preemptible": preemptible, "time": time.time()})
             published[0] = time.monotonic()
 
     cleaner = ThreadPoolExecutor(16)
     # the read-ahead of the attempts' call files, for the read load of this pool host
     reader = ThreadPoolExecutor(16)
-    alive = {}
+    # the claimed tickets' launches, each its ticket's files and srun step, as the main loop claims on meanwhile
+    launcher = ThreadPoolExecutor(8)
+    alive, launching = {}, {}
     try:
         while True:
             now = time.monotonic()
@@ -478,7 +481,16 @@ def main():
                     if not work.published:
                         publish(name, work.ticket, {"stop_reason": work.reason, **outcome})
                     del active[name]
-            if stopping and not active:
+            for name, (ticket, future) in list(launching.items()):
+                if not future.done():
+                    continue
+                del launching[name]
+                if (error := future.exception()) is None:
+                    active[name] = future.result()
+                else:
+                    traceback.print_exception(error)
+                    publish(name, ticket, {"error": f"{type(error).__name__}: {error}"})
+            if stopping and not active and not launching:
                 break
             if not stopping:
                 # preparations first, then attempts in miles' order
@@ -487,7 +499,8 @@ def main():
                     key=lambda stem: (0, stem) if stem.startswith("prepare-") else (1, int(stem)),
                 )
                 for name in names:
-                    if len(active) + quarantined >= slots:
+                    # a launch that failed uncertainly stops the claims, as no further worker can start
+                    if len(active) + len(launching) + quarantined >= slots or pool.uncertain:
                         break
                     # before each claim, as another pool's slot may free up meanwhile
                     if preemptible and free_slot_beyond_preemption(native / "pools"):
@@ -501,13 +514,7 @@ def main():
                         os.rename(path, running / path.name)
                     except FileNotFoundError:
                         continue  # another pool took it
-                    try:
-                        active[name] = launch(name, ticket)
-                    except Exception as error:
-                        traceback.print_exc()
-                        publish(name, ticket, {"error": f"{type(error).__name__}: {error}"})
-                        if pool.uncertain:
-                            break
+                    launching[name] = ticket, launcher.submit(launch, name, ticket)
             beat(stopping)
             time.sleep(1)
     finally:
