@@ -10,10 +10,13 @@ rows keep the Top-``TOP_K`` of them and fold the other ranks into the tail, exce
 The rows land on the sample in loss-mask order and the reward is 0: the trainer distills against the rows. Every
 answered request logs one ``opd_teacher_call {json}`` line. A request the teacher answers with a 4xx, such as one
 longer than its context, logs one ``opd_teacher_rejection {json}`` line and fails its whole attempt, whose chains then
-stay in the batch as short rows without targets (``drop_targets``); a 5xx, a timeout or a lost connection is retried
-and, once the tries are spent, fails the rollout, as does an answer or a chain that breaks the rows' contract.
+stay in the batch as short rows without targets (``drop_targets``); a 5xx, a timeout or a lost connection logs one
+``opd_teacher_failed_try {json}`` line and is retried and, once the tries are spent, fails the rollout, as does an
+answer or a chain that breaks the rows' contract.
 With ``--opd-teacher-incremental`` the generate function scores each answered call while its attempt runs
 (``SourceScores``), with the same requests, and this function takes those rows, scoring only the calls still missing.
+With ``--opd-teacher-catchup-block-rows`` adjacent missing calls of a chain go as one request, whose lines name them in
+``block_calls``; a rejected block fails nothing itself, its calls go again one by one.
 """
 
 import asyncio
@@ -25,6 +28,7 @@ import hashlib
 import json
 import logging
 import time
+import uuid
 from argparse import Namespace
 from types import SimpleNamespace
 from typing import Any
@@ -86,6 +90,16 @@ class SparseTeacherConfig(BaseConfig):
             ),
         ),
     ] = None
+    opd_teacher_catchup_block_rows: A[
+        int,
+        Arg(
+            help=(
+                "Adjacent calls of a chain that no scoring while the attempt ran answered go to the teacher as one "
+                "request while their rows from the first one's first target to the last one's last, those between "
+                "them such as a tool's answer included, are at most this many; 0 sends each call alone."
+            )
+        ),
+    ] = 0
 
 
 @functools.cache
@@ -277,7 +291,9 @@ def drop_targets(sample: Sample) -> None:
 
 async def _score_chain(args: Namespace, sample: Sample, url: str, early: dict | None) -> bool:
     """Sets the sample's teacher rows in loss-mask order, those of ``early`` where it has a call's; False if the
-    teacher rejects a call with a 4xx."""
+    teacher rejects a call with a 4xx. Adjacent calls missing from ``early`` go as one request while their rows from
+    the first one's first target to the last one's last are at most --opd-teacher-catchup-block-rows; the teacher
+    rejecting such a block, its calls go again one by one."""
     attempt, family = sample.lineage.source_sample_index, sample.metadata.get("family")
     prompt_length = len(sample.tokens) - sample.response_length
     targets = [prompt_length + j for j, mask in enumerate(sample.loss_mask) if mask]
@@ -285,21 +301,43 @@ async def _score_chain(args: Namespace, sample: Sample, url: str, early: dict | 
     if [p for _, start, end in calls for p in range(start, end)] != targets:
         raise ValueError(f"attempt {attempt}: its calls' tokens are not its loss-mask ones")
 
+    # each call of early's alone, the missing ones in blocks, each from the first target of its first call
+    blocks, first = [], None
+    for call in calls:
+        if early is not None and call[0] in early:
+            blocks.append([call])
+            first = None
+        elif first is not None and call[2] - first <= args.opd_teacher_catchup_block_rows:
+            blocks[-1].append(call)
+        else:
+            blocks.append([call])
+            first = call[1]
+
     rows = [EMPTY_ROWS]
-    for call_index, start, end in calls:
-        if early is None:
-            call_rows = await _score_call(args, url, attempt, family, call_index, sample.tokens[:end], start)
-        elif call_index in early:
+    for block in blocks:
+        call_index, start, end = block[0]
+        if early is not None and call_index in early:
             digest, early_start, call_rows = early[call_index]
             if (digest, early_start) != (await asyncio.to_thread(_digest, sample.tokens[:end]), start):
                 raise ValueError(f"attempt {attempt} call {call_index}: scored on other IDs than its chain's")
-        else:
-            # a slot of its own, or, with --opd-teacher-token-budgets, the tokens reward_func holds
-            async with _teacher(args, sample, url, 0):
+            if call_rows is None:
+                return False
+            rows.append(call_rows)
+            continue
+        # a slot of its own, or, with --opd-teacher-token-budgets, the tokens reward_func holds, for the block and,
+        # once the teacher rejects it, for its calls one by one
+        async with contextlib.nullcontext() if early is None else _teacher(args, sample, url, 0):
+            if len(block) > 1:
+                tokens = sample.tokens[: block[-1][2]]
+                block_rows = await _score_call(args, url, attempt, family, call_index, tokens, start, block)
+                if block_rows is not None:
+                    rows.append(block_rows)
+                    continue
+            for call_index, start, end in block:
                 call_rows = await _score_call(args, url, attempt, family, call_index, sample.tokens[:end], start)
-        if call_rows is None:
-            return False
-        rows.append(call_rows)
+                if call_rows is None:
+                    return False
+                rows.append(call_rows)
     sample.teacher_top_ids, sample.teacher_top_log_probs, sample.teacher_extra_log_probs = (
         np.concatenate(column) for column in zip(*rows, strict=True)
     )
@@ -307,10 +345,23 @@ async def _score_chain(args: Namespace, sample: Sample, url: str, early: dict | 
 
 
 async def _score_call(
-    args: Namespace, url: str, attempt: int, family: str | None, call_index: int, tokens: list[int], start: int
+    args: Namespace,
+    url: str,
+    attempt: int,
+    family: str | None,
+    call_index: int,
+    tokens: list[int],
+    start: int,
+    block: list[list[int]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
     """The teacher rows of the targets ``tokens[start:]`` of call ``call_index`` of source ``attempt``: Top-``TOP_K``
-    IDs and logprobs, special and tail logprobs; None if the teacher rejects the call with a 4xx."""
+    IDs and logprobs, special and tail logprobs; None if the teacher rejects the call with a 4xx. For a ``block`` of
+    calls as ``[call_index, start, end]``, from call ``call_index`` at ``start`` to the end of ``tokens``, only the
+    rows of their targets, in order."""
+    # the lines of a block name its calls and its rows, those between its calls included
+    fields = {"sample_index": attempt, "family": family, "call_index": call_index}
+    if block is not None:
+        fields |= {"block_calls": block, "dense_positions": len(tokens) - start}
     payload = {
         "input_ids": tokens,
         "sampling_params": {"max_new_tokens": 0, "temperature": 1.0, "top_p": 1.0},
@@ -330,23 +381,45 @@ async def _score_call(
         payload["priority"] = -cohort.rollout_id
     timeout = aiohttp.ClientTimeout(total=args.sglang_router_request_timeout_secs)
 
-    async def request(_try: int) -> tuple[aiohttp.ClientResponse, bytes, float, float, float]:
-        t_send = time.time()
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            async with session.post(
-                url,
-                data=orjson.dumps(payload),
-                headers={"Content-Type": "application/json"},
-            ) as response:
-                t_headers = time.time()
-                body = await response.read()
-                # a 5xx is retried, a 4xx is the request's own
-                if response.status >= 500:
-                    response.raise_for_status()
-                return response, body, t_send, t_headers, time.time()
+    async def request(try_index: int) -> tuple[aiohttp.ClientResponse, bytes, float, float, float, str]:
+        # without the teacher's request ID, as for an error, the client's own names the request
+        t_send, t_headers, status, body, client_request_id = time.time(), None, None, None, uuid.uuid4().hex
+        try:
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(
+                    url,
+                    data=orjson.dumps(payload),
+                    headers={"Content-Type": "application/json"},
+                ) as response:
+                    t_headers, status = time.time(), response.status
+                    body = await response.read()
+                    # a 5xx is retried, a 4xx is the request's own
+                    if response.status >= 500:
+                        response.raise_for_status()
+                    return response, body, t_send, t_headers, time.time(), client_request_id
+        except Exception as error:
+            # each failed try once, counted from 0; what never arrived, such as an answer's status or bytes, is null
+            logger.warning(
+                "opd_teacher_failed_try %s",
+                json.dumps(
+                    {
+                        **fields,
+                        "try": try_index,
+                        "status": status,
+                        "error": f"{type(error).__name__}: {error}",
+                        "tokens": len(tokens),
+                        "response_bytes": None if body is None else len(body),
+                        "t_send": t_send,
+                        "t_headers": t_headers,
+                        "t_done": time.time(),
+                        "client_request_id": client_request_id,
+                    }
+                ),
+            )
+            raise
 
     try:
-        response, body, t_send, t_headers, t_done = await retry(request, max_attempts=TEACHER_TRIES)
+        response, body, t_send, t_headers, t_done, client_request_id = await retry(request, max_attempts=TEACHER_TRIES)
     except Exception as error:
         # the teacher fails, not the attempt: the rollout loop ends the run only on a NonRetryableError
         message = f"attempt {attempt} call {call_index}: the teacher failed {TEACHER_TRIES} tries"
@@ -356,15 +429,14 @@ async def _score_call(
             "opd_teacher_rejection %s",
             json.dumps(
                 {
-                    "sample_index": attempt,
-                    "family": family,
-                    "call_index": call_index,
+                    **fields,
                     "status": response.status,
                     "reason": response.reason,
                     "tokens": len(tokens),
                     "response_bytes": len(body),
                     "t_send": t_send,
                     "t_done": t_done,
+                    "client_request_id": client_request_id,
                 }
             ),
         )
@@ -383,12 +455,17 @@ async def _score_call(
     if len(extra) != len(labels) or any([entry[1] for entry in row] != TAIL_SLOT for row in extra):
         raise ValueError(f"attempt {attempt} call {call_index}: teacher special and tail rows differ from the request")
     extra_logprobs = np.asarray([[entry[0] for entry in row] for row in extra], dtype="<f4")
+    decoded_bytes = top_ids.nbytes + top_logprobs.nbytes + extra_logprobs.nbytes
+    if block is not None:
+        # the targets of the block's calls, without the rows between them
+        keep = np.concatenate([np.arange(call_start - start, call_end - start) for _, call_start, call_end in block])
+        top_ids, top_logprobs, extra_logprobs = top_ids[keep], top_logprobs[keep], extra_logprobs[keep]
 
     # each row holds the whole distribution: its Top-512, the special IDs outside them, the tail
     special_index = top_ids - SPECIAL_IDS.start
     special = (special_index >= 0) & (special_index < len(SPECIAL_IDS))
     row, column = np.nonzero(special)
-    outside_top = np.ones((len(labels), len(SPECIAL_IDS)), dtype=bool)
+    outside_top = np.ones((len(top_ids), len(SPECIAL_IDS)), dtype=bool)
     outside_top[row, special_index[row, column]] = False
     mass = (
         np.exp(top_logprobs.astype(np.float64)).sum(axis=1)
@@ -409,17 +486,15 @@ async def _score_call(
         "opd_teacher_call %s",
         json.dumps(
             {
-                "sample_index": attempt,
-                "call_index": call_index,
-                "family": family,
+                **fields,
                 "prefix_tokens": start,
-                "positions": len(tokens) - start,
+                "positions": len(rows[0]),
                 "response_bytes": len(body),
                 "t_send": t_send,
                 "t_headers": t_headers,
                 "t_done": t_done,
                 "t_parsed": time.time(),
-                "decoded_bytes": top_ids.nbytes + top_logprobs.nbytes + extra_logprobs.nbytes,
+                "decoded_bytes": decoded_bytes,
                 "request_id": meta["id"],
             }
         ),

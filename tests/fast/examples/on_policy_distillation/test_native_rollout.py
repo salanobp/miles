@@ -4,13 +4,15 @@ the done records of recorded attempts through the native accounting, and scores 
 ``opd_sparse_teacher.reward_func`` against a stand-in teacher, or replicas of it; the rollout's prefilters keep
 every attempt, trained or not, and the rollout side converts and splits the batch for two DP ranks. With
 ``--opd-teacher-incremental`` the teacher scores the calls while their attempts run, to the same batch, also on
-teachers that admit the attempts by their tokens. A rollout of which no attempt started ends the run at its conversion.
+teachers that admit the attempts by their tokens, and with the calls still missing after an attempt sent in blocks,
+also once the teacher rejects one. A rollout of which no attempt started ends the run at its conversion.
 Under ``--opd-cohort-overlap``, three rollouts through ``train_async.py`` and the rollout executor train the batches
 they train without, each on data at most one update old.
 """
 
 import asyncio
 import json
+import logging
 import os
 import shutil
 import threading
@@ -33,6 +35,7 @@ from tests.fast.fixtures.driver_fakes import FakeInferenceController, FakeObject
 from tests.fast.fixtures.rollout_fixtures import _build_args, _with_miles_router, _write_jsonl
 from tests.fast.rollout.inference_rollout.integration.utils import MODULAR_ROLLOUT_BASE_ARGV, load_and_call_train
 
+from examples.on_policy_distillation import native_attempt
 from examples.on_policy_distillation.native_attempt import recorded_calls
 from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
 from miles.backends.training_utils.loss.hub.sparse_reverse_kl import TOP_K
@@ -73,13 +76,13 @@ HOLDS = {0: (1, 1), 1: (1, 1), 2: (3, 2), 3: (3, 3), 6: (3, 4)}
 EVENTS: list[str] = []
 
 
-def _attempts(path: Path) -> dict[int, Path]:
+def _attempts(path: Path, calls: list = CALLS) -> dict[int, Path]:
     paths = {index: path / str(index) for index in range(ATTEMPTS) if index != NEVER_STARTED}
     for attempt in paths.values():
         attempt.mkdir()
     _record(paths[0], 0, SYSTEM, [11, 12, 13])
     _finish(paths[0], "infrastructure_error", output_tokens=3)
-    for index, calls in [(TRAINED, CALLS), (REJECTED, CALLS[:3]), (RETRIED, CALLS[:3])]:
+    for index, calls in [(TRAINED, calls), (REJECTED, calls[:3]), (RETRIED, calls[:3])]:
         for call_index, prompt, output in calls:
             _record(paths[index], call_index, prompt, output)
         _finish(paths[index], "completed", output_tokens=sum(len(output) for *_, output in calls))
@@ -138,15 +141,21 @@ def _attempt(native: Path, staged: Path, claimed: dict, holds: dict, answered: t
     (native / "running" / "job-1" / name).unlink()
 
 
+def _too_long(salt: str, tokens: list[int], start: int) -> bool:
+    """The chain of attempt ``REJECTED`` that starts at ``TOOL_2``, and its copies'."""
+    return int(salt) % ATTEMPTS == REJECTED and tokens[: len(TOOL_2)] == TOOL_2
+
+
 def _teacher(
     answered: list,
     seen: threading.Event,
     other: threading.Event | None = None,
     held: tuple[set[str], threading.Event] | None = None,
+    rejects=_too_long,
 ) -> FastAPI:
     """The patched SGLang's prefill: each scored position's first Top-512 ID is the token it predicts, so a row tells
-    its target. It rejects the chain of attempt ``REJECTED`` that starts at ``TOOL_2`` as too long and answers the
-    first request of attempt ``RETRIED`` with a 503, as it does for their copies. As one of two replicas, a request
+    its target. It rejects the requests ``rejects`` names by cache salt, IDs and logprob start as too long and answers
+    the first request of attempt ``RETRIED`` with a 503, as it does for their copies. As one of two replicas, a request
     waits until the ``other`` has one too: at one attempt per teacher at a time, both then score at once. A request of
     an attempt ``held`` names waits for its event."""
     g = torch.Generator().manual_seed(0)
@@ -163,7 +172,7 @@ def _teacher(
             await asyncio.to_thread(held[1].wait, 600)
         seen.set()
         together = other is None or await asyncio.to_thread(other.wait, 60)
-        rejected = int(salt) % ATTEMPTS == REJECTED and tokens[: len(TOOL_2)] == TOOL_2
+        rejected = rejects(salt, tokens, request["logprob_start_len"])
         retried = int(salt) % ATTEMPTS == RETRIED and all(entry[0] != salt for entry in answered)
         status = 400 if rejected else 503 if retried else 200
         answered.append((salt, len(tokens), status, together, body))
@@ -188,12 +197,15 @@ def _rollout(
     held: tuple[set[str], threading.Event] | None = None,
     argv: tuple[str, ...] = (),
     call=load_and_call_train,
+    calls: list = CALLS,
+    rejects=_too_long,
 ):
     """One rollout of the attempts staged under ``path``: the sample indices it drew, its output and arguments, each
     teacher's requests, and, ``incremental``, whether the teacher's answers released each hold within 60 s. With
     ``budgets``, a teacher for each, which admit the attempts by their tokens. Without ``start``, no attempt starts.
     ``call`` runs on the production flags and ``argv`` instead of the one rollout, with ``holds`` instead of
-    ``HOLDS``, the teachers holding the requests of the attempts ``held`` names."""
+    ``HOLDS``, the teachers holding the requests of the attempts ``held`` names; the attempts answer ``calls`` instead
+    of ``CALLS`` and the teachers reject the requests ``rejects`` names."""
     native, staged = path / "native", path / "staged"
     for directory in ("tickets", "done", "stop", "pools", "running/job-1"):
         (native / directory).mkdir(parents=True)
@@ -201,7 +213,7 @@ def _rollout(
     staged.mkdir()
     EVENTS.clear()
     if start:
-        _attempts(staged)
+        _attempts(staged, calls)
     data_path = str(path / "data.jsonl")
     tasks = ["task-a", "task-a", "task-b", "task-c", "task-d", "task-e", "task-f"]
     # the harness reads a label key, which the production prompt data lacks
@@ -212,7 +224,7 @@ def _rollout(
     answered, seen = ([], [], []), (threading.Event(), threading.Event(), threading.Event())
     teachers = [
         UvicornThreadServer(
-            _teacher(answered[i], seen[i], seen[1 - i] if replica and not budgets else None, held),
+            _teacher(answered[i], seen[i], seen[1 - i] if replica and not budgets else None, held, rejects),
             host="127.0.0.1",
             port=find_available_port(24000 + 1000 * i),
         )
@@ -452,6 +464,139 @@ def test_scoring_the_calls_while_their_attempts_run_trains_the_same_batch_on_the
         assert late_shard.keys() == shard.keys()
         for key in shard:
             assert _same(late_shard[key], shard[key]), key
+
+
+# one chain of three calls, a tool's answer between each two, and the nudge's chain
+BLOCK_CALLS = [
+    (0, SYSTEM, [21, 22, 23]),
+    (1, SYSTEM + [21, 22, 23] + TOOL_1, [24, 25]),
+    (2, SYSTEM + [21, 22, 23] + TOOL_1 + [24, 25] + TOOL_2, [26]),
+    (3, NUDGE, [27, 28, 29]),
+]
+
+
+def _block_rejects(salt: str, tokens: list[int], start: int) -> bool:
+    """Of attempt ``TRAINED`` the requests up to ``TOOL_2``'s answer, its block and its call 2, of attempt ``REJECTED``
+    those that score ``TOOL_2``, its block."""
+    if int(salt) % ATTEMPTS == TRAINED:
+        return TOOL_2[0] in tokens
+    return int(salt) % ATTEMPTS == REJECTED and TOOL_2[0] in tokens[start + 1 :]
+
+
+def test_the_calls_missing_after_an_attempt_train_the_same_batch_sent_as_blocks_and_one_by_one_once_rejected(
+    tmp_path, monkeypatch
+):
+    """Attempts 1, 3 and 6 answer one chain of calls 0 to 2, attempt 1 also call 3 in a chain of its own; the scoring
+    while they run answers call 0 and sees no later call before their end. In blocks of up to 1024 rows each sends its
+    calls 1 and 2 as one request: 6 trains on it, the teacher rejects those of 1 and 3, whose calls then go one by one,
+    3's answered, 1's call 2 rejected, which fails both its chains, as it does with each call sent alone."""
+    monkeypatch.setattr("examples.on_policy_distillation.native_attempt.EARLY_CALL", 0)
+    answered_calls = native_attempt._answered_calls
+
+    async def first_call(native, name, early):
+        # the attempt ends before the scoring sees its next call, as for calls answered shortly before an end
+        async for found in answered_calls(native, name, early):
+            yield found
+            await asyncio.Event().wait()
+
+    monkeypatch.setattr(native_attempt, "_answered_calls", first_call)
+    # an attempt's records after call 0 and its end follow call 0's answer, after the 503 for attempt 6
+    holds = {0: (1, 1), 1: (1, 1), 2: (1, 1), 3: (1, 1), RETRIED: (1, 2)}
+    # the scorer's lines, on its own logger: the rollout configures the root logger anew
+    records = []
+    handler = logging.Handler()
+    handler.emit = records.append
+    monkeypatch.setattr(opd_sparse_teacher.logger, "handlers", [handler])
+    runs = []
+    for rows in (0, 1024):
+        records.clear()
+        run = _rollout(
+            tmp_path / str(rows),
+            replica=False,
+            incremental=True,
+            budgets=[10**6],
+            holds=holds,
+            argv=("--opd-teacher-catchup-block-rows", str(rows)),
+            calls=BLOCK_CALLS,
+            rejects=_block_rejects,
+        )
+        kinds = ("opd_teacher_call", "opd_teacher_rejection", "opd_teacher_failed_try")
+        messages = [record.getMessage().split(" ", 1) for record in records]
+        runs.append((*run, [(kind, json.loads(line)) for kind, line in messages if kind in kinds]))
+    single, block = runs
+    assert compute_custom_function_config(block[2], block[2].custom_rm_path).opd_teacher_catchup_block_rows == 1024
+    for _, _, _, _, released, _ in runs:
+        assert released == {index: True for index in holds}
+    assert opd_sparse_teacher.early_rows == {}
+
+    # the same chains with the same teacher rows, Top-64 IDs and logprobs, specials and tail, and the same batch on
+    # each DP rank: 3 and 6 train all their targets, 1 none
+    for single_chains, chains in zip(_chains(single[1]), _chains(block[1]), strict=True):
+        assert len(single_chains) == len(chains)
+        for single_chain, chain in zip(single_chains, chains):
+            fields = ("index", "tokens", "loss_mask", "metadata", "status", "reward", "remove_sample", "lineage")
+            assert [getattr(single_chain, name) for name in fields] == [getattr(chain, name) for name in fields]
+            for name in ("teacher_top_ids", "teacher_top_log_probs", "teacher_extra_log_probs"):
+                assert np.array_equal(getattr(single_chain, name), getattr(chain, name))
+    samples = _chains(block[1])
+    assert [chain.loss_mask for chain in samples[TRAINED]] == [[0], [0]]
+    for index in (REJECTED, RETRIED):
+        [chain] = samples[index]
+        assert chain.metadata["opd_calls"] == [[0, 40, 43], [1, 73, 75], [2, 95, 96]] and not chain.remove_sample
+        assert chain.teacher_top_ids[:, 0].tolist() == [21, 22, 23, 24, 25, 26]
+    single_shards, shards = _split(monkeypatch, single[2], single[1])[1], _split(monkeypatch, block[2], block[1])[1]
+    for single_shard, shard in zip(single_shards, shards, strict=True):
+        assert single_shard.keys() == shard.keys()
+        for key in shard:
+            assert _same(single_shard[key], shard[key]), key
+
+    # the block of calls 1 and 2: the chain up to call 2's target, scored from the row before call 1's first, sent by
+    # 6 instead of its two calls and by 1 and 3 before them; every other request the same, byte for byte
+    def sent(answered):
+        return Counter(
+            (salt, length, orjson.loads(body)["logprob_start_len"], status)
+            for salt, length, status, _, body in answered[0]
+        )
+
+    assert sent(block[3]) - sent(single[3]) == Counter([("1", 96, 72, 400), ("3", 96, 72, 400), ("6", 96, 72, 200)])
+    assert sent(single[3]) - sent(block[3]) == Counter([("6", 75, 72, 200), ("6", 96, 94, 200)])
+    bodies = [Counter(entry[4] for entry in run[3][0]) for run in runs]
+    assert (bodies[0] & bodies[1]).total() == len(single[3][0]) - 2
+    for salt, length, _, _, body in block[3][0]:
+        request = orjson.loads(body)
+        if (length, request["logprob_start_len"]) == (96, 72):
+            assert request["input_ids"] == BLOCK_CALLS[2][1] + BLOCK_CALLS[2][2] and request["cache_salt"] == salt
+
+    # one line for each request; a block's names its calls, their spans and its rows, its decoded bytes all of them
+    for _, _, _, answered, _, lines in runs:
+        assert Counter(str(line["sample_index"]) for _, line in lines) == Counter(entry[0] for entry in answered[0])
+    assert not any("block_calls" in line for _, line in single[5])
+    blocks = sorted((line["sample_index"], kind, line) for kind, line in block[5] if "block_calls" in line)
+    assert [entry[:2] for entry in blocks] == [
+        (TRAINED, "opd_teacher_rejection"),
+        (REJECTED, "opd_teacher_rejection"),
+        (RETRIED, "opd_teacher_call"),
+    ]
+    spans = [[1, 73, 75], [2, 95, 96]]
+    assert all(
+        (line["call_index"], line["block_calls"], line["dense_positions"]) == (1, spans, 23)
+        for *_, line in blocks
+    )
+    answer = blocks[2][2]
+    assert (answer["prefix_tokens"], answer["positions"]) == (73, 3)
+    assert answer["decoded_bytes"] == 23 * 4 * (2 * 512 + len(opd_sparse_teacher.TAIL_SLOT))
+    # a rejection names the client's request ID; only the one without block_calls fails its attempt
+    rejections = [line for kind, line in block[5] if kind == "opd_teacher_rejection"]
+    assert sorted((line["sample_index"], line["call_index"], "block_calls" in line) for line in rejections) == [
+        (TRAINED, 1, True),
+        (TRAINED, 2, False),
+        (REJECTED, 1, True),
+    ]
+    assert len({line["client_request_id"] for line in rejections}) == 3
+    # the 503 of attempt 6's first request
+    [failed] = [line for kind, line in block[5] if kind == "opd_teacher_failed_try"]
+    assert (failed["sample_index"], failed["call_index"], failed["try"], failed["status"]) == (RETRIED, 0, 0, 503)
+    assert failed["response_bytes"] > 0 and failed["t_send"] <= failed["t_headers"] <= failed["t_done"]
 
 
 class _Trainer(FakeTrainingModel):
