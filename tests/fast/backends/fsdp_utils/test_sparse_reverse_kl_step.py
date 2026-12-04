@@ -836,11 +836,12 @@ def test_with_token_budgets_an_attempt_waits_for_the_teacher_holding_fewest_toke
 def test_under_cohort_overlap_freed_teacher_tokens_go_to_the_older_rollouts_waiting_attempt_first():
     """One teacher of 8 prefix tokens, two of rollout 1's attempts holding 4 each: freed tokens go to the waiting
     attempt of rollout 0 that fits them before one of rollout 1 that came earlier, and to that one before rollout 0's
-    attempt of 8, which fits only once the teacher is idle. Every request asks for its rollout's priority."""
+    attempt of 8, which fits only once the teacher is idle. Every request asks for its rollout's priority. One of
+    rollout 1 that waits for as many tokens as an earlier one and is halted leaves that one its place."""
     g = torch.Generator().manual_seed(4)
     _, teacher_by_position = _attempt()
     # by source index, its rollout and its one chain's IDs, the last one trained
-    attempts = {0: (1, 4), 1: (1, 4), 2: (1, 4), 3: (0, 8), 4: (0, 4)}
+    attempts = {0: (1, 4), 1: (1, 4), 2: (1, 4), 3: (0, 8), 4: (0, 4), 5: (1, 4)}
     sources = {}
     for index, (_, length) in attempts.items():
         tokens = torch.randint(1, VOCAB, (length,), generator=g).tolist()
@@ -892,12 +893,14 @@ def test_under_cohort_overlap_freed_teacher_tokens_go_to_the_older_rollouts_wait
                     await asyncio.wait_for(arrived[str(index)].wait(), 30)
                 else:
                     await asyncio.sleep(0.5)
+            tasks[5].cancel()
+            await asyncio.wait([tasks[5]])
             for index, admitted in [(0, "4"), (1, "2"), (4, None), (2, "3")]:
                 release[str(index)].set()
                 if admitted is not None:
                     await asyncio.wait_for(arrived[admitted].wait(), 30)
             release["3"].set()
-            return await asyncio.wait_for(asyncio.gather(*tasks), 60)
+            return await asyncio.wait_for(asyncio.gather(*tasks[:5]), 60)
         finally:
             for event in release.values():
                 event.set()
@@ -905,7 +908,7 @@ def test_under_cohort_overlap_freed_teacher_tokens_go_to_the_older_rollouts_wait
 
     assert asyncio.run(run()) == [[0.0]] * 5
     assert requests == [("0", -1), ("1", -1), ("4", 0), ("2", -1), ("3", 0)]
-    for chains in sources.values():
+    for chains in list(sources.values())[:5]:
         assert all(chain.teacher_top_ids.shape[0] == sum(chain.loss_mask) == 1 for chain in chains)
 
 

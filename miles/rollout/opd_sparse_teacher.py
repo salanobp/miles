@@ -143,7 +143,8 @@ async def _teacher(args: Namespace, sample: Sample, url: str, tokens: int, bound
     except BaseException:
         # halted while it waits or once granted: its place or its tokens go to the others, once
         if request.url is None:
-            waiting.remove(request)
+            # by identity: the waiting requests of one rollout for the same tokens compare equal
+            waiting[:] = [waiter for waiter in waiting if waiter is not request]
         else:
             active[request.url] -= tokens
         _admit(waiting, active, budgets)
