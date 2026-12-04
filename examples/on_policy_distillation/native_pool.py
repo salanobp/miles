@@ -410,7 +410,7 @@ def main():
                     del active[name]
             if stopping and not active:
                 break
-            if not stopping and not (preemptible and free_slot_beyond_preemption(native / "pools")):
+            if not stopping:
                 # preparations first, then attempts in miles' order
                 names = sorted(
                     (path.stem for path in (native / "tickets").glob("[!.]*.json")),
@@ -418,6 +418,9 @@ def main():
                 )
                 for name in names:
                     if len(active) + quarantined >= slots:
+                        break
+                    # before each claim, as another pool's slot may free up meanwhile
+                    if preemptible and free_slot_beyond_preemption(native / "pools"):
                         break
                     beat(stopping)
                     path = native / "tickets" / f"{name}.json"
