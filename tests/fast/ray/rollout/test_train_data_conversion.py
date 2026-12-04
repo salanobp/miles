@@ -1241,6 +1241,30 @@ class TestSplitTrainDataByDpScheduled:
         assert shards[0]["dynamic_global_batch_size"] == 8
         assert shards[0]["num_rollouts"] == [8, 8]
 
+    def test_sparse_opd_orders_a_ranks_micro_batches_after_its_first_by_input_class_then_targets(self):
+        """Two steps of 8 rows, no two of which share a micro-batch: in each step a rank keeps its first micro-batch
+        and runs the others in descending order of their input tokens' 4096-class, then of their teacher rows, equals
+        in packed order. The rows of every rank and micro-batch stay."""
+        args = make_args(balance_data=False, micro_batch_size=1, use_dynamic_batch_size=True, max_tokens_per_gpu=12288)
+        lengths = [12000, 11000, 10000, 9000, 8500, 8200, 7000, 6500] * 2
+        targets = [5, 2, 1, 2, 9, 7, 50, 0] + [0, 0, 3, 0, 3, 4, 1, 9]
+        data = _make_split_data(16, lengths=lengths)
+        data["teacher_top_ids"] = [[0] * (64 * count) for count in targets]
+        data["dynamic_global_batch_size"] = 8
+
+        shards = split_train_data_by_dp_scheduled_raw(args, data, train_parallel_config=FULL_SCHEDULE_CONFIG)
+
+        assert [list(shard["partition"]) for shard in shards] == [
+            [0, 2, 4, 6, 8, 10, 12, 14],
+            [1, 3, 5, 7, 9, 11, 13, 15],
+        ]
+        assert [shard["num_microbatches"] for shard in shards] == [[4, 4], [4, 4]]
+        rows = [[[shard["partition"][i] for i in mbs] for mbs in shard["micro_batch_indices"]] for shard in shards]
+        assert rows == [
+            [[0], [4], [2], [6], [8], [10], [12], [14]],
+            [[1], [5], [3], [7], [9], [13], [11], [15]],
+        ]
+
 
 def test_delayed_dp_split_preserves_the_tinker_loss_vectors():
     """The tinker losses zip loss_weights / advantages / rollout_log_probs per

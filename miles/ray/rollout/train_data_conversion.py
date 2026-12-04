@@ -503,6 +503,22 @@ def split_train_data_by_dp_scheduled_raw(
         global_batch_size=global_batch_size,
         rollout_indices=data["rollout_ids"],
     )
+    if "teacher_top_ids" in data:
+        # sparse OPD: in each step, a rank's micro-batches after its first go in descending order of their input
+        # tokens' 4096-class, then of their teacher rows, so that the ranks run long and target-rich ones together
+        for rank, partition in enumerate(partitions):
+            sizes = [
+                (
+                    (sum(total_lengths[partition[i]] for i in micro_batch) + 4095) // 4096,
+                    sum(len(data["teacher_top_ids"][partition[i]]) for i in micro_batch),
+                )
+                for micro_batch in micro_batch_indices[rank]
+            ]
+            start = 0
+            for count in num_microbatches:
+                order = sorted(range(start + 1, start + count), key=sizes.__getitem__, reverse=True)
+                micro_batch_indices[rank][start + 1 : start + count] = [micro_batch_indices[rank][k] for k in order]
+                start += count
 
     _log_dp_schedule_trim(args=args, data=data, partitions=partitions)
 
