@@ -225,7 +225,8 @@ def free_slot_beyond_preemption(pools: Path) -> bool:
             fresh = time.time() - path.stat().st_mtime <= STALE_SECONDS
         except FileNotFoundError:
             continue
-        if fresh and not pool["preemptible"] and not pool["stopping"]:
+        # a pool started before pool files named ``preemptible`` takes tickets without waiting for any other
+        if fresh and not pool.get("preemptible", False) and not pool["stopping"]:
             if pool["active"] + pool["quarantined"] < pool["slots"]:
                 return True
     return False

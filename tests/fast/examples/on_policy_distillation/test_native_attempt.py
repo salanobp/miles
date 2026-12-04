@@ -498,11 +498,13 @@ def test_a_pool_of_104_cpus_and_400_gib_runs_48_workers_of_one_core_and_8_gib(mo
         ({"preemptible": False, "active": 0, "quarantined": 0, "stopping": True}, False),
         ({"preemptible": False, "active": 0, "quarantined": 0, "age": 61}, False),
         ({"preemptible": True, "active": 0, "quarantined": 0}, False),
+        ({"active": 1, "quarantined": 0}, True),
     ],
-    ids=["free_slot", "full", "stopping", "stale", "preemptible"],
+    ids=["free_slot", "full", "stopping", "stale", "preemptible", "pool_file_without_preemptible"],
 )
 def test_a_preemptible_pool_takes_tickets_only_while_every_other_pool_is_full(tmp_path, other, waits):
-    """On 4 Dec 00:45, 126 attempts ran on preemptible pools while 370 slots elsewhere were free."""
+    """On 4 Dec 00:45, 126 attempts ran on preemptible pools while 370 slots elsewhere were free. On 4 Dec 09:00,
+    11 preemptible pools died on the file of a running pool started before pool files named ``preemptible``."""
     own = {"job": "2", "slots": 2, "active": 0, "quarantined": 0, "stopping": False, "preemptible": True}
     (tmp_path / "2.json").write_text(json.dumps(own))
     pool = {"job": "1", "slots": 2, "stopping": False, **other}
