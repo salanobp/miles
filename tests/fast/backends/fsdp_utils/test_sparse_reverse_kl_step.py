@@ -559,16 +559,23 @@ def _score(
     teacher_by_position: dict[int, torch.Tensor],
     statuses: dict[int, list[int]] | None = None,
     nan_end: int | None = None,
+    requests: list | None = None,
+    cancel_end: int | None = None,
 ):
-    """``reward_func`` on one attempt's chains against a local stand-in teacher; the requests it received. A request of
-    ``end`` input tokens is answered with the next status left in ``statuses[end]``, and ``nan_end``'s answer carries a
-    NaN Top-512 logprob."""
-    requests, statuses = [], statuses or {}
+    """``reward_func`` on one attempt's chains against a local stand-in teacher; the requests it received, collected in
+    ``requests`` where given. A request of ``end`` input tokens is answered with the next status left in
+    ``statuses[end]``, ``nan_end``'s answer carries a NaN Top-512 logprob, and ``cancel_end``'s request halts the
+    scoring while it waits for its answer."""
+    requests, statuses, scoring, release = [] if requests is None else requests, statuses or {}, [], asyncio.Event()
 
     async def generate(http_request):
         request = orjson.loads(await http_request.read())
         requests.append(request)
         end = len(request["input_ids"])
+        if end == cancel_end:
+            scoring[0].cancel()
+            await release.wait()
+            return web.Response()
         if statuses.get(end):
             return web.json_response({"error": {"message": "stand-in"}}, status=statuses[end].pop(0))
         answer = _wire_response(request, teacher_by_position, f"req-{len(requests)}")
@@ -597,9 +604,11 @@ def _score(
             opd_teacher_concurrency=8,
             sglang_router_request_timeout_secs=60,
         )
+        scoring.append(asyncio.create_task(opd_sparse_teacher.reward_func(args, chains)))
         try:
-            return await opd_sparse_teacher.reward_func(args, chains)
+            return await scoring[0]
         finally:
+            release.set()
             await runner.cleanup()
 
     return asyncio.run(run()), requests
@@ -709,6 +718,9 @@ def test_a_teacher_4xx_fails_the_whole_attempt_and_a_5xx_is_retried(caplog):
         "tokens": 9,
     }
     assert line["response_bytes"] > 0 and line["t_send"] <= line["t_done"]
+    # each request the teacher received has its one line
+    kinds = Counter(r.getMessage().split(" ")[0] for r in caplog.records if r.getMessage().startswith("opd_teacher_"))
+    assert kinds == {"opd_teacher_call": 2, "opd_teacher_failed_try": 1, "opd_teacher_rejection": 1}
 
 
 def test_a_5xx_left_after_every_try_fails_the_rollout(monkeypatch):
@@ -720,11 +732,37 @@ def test_a_5xx_left_after_every_try_fails_the_rollout(monkeypatch):
     assert isinstance(error.value.__cause__, aiohttp.ClientResponseError) and error.value.__cause__.status == 503
 
 
-def test_a_teacher_row_with_a_nan_never_reaches_the_trainer():
+def test_a_teacher_row_with_a_nan_never_reaches_the_trainer(caplog):
     chains, teacher_by_position = _attempt()
-    # the broken answer ends the run instead of costing its attempt a replacement
-    with pytest.raises(NonRetryableError, match="probability mass"):
-        _score(chains, teacher_by_position, nan_end=8)
+    requests = []
+    # the broken answer to the second try ends the run instead of costing its attempt a replacement, unsent again
+    with caplog.at_level(logging.INFO, logger=opd_sparse_teacher.__name__):
+        with pytest.raises(NonRetryableError, match="probability mass"):
+            _score(chains, teacher_by_position, statuses={8: [503]}, nan_end=8, requests=requests)
+
+    lines = [r.getMessage().split(" ", 1) for r in caplog.records if r.getMessage().startswith("opd_teacher_")]
+    assert len(requests) == len(lines) == 2 and {kind for kind, _ in lines} == {"opd_teacher_failed_try"}
+    lines = [json.loads(line) for _, line in lines]
+    assert [(line["try"], line["status"], line["request_id"]) for line in lines] == [(0, 503, None), (1, 200, "req-2")]
+    assert lines[1]["error"].startswith("ValueError") and lines[1]["response_bytes"] > lines[0]["response_bytes"]
+    assert lines[1]["t_send"] <= lines[1]["t_headers"] <= lines[1]["t_done"]
+    assert lines[0]["client_request_id"] != lines[1]["client_request_id"]
+
+
+def test_a_request_halted_after_it_was_sent_logs_one_failed_try(caplog):
+    chains, teacher_by_position = _attempt()
+    requests = []
+    # the scoring halts while the teacher works on the first chain's second call
+    with caplog.at_level(logging.INFO, logger=opd_sparse_teacher.__name__):
+        with pytest.raises(asyncio.CancelledError):
+            _score(chains, teacher_by_position, requests=requests, cancel_end=14)
+
+    lines = [r.getMessage().split(" ", 1) for r in caplog.records if r.getMessage().startswith("opd_teacher_")]
+    assert [len(r["input_ids"]) for r in requests] == [8, 14]
+    assert [kind for kind, _ in lines] == ["opd_teacher_call", "opd_teacher_failed_try"]
+    line = json.loads(lines[1][1])
+    assert (line["call_index"], line["try"], line["error"]) == (1, 0, "CancelledError: ")
+    assert [line[key] for key in ("status", "t_headers", "response_bytes", "request_id")] == [None] * 4
 
 
 def test_with_token_budgets_an_attempt_waits_for_the_teacher_holding_fewest_tokens_and_keeps_it_for_all_requests():

@@ -361,33 +361,64 @@ def log_records(patterns, marker):
 
 def native_calls(calls):
     """One entry per native call: the HTTP chunks of a long call suffix share (sample_index, call_index) and the
-    original prompt length, and the call is done with its last chunk. A line without call_index is a call of its own.
+    original prompt length, and the call is done with its last chunk. A line without call_index is a call of its own,
+    and a block's line holds each (call_index, start, end) of its 'block_calls' with prefix start and end - start
+    targets.
     """
     out = {}
-    for i, c in enumerate(calls):
-        key = (c.get("sample_index"), c["call_index"]) if c.get("call_index") is not None else i
-        call = out.setdefault(key, dict(c))
-        call["t_done"] = max(call["t_done"], c["t_done"])
+    for i, line in enumerate(calls):
+        block = [
+            line | {"call_index": n, "prefix_tokens": a, "positions": b - a}
+            for n, a, b in line.get("block_calls") or []
+        ]
+        for c in block or [line]:
+            key = (c.get("sample_index"), c["call_index"]) if c.get("call_index") is not None else i
+            call = out.setdefault(key, dict(c))
+            call["t_done"] = max(call["t_done"], c["t_done"])
     return list(out.values())
 
 
-def teacher_kpis(calls, by_id, checked, lo, hi, ka):
+def teacher_kpis(calls, rejections, failed, by_id, checked, lo, hi, ka):
     """Client view of the teacher calls joined with the teacher's request record (same host clock, meta_info.id).
-    A call appears once parsed, so calls still open at the end of the data are missing on the right edge."""
-    if not calls:
-        return {"status": "NOT_INSTRUMENTED"}
-    overlapping = [(c["t_send"], c["t_parsed"]) for c in calls if c["t_send"] < hi and c["t_parsed"] > lo]
+    A call appears once parsed, so calls still open at the end of the data are missing on the right edge.
+    Each physical request ending in the window counts once as a success ('opd_teacher_call'), a 4xx
+    ('opd_teacher_rejection') or a failed try ('opd_teacher_failed_try': a 5xx, timeout, lost connection,
+    cancellation or an answer that breaks the rows' contract), a block's line naming its calls in 'block_calls'."""
     done = [c for c in calls if lo <= c["t_done"] < hi]
+    rejected = [r for r in rejections if lo <= r["t_done"] < hi]
+    tries = [f for f in failed if lo <= f["t_done"] < hi]
+    sizes = [r.get("response_bytes") for r in [*done, *rejected, *tries]]
+    physical = {
+        "requests": len(sizes),
+        "successes": len(done),
+        "successes_of_blocks": sum(bool(c.get("block_calls")) for c in done),
+        "rejections": len(rejected),
+        # a block's 4xx drops nothing: its calls go again one by one
+        "rejections_of_blocks": sum(bool(r.get("block_calls")) for r in rejected),
+        "failed_tries_by_status": {
+            s: sum(str(f["status"]) == s for f in tries) for s in sorted({str(f["status"]) for f in tries})
+        },
+        "call_deliveries": sum(len(c.get("block_calls") or [None]) for c in done),
+        "target_positions": sum(c["positions"] for c in done),
+        "dense_positions": sum(c.get("dense_positions", c["positions"]) for c in done),
+        "response_bytes_known": sum(b for b in sizes if b is not None),
+        "requests_with_unknown_response_bytes": sizes.count(None),
+    }
+    physical["masked_positions"] = physical["dense_positions"] - physical["target_positions"]
+    if not calls:
+        return {"status": "NOT_INSTRUMENTED", "physical_requests": physical}
+    overlapping = [(c["t_send"], c["t_parsed"]) for c in calls if c["t_send"] < hi and c["t_parsed"] > lo]
     if not overlapping:
-        return {"status": "NO_CALL_IN_WINDOW"}
+        return {"status": "NO_CALL_IN_WINDOW", "physical_requests": physical}
     joined = [(c, by_id[c.get("request_id")]) for c in done if c.get("request_id") in by_id]
     joined = [(c, r) for c, r in joined if r["server_total"] is not None]
     # In an attempt whose own opd_attempt_pack line shows no prefix mismatch each request re-sends the previous one's
     # whole input, so the part the cache lacked was recomputed; without any pack line that length is only an upper
     # bound. Pairs come from the client's call list: a pair without both server records or without cached_tokens is
     # uncovered, never a miss. Only neighbor calls (i, i + 1) are compared (AP-4 review R1) and the scorer sends one
-    # request per call in order, so a pair is one only with both call indices and the second the next one (Planner
-    # 00:47); any other pair is none, like one of a mismatched attempt.
+    # request per call or block in order, so a pair is one only with both call indices and the second request's first
+    # call next to the first one's last (Planner 00:47, Orchestrator 04:03); any other pair is none, like one of a
+    # mismatched attempt.
     attempts, reusable, hit, pairs, covered, unchecked = {}, 0, 0, 0, 0, 0
     for c in calls:
         if c.get("sample_index") is not None:
@@ -400,10 +431,8 @@ def teacher_kpis(calls, by_id, checked, lo, hi, ka):
         for prev, call in zip(chain, chain[1:], strict=False):
             if not lo <= call["t_done"] < hi:
                 continue
-            if (
-                None in (prev.get("call_index"), call.get("call_index"))
-                or call["call_index"] != prev["call_index"] + 1
-            ):
+            last = (prev.get("block_calls") or [[prev.get("call_index")]])[-1][0]
+            if None in (last, call.get("call_index")) or call["call_index"] != last + 1:
                 continue
             pairs += 1
             before, now = by_id.get(prev.get("request_id")), by_id.get(call.get("request_id"))
@@ -421,6 +450,7 @@ def teacher_kpis(calls, by_id, checked, lo, hi, ka):
     decoded = None if any(c.get("decoded_bytes") is None for c in done) else sum(c["decoded_bytes"] for c in done)
     return {
         "status": "INSTRUMENTED",
+        "physical_requests": physical,
         "calls_done_in_window": len(done),
         "megabytes_per_wall_second": sum(c["response_bytes"] for c in done) / 1e6 / (hi - lo),
         "positions_per_wall_second": sum(c["positions"] for c in done) / (hi - lo),
@@ -798,7 +828,7 @@ def pack_kpis(packs, calls, dropped, lo, hi):
     included) the (sample_index, call_index) pairs with an 'opd_teacher_call' line anywhere in the log; a line without
     call_index pairs with no call and marks its attempt as unpaired."""
     scored, unpaired = {}, set()
-    for c in calls:
+    for c in native_calls(calls):
         if c.get("call_index") is None:
             unpaired.add(c["sample_index"])
         else:
@@ -933,14 +963,15 @@ def end_state_kpis(packs, dropped, attempts, processes, complete, lo, hi):
 
 def rejection_kpis(calls, rejections, settled, lo, hi):
     """Teacher 4xx per family ('opd_teacher_rejection', one line per rejected request): it drops its whole attempt,
-    whose earlier scored calls stay teacher load. The dropped set comes from all lines up to the end of the data, as
+    whose earlier scored calls stay teacher load, unless it rejected a block ('block_calls'), whose calls go again
+    one by one. The dropped set comes from all lines up to the end of the data, as
     a rejection may follow scored calls across a cycle edge. An attempt with a line in the window is settled once its
     last line lies within a closed rollout phase (before 'settled'); later ones may still be rejected and stay
     provisional, so dropped / settled attempts count the same attempts. Attempts and delivered positions come from
     every answered HTTP request at its own end; only the count of native calls groups the chunks of one call."""
     if not calls and not rejections:
         return "NICHT ERFASST (keine opd_teacher_call- oder opd_teacher_rejection-Zeile)"
-    dropped = {r["sample_index"] for r in rejections}
+    dropped = {r["sample_index"] for r in rejections if not r.get("block_calls")}
     natives = native_calls(calls)
     family, latest = {}, {}
     for line in [*calls, *rejections]:
@@ -985,7 +1016,7 @@ def horizon_kpis(processes, calls, rejections, packs, requests, done, complete, 
     primary count and the dating of rollouts by their last step unknown."""
     family = {c["sample_index"]: c["family"] for c in [*calls, *rejections] if c.get("family")}
     named = {**{p["sample_index"]: p["family"] for p in packs if p.get("family")}, **family}
-    dropped = {r["sample_index"] for r in rejections}
+    dropped = {r["sample_index"] for r in rejections if not r.get("block_calls")}
     out = {"S": segment}
 
     def segments(tokens):
@@ -1476,7 +1507,8 @@ def bottlenecks(result):
             ("Versuchs-Lebenszyklen", rollout.get("status") == "INSTRUMENTED"),
             ("Worker-timing.jsonl", workers.get("status") == "INSTRUMENTED"),
             ("trainierte Ziel-Tokens", isinstance(trained, dict)),
-            ("Lehrer-Anfragen", teacher.get("status") == "INSTRUMENTED"),
+            # physical requests without a success are captured as well
+            ("Lehrer-Anfragen", teacher.get("status") == "INSTRUMENTED" or teacher["physical_requests"]["requests"]),
             ("SGLang-Server", result["servers"]),
             ("Anfragepfad (Request-Metriken)", result["request_path"]),
         )
@@ -1509,6 +1541,7 @@ def main():
     calls = log_records(args.log, "opd_teacher_call")
     packs = log_records(args.log, "opd_attempt_pack")
     rejections = log_records(args.log, "opd_teacher_rejection")
+    failed = log_records(args.log, "opd_teacher_failed_try")
     requests = request_rows(args.kpi, ka)
     timings = timing_files(args.timing, ka)
     stamps = [t for p in processes for _, a, b in p["phases"] for t in (a, b) if t != float("inf")]
@@ -1516,7 +1549,7 @@ def main():
     # Sidecar, servers and workers keep reporting while a long teacher, sandbox or training call leaves miles silent.
     stamps += [row[0] for row in gpu_rows or []] + [row["unix"] for row in servers if "unix" in row]
     stamps += [t for c in calls for t in (c["t_send"], c["t_parsed"])]
-    stamps += [t for r in rejections for t in (r["t_send"], r["t_done"])] + [p["t"] for p in packs]
+    stamps += [t for r in [*rejections, *failed] for t in (r["t_send"], r["t_done"])] + [p["t"] for p in packs]
     stamps += [t for rows in requests.values() for r in rows for t in (r["arrive"], r["sent"]) if t]
     stamps += [e["t"] + offset for _, events, offset in timings for e in events if "t" in e]
     if not stamps and not args.window:
@@ -1580,7 +1613,7 @@ def main():
     optimizer_steps = None if lossy else [t for t in updates.values() if lo <= t < hi]
     by_id = {r["id"]: r for rows in requests.values() for r in rows if r["id"]}
     workers = worker_timing(timings, args.timing, lo, hi, last, ka)
-    teacher = teacher_kpis(calls, by_id, checked, lo, hi, ka)
+    teacher = teacher_kpis(calls, rejections, failed, by_id, checked, lo, hi, ka)
     client = {}
     if teacher.get("status") == "INSTRUMENTED":
         for row in servers:
@@ -1624,12 +1657,13 @@ def main():
     ]
     cycles = []
     for k, (a, b) in enumerate(rollouts):
-        stop = cycle_starts[k + 1] if k + 1 < len(cycle_starts) else last
+        # the open last cycle keeps the event at the last observation, as the default window does
+        stop = cycle_starts[k + 1] if k + 1 < len(cycle_starts) else math.nextafter(last, math.inf)
         following = cycle_starts[k + 1] if k + 1 < len(cycle_starts) else math.inf
         c0, c1 = max(lo, a), min(hi, stop)
         if c1 <= c0:
             continue
-        flow = teacher_kpis(calls, by_id, checked, c0, c1, ka) if calls else {}
+        flow = teacher_kpis(calls, rejections, failed, by_id, checked, c0, c1, ka)
         memory = [r for r in memory_rows if c0 <= r["unix"] < c1]
         objects = [v for t, v in object_bytes if c0 <= t < c1]
         cycles.append(
@@ -1643,6 +1677,7 @@ def main():
                 "teacher": {
                     key: flow.get(key)
                     for key in (
+                        "physical_requests",
                         "calls_done_in_window",
                         "megabytes_per_wall_second",
                         "positions_per_wall_second",
@@ -1680,7 +1715,7 @@ def main():
             }
         )
     window_memory = [r for r in memory_rows if lo <= r["unix"] < hi]
-    dropped = {r["sample_index"] for r in rejections}
+    dropped = {r["sample_index"] for r in rejections if not r.get("block_calls")}
     # teacher scoring of an attempt ends inside its rollout phase
     settled = max(
         (b for p in processes if p["role"] == "rollout_manager" for n, _, b in finished[p["file"]] if n == "rollout"),

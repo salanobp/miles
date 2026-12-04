@@ -381,7 +381,28 @@ async def _score_call(
         payload["priority"] = -cohort.rollout_id
     timeout = aiohttp.ClientTimeout(total=args.sglang_router_request_timeout_secs)
 
-    async def request(try_index: int) -> tuple[aiohttp.ClientResponse, bytes, float, float, float, str]:
+    def failed(error, try_index, status, body, t_send, t_headers, t_done, client_request_id, request_id=None):
+        # each failed try once, counted from 0; what never arrived, such as an answer's status or bytes, is null
+        logger.warning(
+            "opd_teacher_failed_try %s",
+            json.dumps(
+                {
+                    **fields,
+                    "try": try_index,
+                    "status": status,
+                    "error": f"{type(error).__name__}: {error}",
+                    "tokens": len(tokens),
+                    "response_bytes": None if body is None else len(body),
+                    "t_send": t_send,
+                    "t_headers": t_headers,
+                    "t_done": t_done,
+                    "client_request_id": client_request_id,
+                    "request_id": request_id,
+                }
+            ),
+        )
+
+    async def request(try_index: int) -> tuple[aiohttp.ClientResponse, bytes, float, float, float, str, int]:
         # without the teacher's request ID, as for an error, the client's own names the request
         t_send, t_headers, status, body, client_request_id = time.time(), None, None, None, uuid.uuid4().hex
         try:
@@ -396,30 +417,16 @@ async def _score_call(
                     # a 5xx is retried, a 4xx is the request's own
                     if response.status >= 500:
                         response.raise_for_status()
-                    return response, body, t_send, t_headers, time.time(), client_request_id
-        except Exception as error:
-            # each failed try once, counted from 0; what never arrived, such as an answer's status or bytes, is null
-            logger.warning(
-                "opd_teacher_failed_try %s",
-                json.dumps(
-                    {
-                        **fields,
-                        "try": try_index,
-                        "status": status,
-                        "error": f"{type(error).__name__}: {error}",
-                        "tokens": len(tokens),
-                        "response_bytes": None if body is None else len(body),
-                        "t_send": t_send,
-                        "t_headers": t_headers,
-                        "t_done": time.time(),
-                        "client_request_id": client_request_id,
-                    }
-                ),
-            )
+                    return response, body, t_send, t_headers, time.time(), client_request_id, try_index
+        except BaseException as error:
+            # a cancellation as well
+            failed(error, try_index, status, body, t_send, t_headers, time.time(), client_request_id)
             raise
 
     try:
-        response, body, t_send, t_headers, t_done, client_request_id = await retry(request, max_attempts=TEACHER_TRIES)
+        response, body, t_send, t_headers, t_done, client_request_id, try_index = await retry(
+            request, max_attempts=TEACHER_TRIES
+        )
     except Exception as error:
         # the teacher fails, not the attempt: the rollout loop ends the run only on a NonRetryableError
         message = f"attempt {attempt} call {call_index}: the teacher failed {TEACHER_TRIES} tries"
@@ -442,45 +449,56 @@ async def _score_call(
         )
         return None
 
-    meta = orjson.loads(body)["meta_info"]
-    first, *labels = meta["input_token_logprobs"]
-    if first[0] is not None or [label[1] for label in labels] != tokens[start:]:
-        raise ValueError(f"attempt {attempt} call {call_index}: the teacher's target IDs differ from the sample's")
-    shape = [len(tokens) - start, TEACHER_TOP_K]
-    if meta["input_top_logprobs_shape"] != shape or meta["input_top_logprobs_null_prefix"] != 1:
-        raise ValueError(f"attempt {attempt} call {call_index}: unexpected teacher Top-{TEACHER_TOP_K} alignment")
-    top_ids = np.frombuffer(base64.b64decode(meta["input_top_logprobs_idx_flat_b64"]), "<i4").reshape(shape)
-    top_logprobs = np.frombuffer(base64.b64decode(meta["input_top_logprobs_val_flat_b64"]), "<f4").reshape(shape)
-    extra = meta["input_token_ids_logprobs"][1:]
-    if len(extra) != len(labels) or any([entry[1] for entry in row] != TAIL_SLOT for row in extra):
-        raise ValueError(f"attempt {attempt} call {call_index}: teacher special and tail rows differ from the request")
-    extra_logprobs = np.asarray([[entry[0] for entry in row] for row in extra], dtype="<f4")
-    decoded_bytes = top_ids.nbytes + top_logprobs.nbytes + extra_logprobs.nbytes
-    if block is not None:
-        # the targets of the block's calls, without the rows between them
-        keep = np.concatenate([np.arange(call_start - start, call_end - start) for _, call_start, call_end in block])
-        top_ids, top_logprobs, extra_logprobs = top_ids[keep], top_logprobs[keep], extra_logprobs[keep]
+    server_request_id = None
+    try:
+        meta = orjson.loads(body)["meta_info"]
+        server_request_id = meta["id"]
+        first, *labels = meta["input_token_logprobs"]
+        if first[0] is not None or [label[1] for label in labels] != tokens[start:]:
+            message = f"attempt {attempt} call {call_index}: the teacher's target IDs differ from the sample's"
+            raise ValueError(message)
+        shape = [len(tokens) - start, TEACHER_TOP_K]
+        if meta["input_top_logprobs_shape"] != shape or meta["input_top_logprobs_null_prefix"] != 1:
+            raise ValueError(f"attempt {attempt} call {call_index}: unexpected teacher Top-{TEACHER_TOP_K} alignment")
+        top_ids = np.frombuffer(base64.b64decode(meta["input_top_logprobs_idx_flat_b64"]), "<i4").reshape(shape)
+        top_logprobs = np.frombuffer(base64.b64decode(meta["input_top_logprobs_val_flat_b64"]), "<f4").reshape(shape)
+        extra = meta["input_token_ids_logprobs"][1:]
+        if len(extra) != len(labels) or any([entry[1] for entry in row] != TAIL_SLOT for row in extra):
+            message = f"attempt {attempt} call {call_index}: teacher special and tail rows differ from the request"
+            raise ValueError(message)
+        extra_logprobs = np.asarray([[entry[0] for entry in row] for row in extra], dtype="<f4")
+        decoded_bytes = top_ids.nbytes + top_logprobs.nbytes + extra_logprobs.nbytes
+        if block is not None:
+            # the targets of the block's calls, without the rows between them
+            keep = np.concatenate([np.arange(begin - start, end - start) for _, begin, end in block])
+            top_ids, top_logprobs, extra_logprobs = top_ids[keep], top_logprobs[keep], extra_logprobs[keep]
 
-    # each row holds the whole distribution: its Top-512, the special IDs outside them, the tail
-    special_index = top_ids - SPECIAL_IDS.start
-    special = (special_index >= 0) & (special_index < len(SPECIAL_IDS))
-    row, column = np.nonzero(special)
-    outside_top = np.ones((len(top_ids), len(SPECIAL_IDS)), dtype=bool)
-    outside_top[row, special_index[row, column]] = False
-    mass = (
-        np.exp(top_logprobs.astype(np.float64)).sum(axis=1)
-        + (np.exp(extra_logprobs[:, :-1].astype(np.float64)) * outside_top).sum(axis=1)
-        + np.exp(extra_logprobs[:, -1].astype(np.float64))
-    )
-    # written so that a NaN anywhere in a row fails it as well
-    if not (error := float(np.abs(mass - 1).max())) <= 1e-5:
-        raise ValueError(f"attempt {attempt} call {call_index}: teacher rows miss probability mass ({error})")
-    # the Top-512's ranks past TOP_K that hold no special ID fold into the tail in float64; the kept rows are copies,
-    # so that no view holds on to the decoded Top-512 until the pack
-    rest = top_logprobs[:, TOP_K:].astype(np.float64)
-    rest[special[:, TOP_K:]] = -np.inf
-    extra_logprobs[:, -1] = np.logaddexp(extra_logprobs[:, -1], np.logaddexp.reduce(rest, axis=1))
-    rows = top_ids[:, :TOP_K].copy(), top_logprobs[:, :TOP_K].copy(), extra_logprobs
+        # each row holds the whole distribution: its Top-512, the special IDs outside them, the tail
+        special_index = top_ids - SPECIAL_IDS.start
+        special = (special_index >= 0) & (special_index < len(SPECIAL_IDS))
+        row, column = np.nonzero(special)
+        outside_top = np.ones((len(top_ids), len(SPECIAL_IDS)), dtype=bool)
+        outside_top[row, special_index[row, column]] = False
+        mass = (
+            np.exp(top_logprobs.astype(np.float64)).sum(axis=1)
+            + (np.exp(extra_logprobs[:, :-1].astype(np.float64)) * outside_top).sum(axis=1)
+            + np.exp(extra_logprobs[:, -1].astype(np.float64))
+        )
+        # written so that a NaN anywhere in a row fails it as well
+        if not (error := float(np.abs(mass - 1).max())) <= 1e-5:
+            raise ValueError(f"attempt {attempt} call {call_index}: teacher rows miss probability mass ({error})")
+        # the Top-512's ranks past TOP_K that hold no special ID fold into the tail in float64; the kept rows are
+        # copies, so that no view holds on to the decoded Top-512 until the pack
+        rest = top_logprobs[:, TOP_K:].astype(np.float64)
+        rest[special[:, TOP_K:]] = -np.inf
+        extra_logprobs[:, -1] = np.logaddexp(extra_logprobs[:, -1], np.logaddexp.reduce(rest, axis=1))
+        rows = top_ids[:, :TOP_K].copy(), top_logprobs[:, :TOP_K].copy(), extra_logprobs
+    except Exception as error:
+        # an answer that breaks the rows' contract is not sent again
+        failed(
+            error, try_index, response.status, body, t_send, t_headers, t_done, client_request_id, server_request_id
+        )
+        raise
 
     logger.info(
         "opd_teacher_call %s",
@@ -495,7 +513,7 @@ async def _score_call(
                 "t_done": t_done,
                 "t_parsed": time.time(),
                 "decoded_bytes": decoded_bytes,
-                "request_id": meta["id"],
+                "request_id": server_request_id,
             }
         ),
     )
