@@ -790,11 +790,31 @@ def test_a_request_halted_while_its_answer_is_decoded_logs_one_failed_try(monkey
     assert line["response_bytes"] > 0 and line["t_send"] <= line["t_headers"] <= line["t_done"]
 
 
-def test_with_token_budgets_an_attempt_waits_for_the_teacher_holding_fewest_tokens_and_keeps_it_for_all_requests():
+def test_with_token_budgets_equally_fitting_teachers_are_granted_in_random_order():
+    """Ties, such as idle teachers, do not all fall to the first configured one, with or without a full teacher that
+    scored the attempt while it ran."""
+    budgets = {"t0": 10, "t1": 10, "t2": 10}
+    for earlier in (None, "t0"):
+        picks = set()
+        for _ in range(40):
+            # t0 is full, t1 and t2 are idle
+            request = SimpleNamespace(
+                rollout=None, early=False, source=0, urls=list(budgets), earlier=earlier, tokens=1, url=None, t_enter=0
+            )
+            opd_sparse_teacher._admit([request], {"t0": 10, "t1": 0, "t2": 0}, budgets)
+            picks.add(request.url)
+        assert picks == {"t1", "t2"}
+
+
+def test_with_token_budgets_an_attempt_waits_for_the_teacher_holding_fewest_tokens_and_keeps_it_for_all_requests(
+    monkeypatch,
+):
     """Three teachers of 12, 10 and 8 prefix tokens: an attempt holds its longest chain's tokens, with all its chains
     and tries, on the teacher that stays within its budget with them and holds fewest, and waits while none does; one
     longer than every budget waits for an idle teacher and holds it alone. Its end, a 4xx included, gives its tokens
     back, and a cancellation while it waits gives back none."""
+    # ties go to the first configured teacher, so that the teachers expected below are fixed
+    monkeypatch.setattr(opd_sparse_teacher, "random", SimpleNamespace(shuffle=lambda fits: None))
     chains, teacher_by_position = _attempt()
     g = torch.Generator().manual_seed(2)
     sources = {ATTEMPT: chains}
@@ -905,6 +925,8 @@ def test_under_cohort_overlap_freed_teacher_tokens_go_to_the_older_rollouts_wait
     scored while it runs, whose context of 2 fits only where room for one more stays free, and that one before
     rollout 1's. Every request asks for its rollout's priority, and each held teacher logs one admission line. One of
     rollout 1 that waits for as many tokens as an earlier one and is halted leaves that one its place."""
+    # ties go to the first configured teacher, so that the teachers expected below are fixed
+    monkeypatch.setattr(opd_sparse_teacher, "random", SimpleNamespace(shuffle=lambda fits: None))
     monkeypatch.setattr(opd_sparse_teacher, "HORIZON", 2)
     g = torch.Generator().manual_seed(4)
     _, teacher_by_position = _attempt()
@@ -1025,6 +1047,8 @@ def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_c
     its teacher to a waiting one. The calls missing from an attempt's early rows hold its longest chain on its own
     teacher while it has room, else once on the one with most room, their tries included; those behind a rejected one
     hold nothing. Each held teacher logs one admission line."""
+    # ties go to the first configured teacher, so that the teachers expected below are fixed
+    monkeypatch.setattr(opd_sparse_teacher, "random", SimpleNamespace(shuffle=lambda fits: None))
     monkeypatch.setattr(opd_sparse_teacher, "HORIZON", 10)
     chains, teacher_by_position = _attempt()
     attempt = make_sample(index=ATTEMPT, tokens=[1, 1], response_length=1, loss_mask=[1], reward=None)

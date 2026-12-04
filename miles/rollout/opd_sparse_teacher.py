@@ -28,6 +28,7 @@ import hashlib
 import json
 import logging
 import multiprocessing
+import random
 import time
 import uuid
 from argparse import Namespace
@@ -128,9 +129,9 @@ def _teacher_tokens(urls: tuple[str, ...]) -> tuple[asyncio.Condition, dict[str,
 def _admit(waiting: list[SimpleNamespace], active: dict[str, int], budgets: dict[str, int]) -> None:
     """Grants the waiting requests in their order each a teacher among its URLs that stays within its budget with its
     tokens, or an idle one: the one that scored its attempt while it ran if that one does, else the one with most
-    budget left, and without such a teacher the one that holds fewest; a request no teacher fits leaves them to the
-    later ones. Each grant logs one 'opd_teacher_admission' line, the teachers numbered in their configured order and
-    the rollout null without --opd-cohort-overlap."""
+    budget left, and without such a teacher the one that holds fewest, equals in random order; a request no teacher
+    fits leaves them to the later ones. Each grant logs one 'opd_teacher_admission' line, the teachers numbered in
+    their configured order and the rollout null without --opd-cohort-overlap."""
     for request in waiting:
         # an attempt scored while it runs leaves room for one more context, which packed attempts may take, also on an
         # idle teacher
@@ -141,10 +142,11 @@ def _admit(waiting: list[SimpleNamespace], active: dict[str, int], budgets: dict
             if active[url] + request.tokens + reserve <= budgets[url] or not (active[url] or request.early)
         ]
         if fits:
+            # equals in random order, so that ties, such as idle teachers, do not all fall to the first configured one
+            random.shuffle(fits)
             if request.earlier is None:
                 request.url = min(fits, key=active.__getitem__)
             else:
-                # the first of equals, as the configured order lists them
                 request.url = request.earlier if request.earlier in fits else max(
                     fits, key=lambda url: budgets[url] - active[url]
                 )
