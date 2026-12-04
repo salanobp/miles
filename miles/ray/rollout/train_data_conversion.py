@@ -1,3 +1,4 @@
+import itertools
 import logging
 from typing import Any
 
@@ -57,6 +58,7 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "lineage_output_indices": ValueSpec(codec="ndarray", dtype="int64"),
     "lineage_output_counts": ValueSpec(codec="ndarray", dtype="int64"),
     "rollout_ids": ValueSpec(codec="ndarray", dtype="int64"),
+    "gdn_forks": ValueSpec(codec="ndarray", dtype="int64"),
     "rollout_mask_sums": ValueSpec(codec="ndarray", dtype="int64"),
     "multimodal_train_inputs": ValueSpec(codec="ragged_tensor_dict"),
     "multimodal_inputs": ValueSpec(codec="msgpack_ragged"),
@@ -88,6 +90,7 @@ SHARD_SAMPLE_KEYS = [
     "lineage_output_indices",
     "lineage_output_counts",
     "rollout_ids",
+    "gdn_forks",
     "rollout_mask_sums",
     "rollout_log_probs",
     "rollout_topk_token_ids",
@@ -493,6 +496,12 @@ def split_train_data_by_dp_scheduled_raw(
     # only the sparse OPD's chains carry teacher rows
     if "teacher_top_ids" in data and not args.use_dynamic_batch_size:
         data = _fill_sparse_opd_steps(args, data, dp_size=train_parallel_config.dp_size, rollouts=global_batch_size)
+    # the trainer-side split under --delay-split-train-data-by-dp has no rollout-side backend config and cuts nothing
+    fsdp = None if args.delay_split_train_data_by_dp else args.raw_fsdp
+    if fsdp is not None and fsdp.state_passing_fork_shared_prefix:
+        data = _fork_shared_prefixes(
+            data, segment_length=fsdp.state_passing_segment_length, cap=args.max_tokens_per_gpu
+        )
     total_lengths = [len(t) for t in data["tokens"]]
     data["total_lengths"] = total_lengths
 
@@ -502,6 +511,7 @@ def split_train_data_by_dp_scheduled_raw(
         total_lengths,
         global_batch_size=global_batch_size,
         rollout_indices=data["rollout_ids"],
+        gdn_forks=data.get("gdn_forks"),
     )
     if "teacher_top_ids" in data:
         # sparse OPD: in each step, a rank's micro-batches after its first go in descending order of their input
@@ -533,6 +543,48 @@ def split_train_data_by_dp_scheduled_raw(
         shard["micro_batch_indices"] = micro_batch_indices[rank]
         shard["num_rollouts"] = num_rollouts
     return shards
+
+
+def _fork_shared_prefixes(data: dict[str, Any], *, segment_length: int, cap: int) -> dict[str, Any]:
+    """--state-passing-fork-shared-prefix: in each rollout, the disjoint pairs of consecutive chains that leave out the
+    most tokens. The second chain of a pair leaves out the whole segments of its common prefix with the first, up to
+    the position whose logits give its first response token, so its loss rows, masks and teacher rows stay; the pair
+    packs into one micro-batch of at most ``cap`` tokens (``build_dp_schedule``), where the second chain starts from
+    the state the first has after them (``state_passing_packing_kwargs``). ``gdn_forks`` holds what each chain left
+    out."""
+    tokens = data["tokens"]
+    forks = [0] * len(tokens)
+    rows_of_rollout: dict[int, list[int]] = {}
+    for row, rollout_id in enumerate(data["rollout_ids"]):
+        rows_of_rollout.setdefault(rollout_id, []).append(row)
+    for rows in rows_of_rollout.values():
+        # cuts[k]: what rows[k] leaves out when it pairs with rows[k - 1]
+        cuts = [0]
+        for first, second in itertools.pairwise(rows):
+            a, b = torch.as_tensor(tokens[first]), torch.as_tensor(tokens[second])
+            common = min(len(a), len(b))
+            differs = (a[:common] != b[:common]).nonzero()
+            if len(differs):
+                common = int(differs[0])
+            cut = min(common, len(b) - int(data["response_lengths"][second]) - 1) // segment_length * segment_length
+            cuts.append(cut if cut > 0 and len(a) + len(b) - cut <= cap else 0)
+        # best[k]: the most the first k rows leave out
+        best = [0, 0]
+        for k in range(2, len(rows) + 1):
+            best.append(max(best[k - 1], best[k - 2] + cuts[k - 1]))
+        k = len(rows)
+        while k >= 2:
+            if best[k] > best[k - 1]:
+                forks[rows[k - 1]] = cuts[k - 1]
+                k -= 2
+            else:
+                k -= 1
+    logger.info(
+        f"--state-passing-fork-shared-prefix: {sum(map(bool, forks))} pairs leave out {sum(forks)} of "
+        f"{sum(map(len, tokens))} tokens"
+    )
+    cut = [t[fork:] if fork else t for t, fork in zip(tokens, forks, strict=True)]
+    return {**data, "tokens": cut, "gdn_forks": forks}
 
 
 def _fill_sparse_opd_steps(args, data: dict[str, Any], *, dp_size: int, rollouts: int) -> dict[str, Any]:

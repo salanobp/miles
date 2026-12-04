@@ -448,6 +448,11 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
             "use_cache": False,
         }
 
+        forks = {}
+        if self.args.backend.state_passing_fork_shared_prefix:
+            # lost on the way here, the cut chains would start from zeros
+            assert batch["gdn_forks"] is not None, "--state-passing-fork-shared-prefix: the batch carries no gdn_forks"
+            forks["gdn_forks"] = batch["gdn_forks"]
         model_args.update(
             self.arch_adapter.packing_kwargs(
                 cu_seqlens=batch["cu_seqlens"],
@@ -455,6 +460,7 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
                 max_seqlen=batch["max_seqlen"],
                 num_documents=len(batch["unconcat_tokens"]),
                 segment_length=self.args.backend.state_passing_segment_length,
+                **forks,
             )
         )
 

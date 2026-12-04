@@ -11,11 +11,13 @@ exercise the schedule itself (``partitions`` and ``micro_batch_indices``).
 
 from __future__ import annotations
 
+import itertools
 import random
 from types import SimpleNamespace
 
 import pytest
 
+from miles.ray.rollout.train_data_conversion import split_train_data_by_dp_scheduled_raw
 from miles.utils import dp_schedule
 from miles.utils.args.runtime import RolloutConfig, TrainerConfig
 from miles.utils.dp_schedule import TrainParallelConfig, build_dp_schedule
@@ -460,3 +462,56 @@ def test_flops_workloads_size_from_the_hf_checkpoint_of_either_config(quadratic_
     config = config_cls.model_construct(hf_checkpoint="unused")
 
     assert dp_schedule._calculate_workloads([1, 2, 3], config) == [11.0, 23.0, 36.0]
+
+
+@pytest.mark.parametrize("dp_size", [1, 2])
+def test_forked_chains_pack_right_behind_the_chain_they_fork_from(dp_size):
+    """--state-passing-fork-shared-prefix on the rollout side: a chain cut after the whole segments it shares with the
+    chain before it starts from that chain's state, so it must pack right behind it in the same micro-batch."""
+    segment, cap = 4, 47
+    fresh = itertools.count(1000)  # tokens no other chain has, so each common prefix is exactly the shared part
+
+    def chain(length, shared=()):
+        return [*shared, *itertools.islice(fresh, length - len(shared))]
+
+    a, c, e, x = chain(20), chain(20), chain(30), chain(12)
+    b, d, f, y = chain(22, a[:13]), chain(22, c[:18]), chain(30, e[:12]), chain(14, x[:8])
+    z = chain(16, y[:12])
+    w = chain(18, z[:8])
+    rows = [(0, a, 4), (0, b, 6), (1, c, 4), (1, d, 12), (2, e, 4), (2, f, 4)]
+    rows += [(3, x, 2), (3, y, 2), (3, z, 2), (3, w, 2)]
+    data = {
+        "tokens": [tokens for _, tokens, _ in rows],
+        "response_lengths": [response for *_, response in rows],
+        "loss_masks": [[1] * response for *_, response in rows],
+        "rollout_ids": [rollout for rollout, *_ in rows],
+        "sample_indices": list(range(len(rows))),
+    }
+    fork_args = make_args(use_dynamic_batch_size=True, max_tokens_per_gpu=cap).model_copy(
+        update=dict(
+            global_batch_size=4,
+            delay_split_train_data_by_dp=False,
+            enable_sample_ownership_checker=False,
+            raw_fsdp=SimpleNamespace(state_passing_fork_shared_prefix=True, state_passing_segment_length=segment),
+        )
+    )
+
+    shards = split_train_data_by_dp_scheduled_raw(fork_args, data, train_parallel_config=make_tp(dp_size=dp_size))
+
+    forks = {}
+    for shard in shards:
+        for index, fork, tokens in zip(shard["sample_indices"], shard["gdn_forks"], shard["tokens"], strict=True):
+            forks[index] = fork
+            assert tokens == rows[index][1][fork:]
+    # b: 13 shared tokens round down to 12; d: 18 shared, but its first response token is at 10, so 8; f: 30 + 30 - 12
+    # physical tokens exceed the cap; x..w: the disjoint pairs (x, y) and (z, w) leave out 16, more than (y, z)'s 12
+    assert [forks[index] for index in range(len(rows))] == [0, 12, 0, 8, 0, 0, 0, 8, 0, 8]
+    for shard in shards:
+        for micro_batch in shard["micro_batch_indices"]:
+            for position, row in enumerate(micro_batch):
+                if shard["gdn_forks"][row]:
+                    before = shard["sample_indices"][micro_batch[position - 1]] if position else None
+                    assert before == shard["sample_indices"][row] - 1
+    if dp_size == 1:
+        # both pairs of rollout 3 share one micro-batch
+        assert any(len(micro_batch) == 4 for micro_batch in shards[0]["micro_batch_indices"])

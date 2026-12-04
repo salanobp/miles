@@ -60,9 +60,11 @@ def build_dp_schedule(
     *,
     global_batch_size: int,
     rollout_indices: list[int],
+    gdn_forks: list[int] | None = None,
 ) -> DPSchedule:
     """Compute ``DPSchedule``;
-    ``global_batch_size`` counts rollouts, not training samples."""
+    ``global_batch_size`` counts rollouts, not training samples. A sample with ``gdn_forks`` (--state-passing-fork-
+    shared-prefix) starts from the state of the sample before it, so it packs right behind that one."""
     dp_size = train_parallel_config.dp_size
     cp_size = train_parallel_config.cp_size
     vpp_size = train_parallel_config.vpp_size or 1
@@ -128,17 +130,30 @@ def build_dp_schedule(
                     step_micro_batches = [[i] for i in range(len(step_lengths))]
                 else:
                     step_micro_batches = get_seqlen_balanced_partitions(workloads, micro_batch_count, equal_size=False)
-            else:
+            elif gdn_forks is None:
                 step_micro_batches = first_fit_decreasing_pack(step_lengths, max_per_bin)
+            else:
+                # a forked sample packs and splits as one unit with the sample before it
+                units: list[list[int]] = []
+                for i, sample in enumerate(sample_indices):
+                    if gdn_forks[sample]:
+                        units[-1].append(i)
+                    else:
+                        units.append([i])
+                unit_lengths = [sum(step_lengths[i] for i in unit) for unit in units]
+                step_micro_batches = first_fit_decreasing_pack(unit_lengths, max_per_bin)
             # Grow the micro-batch count to a multiple of align_to by splitting multi-sample micro-batches.
             target = max((len(step_micro_batches) + align_to - 1) // align_to * align_to, align_to)
             if target != len(step_micro_batches):
-                expand_bins_by_splitting(step_micro_batches, target, step_lengths)
+                lengths = step_lengths if gdn_forks is None else unit_lengths
+                expand_bins_by_splitting(step_micro_batches, target, lengths)
                 assert len(step_micro_batches) == target, (
                     f"dynamic path: could only produce {len(step_micro_batches)} micro-batches after maximal "
                     f"splitting; need {target}. step {step_i} has {len(sample_indices)} samples, below the "
                     f"alignment threshold ({align_to})."
                 )
+            if gdn_forks is not None:
+                step_micro_batches = [[i for unit in bin_ for i in units[unit]] for bin_ in step_micro_batches]
         else:
             # Fixed-size chunks of micro_batch_size samples.
             assert args.micro_batch_size is not None

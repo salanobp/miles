@@ -379,6 +379,14 @@ def parse_args_and_get_parser(
 
         validate_hybrid_shard_args(args)
         validate_kernel_backend_args(args)
+        if args.state_passing_fork_shared_prefix:
+            # a cut chain packs with the chain it forks from only in the dynamic token-budget packing
+            assert (
+                args.state_passing_segment_length is not None
+            ), "--state-passing-fork-shared-prefix needs --state-passing-segment-length"
+            assert (
+                args.use_dynamic_batch_size and not args.balance_by_flops
+            ), "--state-passing-fork-shared-prefix needs --use-dynamic-batch-size without --balance-by-flops"
 
     if backend != "megatron":
         training_backend_arg_names.update(

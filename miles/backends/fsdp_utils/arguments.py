@@ -35,6 +35,9 @@ class FSDPArgs:
     # Qwen3.5 state passing: each sample is one chain whose attention, causal conv and positions restart every this
     # many tokens, while the GatedDeltaNet state carries through the whole chain. None packs each sample as one span.
     state_passing_segment_length: int | None = None
+    # with state passing, pairs of consecutive chains of a rollout whose second shares whole segments with the first
+    # pack together, the second cut there: it starts from the GatedDeltaNet state the first has after those segments
+    state_passing_fork_shared_prefix: bool = False
 
     # Compute kernels. "hub" resolves the module-level kernels in plugins/hf_kernels/presets.py
     # from the Hugging Face Hub instead of the image's wheels; see plugins/hf_kernels/loader.py.

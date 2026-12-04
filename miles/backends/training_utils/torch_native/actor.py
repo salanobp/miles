@@ -59,6 +59,8 @@ FORWARD_ONLY_KEYS = [
     "total_lengths",
     "response_lengths",
     "max_seq_lens",
+    # --state-passing-fork-shared-prefix: every forward of a cut chain starts it from the chain before
+    "gdn_forks",
 ]
 ROLLOUT_TOPK_KEYS = ["rollout_topk_token_ids", "rollout_topk_lengths", "rollout_topk_log_probs"]
 TEACHER_ROW_KEYS = ["teacher_top_ids", "teacher_top_log_probs", "teacher_extra_log_probs"]

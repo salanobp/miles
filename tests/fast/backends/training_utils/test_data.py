@@ -47,6 +47,8 @@ def _scheduled_args() -> Namespace:
         allow_partial_train_step=False,
         multi_lora=False,
         enable_sample_ownership_checker=False,
+        delay_split_train_data_by_dp=False,
+        raw_fsdp=None,
     )
 
 

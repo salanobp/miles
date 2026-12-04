@@ -533,7 +533,9 @@ def test_state_passing_hands_attention_conv_and_scan_their_own_boundaries(monkey
     model = Qwen3_5ForCausalLM(cfg).eval()
     model.model.rotary_emb.register_forward_pre_hook(lambda module, args: seen["rope"].append(args[1]))
     actor = object.__new__(FSDPTrainRayActor)
-    actor.args = SimpleNamespace(backend=SimpleNamespace(state_passing_segment_length=4))
+    actor.args = SimpleNamespace(
+        backend=SimpleNamespace(state_passing_segment_length=4, state_passing_fork_shared_prefix=False)
+    )
     actor.arch_adapter = _adapter("qwen3_5_text")
     actor.arch_adapter.patch_model(model, actor.args)
     batch = dict(

@@ -42,6 +42,9 @@ HF_PACKING_KWARG_NAMES = frozenset({"cu_seq_lens_q", "cu_seq_lens_k", "max_lengt
 
 # under state passing, the chain boundaries the GatedDeltaNet scan runs between (the other kwargs then hold segments)
 GDN_CHAIN_KWARG = "gdn_cu_seq_lens"
+# with --state-passing-fork-shared-prefix, the forked chains as (chain, stem start, stem end): the chain starts from
+# the GatedDeltaNet state the scan of the chain before it has at the stem's end
+GDN_FORK_KWARG = "gdn_fork_stems"
 
 
 def hf_attention_packing_kwargs(
@@ -90,7 +93,12 @@ def hf_packing_kwargs(
 
 
 def state_passing_packing_kwargs(
-    *, cu_seqlens: torch.Tensor, cu_seqlens_host: tuple[int, ...], num_documents: int, segment_length: int
+    *,
+    cu_seqlens: torch.Tensor,
+    cu_seqlens_host: tuple[int, ...],
+    num_documents: int,
+    segment_length: int,
+    gdn_forks: list[int] | None = None,
 ) -> dict[str, object]:
     """``hf_packing_kwargs`` for state passing: each document is one chain cut every ``segment_length`` tokens.
 
@@ -98,6 +106,10 @@ def state_passing_packing_kwargs(
     ``cu_seq_lens_*``, ``max_length_*``, ``seq_idx`` and ``position_ids`` hold segments. Only the GatedDeltaNet scan
     runs between the chain boundaries under ``GDN_CHAIN_KWARG``, which carries its state, and its gradient, through
     a chain. The pad tail stays one segment and one chain of its own, so it is nobody's context.
+
+    ``gdn_forks`` (--state-passing-fork-shared-prefix) holds how many tokens each document left out: whole segments it
+    shares with the document before it, which is whole. As the hidden states of whole segments depend on their tokens
+    only, the document starts from the state the scan has after them in the document before it, at the end of its stem.
     """
     documents = itertools.pairwise(cu_seqlens_host[: num_documents + 1])
     segments = sorted({*cu_seqlens_host, *(s for start, end in documents for s in range(start, end, segment_length))})
@@ -110,6 +122,12 @@ def state_passing_packing_kwargs(
     segment_starts = bounds[:-1].repeat_interleave(bounds.diff(), output_size=segments[-1])
     kwargs["position_ids"] = (torch.arange(segments[-1], device=bounds.device) - segment_starts).unsqueeze(0)
     kwargs[GDN_CHAIN_KWARG] = cu_seqlens
+    if gdn_forks is not None:
+        kwargs[GDN_FORK_KWARG] = tuple(
+            (chain, cu_seqlens_host[chain - 1], cu_seqlens_host[chain - 1] + int(fork))
+            for chain, fork in enumerate(gdn_forks)
+            if fork
+        )
     return kwargs
 
 

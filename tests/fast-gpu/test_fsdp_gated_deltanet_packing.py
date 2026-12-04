@@ -123,13 +123,15 @@ def _packed_batch(docs, padded_length):
     )
 
 
-def _backend_args(segment_length=None):
-    return SimpleNamespace(backend=SimpleNamespace(state_passing_segment_length=segment_length))
+def _backend_args(segment_length=None, fork=False):
+    return SimpleNamespace(
+        backend=SimpleNamespace(state_passing_segment_length=segment_length, state_passing_fork_shared_prefix=fork)
+    )
 
 
-def _actor_for(model, segment_length=None):
+def _actor_for(model, segment_length=None, fork=False):
     actor = object.__new__(FSDPTrainRayActor)
-    actor.args = _backend_args(segment_length)
+    actor.args = _backend_args(segment_length, fork)
     actor.arch_adapter = resolve_arch_adapter(model.config)
     return actor
 
@@ -392,6 +394,85 @@ def test_state_passing_gradient_reaches_the_first_segment_as_in_the_unroll(linea
         "bf16 rel L2 <= 0.05 and cosine >= 0.995": relative_l2["bf16"] <= 0.05 and cosine >= 0.995,
         # the chain packed before is nobody's context
         "chain A gradient exactly zero": all(value == 0 for value in chain_a_max_abs.values()),
+    }
+    print(f"checks {checks}")
+    assert all(checks.values()), checks
+
+
+_STEM = 2 * _SEGMENT
+
+
+def _relative_l2(grad, reference):
+    return ((grad - reference).norm() / reference.norm()).item()
+
+
+@_LINEAR_HEAD_DIMS
+def test_forked_chain_matches_the_chain_packed_whole(linear_head_dim, monkeypatch):
+    """--state-passing-fork-shared-prefix: chain 2 shares chain 1's first two segments, packs cut after them and
+    starts from chain 1's GatedDeltaNet state there. Against [chain 1, chain 2] packed whole, under the loss both
+    share (every chain's NLL on the rows the cut chain keeps): chain 2's log-probs and input-embedding gradients
+    match, and the shared stem's gradient is the sum of both chains' stem gradients, which only the state's gradient
+    flowing back into the stem gives. Packed cut without the fork, chain 2 starts from zeros and misses both."""
+    torch.manual_seed(0)
+    model = Qwen3_5ForCausalLM._from_config(
+        Qwen3_5TextConfig(**_text_config(linear_head_dim)), attn_implementation="sdpa", dtype=torch.float32
+    ).cuda()
+    for module in model.modules():
+        if type(module).__name__.endswith("GatedDeltaNet"):
+            # the slowest decay the init draws, so that the state chain 2 starts from matters
+            module.A_log.data.fill_(math.log(0.01))
+    model.gradient_checkpointing_enable()
+    model.train()
+    chain_1 = _random_tokens(_STEM + 40, seed=0)
+    chain_2 = torch.cat([chain_1[:_STEM], _random_tokens(90, seed=1)])
+    actor = _actor_for(model, segment_length=_SEGMENT, fork=True)
+    # patch_model swaps the module's delta rule for the forking one; monkeypatch puts the original back afterwards
+    rule = modeling_qwen3_5.torch_chunk_gated_delta_rule
+    monkeypatch.setattr(modeling_qwen3_5, "torch_chunk_gated_delta_rule", rule)
+    actor.arch_adapter.patch_model(model, actor.args)
+
+    arms = {}
+    for name, chains, forks in (
+        ("whole", [chain_1, chain_2], [0, 0]),
+        ("forked", [chain_1, chain_2[_STEM:]], [0, _STEM]),
+        ("unforked", [chain_1, chain_2[_STEM:]], [0, 0]),
+    ):
+        batch = _packed_batch(chains, padded_length=512)
+        batch["gdn_forks"] = forks
+        inputs = actor._get_model_inputs_args(batch)
+        embeds = model.get_input_embeddings()(inputs.pop("input_ids")).detach().requires_grad_()
+        model.zero_grad(set_to_none=True)
+        logits = model(inputs_embeds=embeds, **inputs).logits[0, :-1].float()
+        logprobs = torch.log_softmax(logits, dim=-1).gather(-1, batch["tokens"][0, 1:, None])[:, 0]
+        lp_1, lp_2 = _per_document(logprobs, batch, len(chains))
+        lp_2 = lp_2[_STEM:] if name == "whole" else lp_2
+        (-(lp_1.sum() + lp_2.sum())).backward()
+        arms[name] = (lp_1.detach(), lp_2.detach(), embeds.grad[0].float())
+
+    whole_lp_1, whole_lp_2, whole = arms["whole"]
+    start_2 = chain_1.numel()  # where chain 2 starts in every arm's row
+    stem_reference = whole[:_STEM] + whole[start_2 : start_2 + _STEM]
+    tail_reference = whole[start_2 + _STEM : start_2 + chain_2.numel()]
+    # chain 1 comes first in every arm and nothing forks from its tail, so its gaps there are only rounding
+    lp_tolerance = _tolerance((arms["forked"][0] - whole_lp_1).abs().max().item())
+    grad_tolerance = _tolerance(_relative_l2(arms["forked"][2][_STEM:start_2], whole[_STEM:start_2]))
+    gaps = {}
+    for name in ("forked", "unforked"):
+        _, lp_2, grad = arms[name]
+        gaps[name] = {
+            "chain 2 log-prob": (lp_2 - whole_lp_2).abs().max().item(),
+            "chain 2 grad": _relative_l2(grad[start_2 : start_2 + chain_2.numel() - _STEM], tail_reference),
+            "stem grad": _relative_l2(grad[:_STEM], stem_reference),
+        }
+    print(f"gaps to the chain packed whole {gaps}; log-prob tolerance {lp_tolerance}, grad tolerance {grad_tolerance}")
+    tolerances = {"chain 2 log-prob": lp_tolerance, "chain 2 grad": grad_tolerance, "stem grad": grad_tolerance}
+    checks = {
+        **{f"forked {key} within tolerance": gaps["forked"][key] <= limit for key, limit in tolerances.items()},
+        # the comparison detects a chain that starts from zeros
+        **{
+            f"unforked {key} off by the leak margin": gaps["unforked"][key] >= _LEAK_MARGIN * limit
+            for key, limit in tolerances.items()
+        },
     }
     print(f"checks {checks}")
     assert all(checks.values()), checks

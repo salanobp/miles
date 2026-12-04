@@ -59,6 +59,7 @@ def make_args(**overrides: Any) -> Namespace:
         disable_rollout_trim_samples=False,
         balance_data=False,
         delay_split_train_data_by_dp=False,
+        raw_fsdp=None,
         # object store
         object_store_backend="ray",
         worker_comm_backend="ray",
