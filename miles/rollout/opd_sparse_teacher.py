@@ -135,7 +135,7 @@ def _teacher_slots(url: str, concurrency: int) -> asyncio.Semaphore:
 def _teacher_tokens(urls: tuple[str, ...]) -> tuple[asyncio.Condition, dict[str, int], list[SimpleNamespace]]:
     """The prefix tokens this process's attempts hold on the teachers at ``urls``, by URL, and the requests waiting
     for them, the oldest rollout's first, in each rollout those of packed attempts before those of attempts scored
-    while they run, packed ones with more calls left first, and each in their arrival order."""
+    while they run, packed ones with more requests left first, and each in their arrival order."""
     return asyncio.Condition(), dict.fromkeys(urls, 0), []
 
 
@@ -184,6 +184,7 @@ def _admit(
                         "teacher": urls.index(request.url),
                         "switched": request.earlier not in (None, request.url),
                         "grow": request.grow,
+                        "blocks": request.blocks,
                     }
                 ),
             )
@@ -199,7 +200,7 @@ async def _teacher(
     earlier: bool = False,
     early: bool = False,
     grow: bool = False,
-    calls: int = 0,
+    blocks: int = 0,
 ):
     """Holds a teacher for calls and tries of one attempt and yields its URL: one of --opd-teacher-concurrency slots
     on ``url``, or, with --opd-teacher-token-budgets, ``tokens`` on the teacher that stays within its budget with them
@@ -207,8 +208,8 @@ async def _teacher(
     budget left, or, ``grow``, more tokens for an attempt scored while it runs on ``url`` alone; no tokens hold none.
     Under --opd-cohort-overlap with token budgets the older rollout's waiting requests go first, in it a packed
     attempt's before those of attempts scored while they run (``early``), in those the growth of a held one before a
-    new one, those the teachers can take at once. Packed attempts with more ``calls`` left wait before those with
-    fewer."""
+    new one, those the teachers can take at once. Packed attempts with more ``blocks`` left, the requests they still
+    send, wait before those with fewer."""
     if (cohort := COHORT.get()) is not None and cohort.teacher_gate is not None and not args.opd_teacher_token_budgets:
         # under --opd-cohort-overlap the previous rollout's teacher work ends first; shielded, so that a scoring
         # halted meanwhile leaves the gate to the others
@@ -233,12 +234,12 @@ async def _teacher(
         earlier=url if earlier else None,
         tokens=tokens,
         grow=grow,
-        calls=calls,
+        blocks=blocks,
         url=None,
         t_enter=time.time(),
     )
     bisect.insort(
-        waiting, request, key=lambda waiter: (waiter.rollout or 0, waiter.early, not waiter.grow, -waiter.calls)
+        waiting, request, key=lambda waiter: (waiter.rollout or 0, waiter.early, not waiter.grow, -waiter.blocks)
     )
     _admit(waiting, active, budgets, args.opd_teacher_early_budget_promille)
     try:
@@ -274,20 +275,24 @@ async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: 
         # taken before the first await, so that no cancellation leaves them behind
         url, early = early_rows.pop(source, (None, None))
         longest = max((len(chain.tokens) for chain in chains if chain.metadata["opd_calls"]), default=0)
-        # the calls not scored while the attempt ran: a packed attempt with more of them left waits before the others,
-        # so that the last attempts to end are the short ones
-        left = sum(call[0] not in (early or {}) for chain in chains for call in chain.metadata["opd_calls"])
+        # the requests the attempt still sends, its blocks of calls not scored while it ran: a packed attempt with more
+        # of them waits before the others, so that the last attempts to end are the short ones
+        left = sum(
+            block[0][0] not in (early or {})
+            for chain in chains
+            for block in _blocks(args, chain.metadata["opd_calls"], early)
+        )
         # one teacher held for all calls of an attempt, so that each reuses the previous one's prefix; a call missing
         # from the rows scored while the attempt ran takes its own slot on their teacher, or, with
         # --opd-teacher-token-budgets, those calls, blocks and tries hold the longest chain's tokens there, or, while
         # it has no room for them, on the teacher with most budget left
         if early is None:
-            held = _teacher(args, chains[0], teacher_url(args, chains[0], source), longest, calls=left)
+            held = _teacher(args, chains[0], teacher_url(args, chains[0], source), longest, blocks=left)
         elif args.opd_teacher_token_budgets:
             # only a call missing before the first rejected one is sent: that 4xx fails the attempt
             calls = (call[0] for chain in chains for call in chain.metadata["opd_calls"])
             missing = next((call not in early for call in calls if call not in early or early[call][2] is None), False)
-            held = _teacher(args, chains[0], url, longest if missing else 0, earlier=True, calls=left)
+            held = _teacher(args, chains[0], url, longest if missing else 0, earlier=True, blocks=left)
         else:
             held = contextlib.nullcontext(url)
         async with held as url:
@@ -390,6 +395,22 @@ def drop_targets(sample: Sample) -> None:
     sample.teacher_top_ids, sample.teacher_top_log_probs, sample.teacher_extra_log_probs = EMPTY_ROWS
 
 
+def _blocks(args: Namespace, calls: list, early: dict | None) -> list[list]:
+    """The requests of a chain's calls: each call of early's alone, the missing ones in blocks, each from the first
+    target of its first call."""
+    blocks, first = [], None
+    for call in calls:
+        if early is not None and call[0] in early:
+            blocks.append([call])
+            first = None
+        elif first is not None and call[2] - first <= args.opd_teacher_catchup_block_rows:
+            blocks[-1].append(call)
+        else:
+            blocks.append([call])
+            first = call[1]
+    return blocks
+
+
 async def _score_chain(args: Namespace, sample: Sample, url: str, early: dict | None) -> bool:
     """Sets the sample's teacher rows in loss-mask order, those of ``early`` where it has a call's; False if the
     teacher rejects a call with a 4xx. Adjacent calls missing from ``early`` go as one request while their rows from
@@ -402,20 +423,8 @@ async def _score_chain(args: Namespace, sample: Sample, url: str, early: dict | 
     if [p for _, start, end in calls for p in range(start, end)] != targets:
         raise ValueError(f"attempt {attempt}: its calls' tokens are not its loss-mask ones")
 
-    # each call of early's alone, the missing ones in blocks, each from the first target of its first call
-    blocks, first = [], None
-    for call in calls:
-        if early is not None and call[0] in early:
-            blocks.append([call])
-            first = None
-        elif first is not None and call[2] - first <= args.opd_teacher_catchup_block_rows:
-            blocks[-1].append(call)
-        else:
-            blocks.append([call])
-            first = call[1]
-
     rows = [EMPTY_ROWS]
-    for block in blocks:
+    for block in _blocks(args, calls, early):
         call_index, start, end = block[0]
         if early is not None and call_index in early:
             digest, early_start, call_rows = early[call_index]

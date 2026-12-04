@@ -809,6 +809,7 @@ def test_with_token_budgets_equally_fitting_teachers_are_granted_in_random_order
                 earlier=earlier,
                 tokens=1,
                 grow=False,
+                blocks=0,
                 url=None,
                 t_enter=0,
             )
@@ -930,16 +931,20 @@ def test_with_token_budgets_an_attempt_waits_for_the_teacher_holding_fewest_toke
         assert all(chain.teacher_top_ids.shape[0] == sum(chain.loss_mask) > 0 for chain in sources[index])
 
 
-def test_with_token_budgets_of_the_waiting_packed_attempts_the_one_with_most_calls_left_goes_first():
-    """One teacher of 14 prefix tokens, held by source 0: the attempt with three calls left gets it before source 1,
-    which waits since earlier with one call."""
-    chains, teacher_by_position = _attempt()
+def test_with_token_budgets_of_the_waiting_packed_attempts_the_one_with_most_requests_left_goes_first():
+    """One teacher of 14 prefix tokens, held by source 0, and blocks of up to 4 rows: source 2 with two calls in two
+    blocks gets it before source 1, which waits since earlier with three calls in one block."""
+    _, teacher_by_position = _attempt()
     g = torch.Generator().manual_seed(5)
-    sources = {ATTEMPT: chains}
-    for index in (0, 1):
+    sources = {}
+    for index, mask, calls in [
+        (0, [1], [[0, 13, 14]]),
+        (1, [1, 1, 1], [[0, 11, 12], [1, 12, 13], [2, 13, 14]]),
+        (2, [1] + [0] * 11 + [1], [[0, 1, 2], [1, 13, 14]]),
+    ]:
         tokens = torch.randint(1, VOCAB, (14,), generator=g).tolist()
-        sample = make_sample(index=index, tokens=tokens, response_length=1, loss_mask=[1], reward=None)
-        sample.metadata = {"opd_calls": [[0, 13, 14]], "family": "r2e_gym"}
+        sample = make_sample(index=index, tokens=tokens, response_length=len(mask), loss_mask=mask, reward=None)
+        sample.metadata = {"opd_calls": calls, "family": "r2e_gym"}
         sample.lineage = SampleLineage(source_sample_index=index, output_index=0, output_count=1)
         sources[index] = [sample]
     # each request's source; source 0's waits until it is released
@@ -969,7 +974,7 @@ def test_with_token_budgets_of_the_waiting_packed_attempts_the_one_with_most_cal
             opd_teacher_replica_url=[],
             opd_teacher_token_budgets=[14],
             opd_teacher_early_budget_promille=1000,
-            opd_teacher_catchup_block_rows=0,
+            opd_teacher_catchup_block_rows=4,
             opd_teacher_key="opd_teacher",
             opd_teacher_concurrency=1,
             sglang_router_request_timeout_secs=60,
@@ -977,7 +982,7 @@ def test_with_token_budgets_of_the_waiting_packed_attempts_the_one_with_most_cal
         try:
             tasks = [asyncio.create_task(opd_sparse_teacher.reward_func(args, sources[0]))]
             await asyncio.wait_for(arrived.wait(), 30)
-            for index in (1, ATTEMPT):
+            for index in (1, 2):
                 tasks.append(asyncio.create_task(opd_sparse_teacher.reward_func(args, sources[index])))
                 await asyncio.sleep(0.5)
             release.set()
@@ -988,8 +993,8 @@ def test_with_token_budgets_of_the_waiting_packed_attempts_the_one_with_most_cal
 
     rewards = asyncio.run(run())
 
-    assert rewards == [[0.0], [0.0], [0.0, 0.0]]
-    assert requests == ["0", *[str(ATTEMPT)] * 3, "1"]
+    assert rewards == [[0.0], [0.0], [0.0]]
+    assert requests == ["0", "2", "2", "1"]
 
 
 def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_its_context_and_grows_it_before_new_attempts(
