@@ -765,6 +765,31 @@ def test_a_request_halted_after_it_was_sent_logs_one_failed_try(caplog):
     assert [line[key] for key in ("status", "t_headers", "response_bytes", "request_id")] == [None] * 4
 
 
+def test_a_request_halted_while_its_answer_is_decoded_logs_one_failed_try(monkeypatch, caplog):
+    chains, teacher_by_position = _attempt()
+    requests, decoder = [], opd_sparse_teacher._decoder()
+    submit = decoder.submit
+
+    def halting(fn, /, *args):
+        # the scoring halts once the decoder has the first chain's second answer
+        future = submit(fn, *args)
+        if len(requests) == 2:
+            asyncio.current_task().cancel()
+        return future
+
+    monkeypatch.setattr(decoder, "submit", halting)
+    with caplog.at_level(logging.INFO, logger=opd_sparse_teacher.__name__):
+        with pytest.raises(asyncio.CancelledError):
+            _score(chains, teacher_by_position, requests=requests)
+
+    lines = [r.getMessage().split(" ", 1) for r in caplog.records if r.getMessage().startswith("opd_teacher_")]
+    assert [len(r["input_ids"]) for r in requests] == [8, 14]
+    assert [kind for kind, _ in lines] == ["opd_teacher_call", "opd_teacher_failed_try"]
+    line = json.loads(lines[1][1])
+    assert (line["call_index"], line["try"], line["status"], line["error"]) == (1, 0, 200, "CancelledError: ")
+    assert line["response_bytes"] > 0 and line["t_send"] <= line["t_headers"] <= line["t_done"]
+
+
 def test_with_token_budgets_an_attempt_waits_for_the_teacher_holding_fewest_tokens_and_keeps_it_for_all_requests():
     """Three teachers of 12, 10 and 8 prefix tokens: an attempt holds its longest chain's tokens, with all its chains
     and tries, on the teacher that stays within its budget with them and holds fewest, and waits while none does; one

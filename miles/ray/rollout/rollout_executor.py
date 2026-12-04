@@ -38,6 +38,7 @@ from miles.rollout.cohort import COHORT, Cohort
 from miles.rollout.data_source import RolloutDataResumeMismatch
 from miles.rollout.fully_async_data_buffer import Group
 from miles.rollout.inference_rollout.compatibility import load_rollout_function
+from miles.rollout.opd_sparse_teacher import close_decoder
 from miles.utils import object_store, observers
 from miles.utils.args.custom_function import CustomFunctionConfig
 from miles.utils.args.custom_view import ImmutableNamespace, compute_custom_function_config
@@ -199,6 +200,8 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
         if self.generate_rollout is not None and not self.use_legacy_rollout_v1:
             await maybe_await(self.generate_rollout.dispose())
+        # the decoder processes of the teacher's answers, which every cohort shares
+        await asyncio.to_thread(close_decoder)
         if (
             close := getattr(self.data_source, "close", None)
         ) is not None:  # config-access-exempt: custom data sources may omit this lifecycle method

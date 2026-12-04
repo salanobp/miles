@@ -27,9 +27,11 @@ import functools
 import hashlib
 import json
 import logging
+import multiprocessing
 import time
 import uuid
 from argparse import Namespace
+from concurrent.futures import ProcessPoolExecutor
 from types import SimpleNamespace
 from typing import Any
 
@@ -60,6 +62,8 @@ TEACHER_TRIES = 6
 # with --opd-teacher-token-budgets, the tokens an attempt scored while it runs holds on its teacher: the student's
 # context, as its longest chain is known only once it ended
 HORIZON = 131072
+# the processes that decode the teacher's answers off the rollout manager's event loop
+DECODE_PROCESSES = 8
 # the teacher and the rows of the calls scored while their attempt ran, by source index, until reward_func takes them:
 # by call index (digest of the scored IDs, start, rows or None for a 4xx)
 early_rows: dict[int, tuple[str, dict[int, tuple]]] = {}
@@ -505,15 +509,67 @@ async def _score_call(
         )
         return None
 
-    server_request_id = None
+    try:
+        server_request_id, rows, decoded_bytes = await asyncio.get_running_loop().run_in_executor(
+            _decoder(), _decode, body, tokens[start:], start, block, attempt, call_index
+        )
+    except BaseException as error:
+        # an answer that breaks the rows' contract is not sent again; one halted while it is decoded ends its try too
+        server_request_id = getattr(error, "request_id", None)
+        failed(
+            error, try_index, response.status, body, t_send, t_headers, t_done, client_request_id, server_request_id
+        )
+        raise
+
+    logger.info(
+        "opd_teacher_call %s",
+        json.dumps(
+            {
+                **fields,
+                "prefix_tokens": start,
+                "positions": len(rows[0]),
+                "response_bytes": len(body),
+                "t_send": t_send,
+                "t_headers": t_headers,
+                "t_done": t_done,
+                "t_parsed": time.time(),
+                "decoded_bytes": decoded_bytes,
+                "request_id": server_request_id,
+            }
+        ),
+    )
+    return rows
+
+
+@functools.cache
+def _decoder() -> ProcessPoolExecutor:
+    """The decoder processes, started on first use and kept as long as the rollout manager runs; spawned, as a fork
+    would copy the manager's threads at work."""
+    return ProcessPoolExecutor(DECODE_PROCESSES, mp_context=multiprocessing.get_context("spawn"))
+
+
+def close_decoder() -> None:
+    """Ends the decoder processes, if they started, once nothing scores: at the rollout manager's dispose."""
+    if _decoder.cache_info().currsize:
+        _decoder().shutdown()
+        _decoder.cache_clear()
+
+
+def _decode(
+    body: bytes, targets: list[int], start: int, block: list[list[int]] | None, attempt: int, call_index: int
+) -> tuple[str, tuple[np.ndarray, np.ndarray, np.ndarray], int]:
+    """In a decoder process: the teacher's request ID, the rows ``_score_call`` returns for an answer ``body`` to
+    targets ``targets`` from ``start`` on, and the bytes the answer decoded to. An error carries the request ID, once
+    read, as ``request_id``."""
+    request_id = None
     try:
         meta = orjson.loads(body)["meta_info"]
-        server_request_id = meta["id"]
+        request_id = meta["id"]
         first, *labels = meta["input_token_logprobs"]
-        if first[0] is not None or [label[1] for label in labels] != tokens[start:]:
+        if first[0] is not None or [label[1] for label in labels] != targets:
             message = f"attempt {attempt} call {call_index}: the teacher's target IDs differ from the sample's"
             raise ValueError(message)
-        shape = [len(tokens) - start, TEACHER_TOP_K]
+        shape = [len(targets), TEACHER_TOP_K]
         if meta["input_top_logprobs_shape"] != shape or meta["input_top_logprobs_null_prefix"] != 1:
             raise ValueError(f"attempt {attempt} call {call_index}: unexpected teacher Top-{TEACHER_TOP_K} alignment")
         top_ids = np.frombuffer(base64.b64decode(meta["input_top_logprobs_idx_flat_b64"]), "<i4").reshape(shape)
@@ -549,28 +605,8 @@ async def _score_call(
         rest[special[:, TOP_K:]] = -np.inf
         extra_logprobs[:, -1] = np.logaddexp(extra_logprobs[:, -1], np.logaddexp.reduce(rest, axis=1))
         rows = top_ids[:, :TOP_K].copy(), top_logprobs[:, :TOP_K].copy(), extra_logprobs
+        return request_id, rows, decoded_bytes
     except Exception as error:
-        # an answer that breaks the rows' contract is not sent again
-        failed(
-            error, try_index, response.status, body, t_send, t_headers, t_done, client_request_id, server_request_id
-        )
+        # back with the error, for the line of its failed try
+        error.request_id = request_id
         raise
-
-    logger.info(
-        "opd_teacher_call %s",
-        json.dumps(
-            {
-                **fields,
-                "prefix_tokens": start,
-                "positions": len(rows[0]),
-                "response_bytes": len(body),
-                "t_send": t_send,
-                "t_headers": t_headers,
-                "t_done": t_done,
-                "t_parsed": time.time(),
-                "decoded_bytes": decoded_bytes,
-                "request_id": server_request_id,
-            }
-        ),
-    )
-    return rows

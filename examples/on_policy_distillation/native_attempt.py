@@ -125,7 +125,7 @@ async def _answered_calls(native: Path, name: str, early: int | None):
     is told by the read after done."""
     path, call = None, 0
     while True:
-        path = path or _claimed_path(native, name)
+        path = path or await asyncio.to_thread(_claimed_path, native, name)
         found = None
         if path is not None and early is not None:
             if await asyncio.to_thread((path / f"call_{early:04d}.response.json").exists):
@@ -175,8 +175,8 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
         while True:
             await asyncio.sleep(2)
             done = native / "done" / name
-            if done.exists():
-                record = json.loads(done.read_text())
+            if await asyncio.to_thread(done.exists):
+                record = json.loads(await asyncio.to_thread(done.read_text))
                 if record.get("caller") == CALLER:
                     if stopped or record.get("attempt_path") is None:
                         logger.warning("Native attempt %s did not run to its end: %s", sample.index, record)
@@ -195,12 +195,12 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
                     raise
             if time.monotonic() - checked >= 30:
                 checked = time.monotonic()
-                claims = list((native / "running").glob(f"*/{name}"))
+                claims = await asyncio.to_thread(lambda: list((native / "running").glob(f"*/{name}")))
                 if claims:
-                    if all(_pool_gone(native, claim.parent.name) for claim in claims):
+                    if await asyncio.to_thread(lambda: all(_pool_gone(native, claim.parent.name) for claim in claims)):
                         logger.warning("Native attempt %s lost its pool: %s", sample.index, claims)
                         return None
-                elif _usable_pool(native):
+                elif await asyncio.to_thread(_usable_pool, native):
                     usable = checked
                 elif checked - usable > NO_POOL_SECONDS:
                     # every later attempt would wait the same: the rollout loop ends the run on this error only
