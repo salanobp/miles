@@ -87,6 +87,7 @@ def test_dropping_loaded_batches_leaves_nothing_to_replay(tmp_path: Path) -> Non
         use_output_store=False,
         enable_sample_ownership_checker=False,
         ci_inject_missing_prefetched_batch_bug=False,
+        save=str(tmp_path),
     )
     saved = _RolloutExecutorOutputSnapshotter(args=args)
     saved.capture(trainer_model_id=None, rollout_id=4, data=[Sample(index=0)], metadata={})

@@ -30,7 +30,7 @@ def test_trimmed_samples_hand_over_their_refs():
 
 
 def test_a_restored_batch_with_refs_is_dropped_and_regenerated(tmp_path):
-    args = make_args()
+    args = make_args(save=str(tmp_path))
     saved = _RolloutExecutorOutputSnapshotter(args=args)
     saved.capture(trainer_model_id=None, rollout_id=4, data=[sample_owning("stored")], metadata={})
     saved.capture(trainer_model_id=None, rollout_id=5, data=[make_sample(index=1)], metadata={})

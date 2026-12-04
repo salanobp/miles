@@ -23,6 +23,9 @@ class _RolloutExecutorOutputSnapshotter:
     def capture(
         self, *, trainer_model_id: str | None, rollout_id: int, data: list[Sample], metadata: dict[str, Any]
     ) -> None:
+        # only save reads a captured batch, and the orchestration saves only with --save
+        if self._args.save is None:
+            return
         key = _OutputSnapshotKey(trainer_model_id=trainer_model_id, rollout_id=rollout_id)
         assert key not in self._snapshots, (
             f"rollout {rollout_id} of trainer model {trainer_model_id} was captured before; "

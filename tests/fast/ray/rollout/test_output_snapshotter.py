@@ -15,12 +15,20 @@ def _args(**overrides) -> Namespace:
             "ci_inject_missing_prefetched_batch_bug": False,
             "enable_sample_ownership_checker": False,
             "use_output_store": False,
+            # a run that saves: only save reads a captured batch
+            "save": "checkpoints",
             **overrides,
         }
     )
 
 
 class TestRolloutExecutorOutputSnapshotter:
+    def test_without_a_save_target_a_generated_batch_is_not_held(self) -> None:
+        """Without --save nothing reads a captured batch, so it is neither copied nor kept."""
+        snapshotter = _RolloutExecutorOutputSnapshotter(args=_args(save=None))
+        snapshotter.capture(trainer_model_id=None, rollout_id=3, data=[Sample(index=7)], metadata={})
+        assert snapshotter._snapshots == {}
+
     def test_the_ci_switch_leaves_a_restored_batch_unreplayed(self, tmp_path: Path) -> None:
         """The injected bug has to make the resumed run skip the batch it restored, without failing the load."""
         snapshotter = _RolloutExecutorOutputSnapshotter(args=_args())
