@@ -51,7 +51,7 @@ _students: list[int] = []
 NO_POOL_SECONDS = 300
 # with --opd-teacher-incremental and --opd-teacher-token-budgets, the call whose published answer starts the scoring of
 # the attempt's calls from call 0 while it runs, so that a teacher holds the student's context only for long attempts
-EARLY_CALL = 255
+EARLY_CALL = 64
 
 
 def _heartbeat(path: Path):
