@@ -4,9 +4,9 @@
 (counted from 0 over the input sample's calls) generated ``tokens[start:end]``, and together these spans are exactly the
 sample's loss-mask ones. Each call is one prefill of ``tokens[:end]`` on the teacher at ``--rm-url`` or on one of its
 replicas at ``--opd-teacher-replica-url``, the same for all calls of an attempt: an SGLang patched by the rollout
-pipeline's ``tools/vollbestand_logits/prefix-runtime.py``, which returns for every target its Top-512 logprobs,
-the logprobs of the special IDs and, in their repeated last slot, the logprob of the rest of the vocabulary. The
-rows keep the Top-``TOP_K`` of them and fold the other ranks into the tail, except special IDs, which keep their slots.
+pipeline's ``tools/vollbestand_logits/prefix-runtime.py``, which returns for every target the logprobs of its
+requested Top-``TOP_K`` and of the special IDs and, in their repeated last slot, the logprob of the rest of the
+vocabulary, outside both.
 The rows land on the sample in loss-mask order and the reward is 0: the trainer distills against the rows. Every
 answered request logs one ``opd_teacher_call {json}`` line. A request the teacher answers with a 4xx, such as one
 longer than its context, logs one ``opd_teacher_rejection {json}`` line and fails its whole attempt, whose chains then
@@ -51,8 +51,6 @@ logger = logging.getLogger(__name__)
 
 # the patched teacher reads the repeated first special ID as the tail
 TAIL_SLOT = [*SPECIAL_IDS, SPECIAL_IDS[0]]
-# the patched teacher's tail is the mass outside its Top-512, so the requests keep asking for them
-TEACHER_TOP_K = 512
 EMPTY_ROWS = (
     np.empty((0, TOP_K), np.int32),
     np.empty((0, TOP_K), np.float32),
@@ -463,7 +461,7 @@ async def _score_call(
         "return_logprob": True,
         # the distribution predicting target p comes from input position p - 1
         "logprob_start_len": start - 1,
-        "top_logprobs_num": TEACHER_TOP_K,
+        "top_logprobs_num": TOP_K,
         "token_ids_logprob": TAIL_SLOT,
         "return_flat_raw_top_logprobs": True,
         "return_flat_raw_top_logprobs_b64": True,
@@ -604,9 +602,9 @@ def _decode(
         if first[0] is not None or [label[1] for label in labels] != targets:
             message = f"attempt {attempt} call {call_index}: the teacher's target IDs differ from the sample's"
             raise ValueError(message)
-        shape = [len(targets), TEACHER_TOP_K]
+        shape = [len(targets), TOP_K]
         if meta["input_top_logprobs_shape"] != shape or meta["input_top_logprobs_null_prefix"] != 1:
-            raise ValueError(f"attempt {attempt} call {call_index}: unexpected teacher Top-{TEACHER_TOP_K} alignment")
+            raise ValueError(f"attempt {attempt} call {call_index}: unexpected teacher Top-{TOP_K} alignment")
         top_ids = np.frombuffer(base64.b64decode(meta["input_top_logprobs_idx_flat_b64"]), "<i4").reshape(shape)
         top_logprobs = np.frombuffer(base64.b64decode(meta["input_top_logprobs_val_flat_b64"]), "<f4").reshape(shape)
         extra = meta["input_token_ids_logprobs"][1:]
@@ -620,7 +618,7 @@ def _decode(
             keep = np.concatenate([np.arange(begin - start, end - start) for _, begin, end in block])
             top_ids, top_logprobs, extra_logprobs = top_ids[keep], top_logprobs[keep], extra_logprobs[keep]
 
-        # each row holds the whole distribution: its Top-512, the special IDs outside them, the tail
+        # each row holds the whole distribution: its Top-64, the special IDs outside them, the tail
         special_index = top_ids - SPECIAL_IDS.start
         special = (special_index >= 0) & (special_index < len(SPECIAL_IDS))
         row, column = np.nonzero(special)
@@ -634,12 +632,8 @@ def _decode(
         # written so that a NaN anywhere in a row fails it as well
         if not (error := float(np.abs(mass - 1).max())) <= 1e-5:
             raise ValueError(f"attempt {attempt} call {call_index}: teacher rows miss probability mass ({error})")
-        # the Top-512's ranks past TOP_K that hold no special ID fold into the tail in float64; the kept rows are
-        # copies, so that no view holds on to the decoded Top-512 until the pack
-        rest = top_logprobs[:, TOP_K:].astype(np.float64)
-        rest[special[:, TOP_K:]] = -np.inf
-        extra_logprobs[:, -1] = np.logaddexp(extra_logprobs[:, -1], np.logaddexp.reduce(rest, axis=1))
-        rows = top_ids[:, :TOP_K].copy(), top_logprobs[:, :TOP_K].copy(), extra_logprobs
+        # the rows are copies, so that no view holds on to the decoded answer until the pack
+        rows = top_ids.copy(), top_logprobs.copy(), extra_logprobs
         return request_id, rows, decoded_bytes
     except Exception as error:
         # back with the error, for the line of its failed try

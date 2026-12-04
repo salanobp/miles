@@ -533,9 +533,11 @@ ATTEMPT = 7
 
 
 def _wire_response(request: dict, teacher_by_position: dict[int, torch.Tensor], request_id: str) -> dict:
-    """What the patched SGLang returns for a prefill whose targets follow ``logprob_start_len``: Top-512 rows."""
+    """What the patched SGLang returns for a prefill whose targets follow ``logprob_start_len``: rows of the requested
+    Top-k, the tail the mass outside them and the specials."""
     tokens, start = request["input_ids"], request["logprob_start_len"] + 1
-    rows = _teacher_rows(torch.stack([teacher_by_position[p] for p in range(start, len(tokens))]), top=512)
+    targets = torch.stack([teacher_by_position[p] for p in range(start, len(tokens))])
+    rows = _teacher_rows(targets, top=request["top_logprobs_num"])
     top_ids, top_logprobs, specials, tail = (row.numpy() for row in rows)
     tail_slot = request["token_ids_logprob"]
     extra = np.concatenate([specials, tail[:, None]], axis=1)
@@ -564,7 +566,7 @@ def _score(
 ):
     """``reward_func`` on one attempt's chains against a local stand-in teacher; the requests it received, collected in
     ``requests`` where given. A request of ``end`` input tokens is answered with the next status left in
-    ``statuses[end]``, ``nan_end``'s answer carries a NaN Top-512 logprob, and ``cancel_end``'s request halts the
+    ``statuses[end]``, ``nan_end``'s answer carries a NaN Top-64 logprob, and ``cancel_end``'s request halts the
     scoring while it waits for its answer."""
     requests, statuses, scoring, release = [] if requests is None else requests, statuses or {}, [], asyncio.Event()
 
@@ -640,8 +642,8 @@ def test_the_scorer_decodes_each_calls_rows_in_mask_order_and_logs_one_line_per_
     chains, teacher_by_position = _attempt()
     # The first scored row must count this special only once, even though it also occurs in the Top-64.
     teacher_by_position[5][SPECIAL_IDS.start] = 18.0
-    # Specials on the teacher's ranks 64, 65, 512 and 513: the first stays in the Top-64, the next two must not fold
-    # into the tail and the last is outside the teacher's Top-512, so each keeps its own slot.
+    # Specials on the teacher's ranks 64, 65, 512 and 513: the first stays in the Top-64, the others are outside it and
+    # outside the teacher's tail, so each keeps its own slot.
     row = teacher_by_position[12]
     for rank, special in zip([64, 65, 512, 513], SPECIAL_IDS[1:5], strict=True):
         other = int(row.argsort(descending=True)[rank - 1])
@@ -660,7 +662,7 @@ def test_the_scorer_decodes_each_calls_rows_in_mask_order_and_logs_one_line_per_
     for request in requests:
         assert request["sampling_params"] == {"max_new_tokens": 0, "temperature": 1.0, "top_p": 1.0}
         assert request["token_ids_logprob"] == [*SPECIAL_IDS, SPECIAL_IDS.start]
-        assert request["top_logprobs_num"] == 512
+        assert request["top_logprobs_num"] == sparse_reverse_kl.TOP_K
     for chain in chains:
         targets = [p for _, start, end in chain.metadata["opd_calls"] for p in range(start, end)]
         top_ids, top_logprobs, specials, tail = (
@@ -669,7 +671,7 @@ def test_the_scorer_decodes_each_calls_rows_in_mask_order_and_logs_one_line_per_
         assert chain.teacher_top_ids.tobytes() == top_ids.astype("<i4").tobytes()
         assert chain.teacher_top_log_probs.tobytes() == top_logprobs.astype("<f4").tobytes()
         assert chain.teacher_extra_log_probs[:, :-1].tobytes() == specials.astype("<f4").tobytes()
-        # the Top-512's other ranks folded into the teacher's tail: the mass outside the Top-64 and the specials
+        # the teacher's tail: the mass outside the Top-64 and the specials
         np.testing.assert_allclose(chain.teacher_extra_log_probs[:, -1], tail, rtol=0, atol=1e-6)
         assert not chain.remove_sample
 
@@ -687,7 +689,8 @@ def test_the_scorer_decodes_each_calls_rows_in_mask_order_and_logs_one_line_per_
     ]
     assert [line["request_id"] for line in lines] == ["req-1", "req-2", "req-3"]
     assert all(
-        line["family"] == "r2e_gym" and line["decoded_bytes"] == line["positions"] * 4 * (512 + 512 + 34)
+        line["family"] == "r2e_gym"
+        and line["decoded_bytes"] == line["positions"] * 4 * (2 * sparse_reverse_kl.TOP_K + 34)
         for line in lines
     )
     assert all(line["t_send"] <= line["t_headers"] <= line["t_done"] <= line["t_parsed"] for line in lines)

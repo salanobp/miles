@@ -153,7 +153,7 @@ def _teacher(
     held: tuple[set[str], threading.Event] | None = None,
     rejects=_too_long,
 ) -> FastAPI:
-    """The patched SGLang's prefill: each scored position's first Top-512 ID is the token it predicts, so a row tells
+    """The patched SGLang's prefill: each scored position's first Top-64 ID is the token it predicts, so a row tells
     its target. It rejects the requests ``rejects`` names by cache salt, IDs and logprob start as too long and answers
     the first request of attempt ``RETRIED`` with a 503, as it does for their copies. As one of two replicas, a request
     waits until the ``other`` has one too: at one attempt per teacher at a time, both then score at once. A request of
@@ -584,7 +584,7 @@ def test_the_calls_missing_after_an_attempt_train_the_same_batch_sent_as_blocks_
     )
     answer = blocks[2][2]
     assert (answer["prefix_tokens"], answer["positions"]) == (73, 3)
-    assert answer["decoded_bytes"] == 23 * 4 * (2 * 512 + len(opd_sparse_teacher.TAIL_SLOT))
+    assert answer["decoded_bytes"] == 23 * 4 * (2 * TOP_K + len(opd_sparse_teacher.TAIL_SLOT))
     # a rejection names the client's request ID; only the one without block_calls fails its attempt
     rejections = [line for kind, line in block[5] if kind == "opd_teacher_rejection"]
     assert sorted((line["sample_index"], line["call_index"], "block_calls" in line) for line in rejections) == [
