@@ -517,22 +517,37 @@ def test_a_preemptible_pool_takes_tickets_only_while_every_other_pool_is_full(tm
     [("missing", "missing"), ("stale", "61 s old"), ("other", "written by b")],
     ids=["missing", "stale", "other_caller"],
 )
-def test_a_caller_outlives_one_failed_heartbeat_read_and_is_gone_after_two_intervals(tmp_path, capsys, failure, state):
-    """On 4 Dec, twice in 75 min, one failed read of miles.heartbeat stopped every attempt of one pool."""
-    heartbeat, seen = tmp_path / "miles.heartbeat", {}
-    atomic_write_text(heartbeat, "a")
-    assert native_pool.read_heartbeat(tmp_path, 0.0, seen) == ("a", True)
-    if failure == "missing":
-        heartbeat.unlink()
-    elif failure == "stale":
-        os.utime(heartbeat, (time.time() - 61,) * 2)
-    else:
-        atomic_write_text(heartbeat, "b")
+def test_a_caller_outlives_one_bad_heartbeat_read_but_not_20_s_of_them(tmp_path, monkeypatch, capsys, failure, state):
+    """On 4 Dec, twice in 75 min, one failed read of miles.heartbeat stopped every attempt of one pool; the pool reads
+    it once a poll, which can take over 20 s while it starts workers."""
+    heartbeat, alive, clock = tmp_path / "miles.heartbeat", {}, iter([0.0, 21.0, 22.0, 50.0, 70.0, 70.5])
+    # the time a read returned
+    monkeypatch.setattr(native_pool, "time", SimpleNamespace(time=time.time, monotonic=lambda: next(clock)))
 
-    native_pool.read_heartbeat(tmp_path, 20.0, seen)
-    assert "a" in seen and capsys.readouterr().out == ""
-    native_pool.read_heartbeat(tmp_path, 20.5, seen)
-    assert "a" not in seen and capsys.readouterr().out == f"caller a gone: its heartbeat is {state}\n"
+    def fail():
+        if failure == "missing":
+            heartbeat.unlink()
+        elif failure == "stale":
+            os.utime(heartbeat, (time.time() - 61,) * 2)
+        else:
+            atomic_write_text(heartbeat, "b")
+
+    atomic_write_text(heartbeat, "a")
+    assert native_pool.read_heartbeat(tmp_path, alive) == ("a", True)
+    # a single failed read 21 s after the last fresh one, then a fresh one
+    fail()
+    native_pool.read_heartbeat(tmp_path, alive)
+    atomic_write_text(heartbeat, "a")
+    native_pool.read_heartbeat(tmp_path, alive)
+    assert alive["a"] is None and capsys.readouterr().out == ""
+
+    fail()
+    # at 50 s and 70 s
+    for _ in range(2):
+        native_pool.read_heartbeat(tmp_path, alive)
+    assert "a" in alive and capsys.readouterr().out == ""
+    native_pool.read_heartbeat(tmp_path, alive)
+    assert "a" not in alive and capsys.readouterr().out == f"caller a gone: its heartbeat is {state}\n"
 
 
 @pytest.mark.parametrize(
