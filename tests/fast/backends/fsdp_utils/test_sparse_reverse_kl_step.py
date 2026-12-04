@@ -873,15 +873,18 @@ def test_with_token_budgets_an_attempt_waits_for_the_teacher_holding_fewest_toke
         assert all(chain.teacher_top_ids.shape[0] == sum(chain.loss_mask) > 0 for chain in sources[index])
 
 
-def test_under_cohort_overlap_freed_teacher_tokens_go_to_the_older_rollouts_waiting_attempt_first():
+def test_under_cohort_overlap_freed_teacher_tokens_go_to_the_older_rollouts_waiting_attempt_first(monkeypatch, caplog):
     """One teacher of 8 prefix tokens, two of rollout 1's attempts holding 4 each: freed tokens go to the waiting
     attempt of rollout 0 that fits them before one of rollout 1 that came earlier, and to that one before rollout 0's
-    attempt of 8, which fits only once the teacher is idle. Every request asks for its rollout's priority. One of
+    attempt of 8, which fits only once the teacher is idle. In rollout 0 a packed attempt goes before an earlier one
+    scored while it runs, whose context of 2 fits only where room for one more stays free, and that one before
+    rollout 1's. Every request asks for its rollout's priority, and each held teacher logs one admission line. One of
     rollout 1 that waits for as many tokens as an earlier one and is halted leaves that one its place."""
+    monkeypatch.setattr(opd_sparse_teacher, "HORIZON", 2)
     g = torch.Generator().manual_seed(4)
     _, teacher_by_position = _attempt()
-    # by source index, its rollout and its one chain's IDs, the last one trained
-    attempts = {0: (1, 4), 1: (1, 4), 2: (1, 4), 3: (0, 8), 4: (0, 4), 5: (1, 4)}
+    # by source index, its rollout and its one chain's IDs, the last one trained; source 6 is scored while it runs
+    attempts = {0: (1, 4), 1: (1, 4), 2: (1, 4), 3: (0, 8), 6: (0, 4), 4: (0, 4), 5: (1, 4)}
     sources = {}
     for index, (_, length) in attempts.items():
         tokens = torch.randint(1, VOCAB, (length,), generator=g).tolist()
@@ -924,43 +927,80 @@ def test_under_cohort_overlap_freed_teacher_tokens_go_to_the_older_rollouts_wait
         async def score(index):
             # the rollout executor's context for the rollout of the attempt
             COHORT.set(Cohort(attempts[index][0]))
-            return await opd_sparse_teacher.reward_func(args, sources[index])
+            if index != 6:
+                return await opd_sparse_teacher.reward_func(args, sources[index])
+            # its one answered call, after which its attempt runs on
+            chain, queue = sources[index][0], asyncio.Queue()
+            queue.put_nowait(chain.metadata["opd_calls"][0])
+
+            async def answered():
+                while True:
+                    call_index, start, end = await queue.get()
+                    yield call_index, chain.tokens[:end], start
+
+            scores = opd_sparse_teacher.SourceScores(args, chain)
+            scores.follow(answered())
+            return scores
 
         try:
-            tasks = []
+            tasks = {}
             for index in sources:
-                tasks.append(asyncio.create_task(score(index)))
+                tasks[index] = asyncio.create_task(score(index))
                 if index < 2:
                     await asyncio.wait_for(arrived[str(index)].wait(), 30)
                 else:
                     await asyncio.sleep(0.5)
             tasks[5].cancel()
             await asyncio.wait([tasks[5]])
-            for index, admitted in [(0, "4"), (1, "2"), (4, None), (2, "3")]:
+            for index, admitted in [(0, "4"), (1, "6"), (4, "2")]:
                 release[str(index)].set()
-                if admitted is not None:
-                    await asyncio.wait_for(arrived[admitted].wait(), 30)
+                await asyncio.wait_for(arrived[admitted].wait(), 30)
+            # source 6's attempt ends: its context goes back, and rollout 0's attempt of 8 waits for an idle teacher
+            release["6"].set()
+            await tasks[6].result().halt()
+            release["2"].set()
+            await asyncio.wait_for(arrived["3"].wait(), 30)
             release["3"].set()
-            return await asyncio.wait_for(asyncio.gather(*tasks[:5]), 60)
+            rewards = await asyncio.wait_for(asyncio.gather(*(tasks[index] for index in range(5))), 60)
+            return rewards, tasks[6].result().rows, opd_sparse_teacher._teacher_tokens((url,))[1]
         finally:
             for event in release.values():
                 event.set()
             await runner.cleanup()
 
-    assert asyncio.run(run()) == [[0.0]] * 5
-    assert requests == [("0", -1), ("1", -1), ("4", 0), ("2", -1), ("3", 0)]
-    for chains in list(sources.values())[:5]:
-        assert all(chain.teacher_top_ids.shape[0] == sum(chain.loss_mask) == 1 for chain in chains)
+    with caplog.at_level(logging.INFO, logger=opd_sparse_teacher.__name__):
+        rewards, early, active = asyncio.run(run())
+
+    assert rewards == [[0.0]] * 5 and list(active.values()) == [0] and early[0][2] is not None
+    assert requests == [("0", -1), ("1", -1), ("4", 0), ("6", 0), ("2", -1), ("3", 0)]
+    for index in range(5):
+        assert all(chain.teacher_top_ids.shape[0] == sum(chain.loss_mask) == 1 for chain in sources[index])
+    lines = [
+        json.loads(r.getMessage().split(" ", 1)[1])
+        for r in caplog.records
+        if r.getMessage().startswith("opd_teacher_admission ")
+    ]
+    assert [tuple(line[key] for key in ("sample_index", "rollout", "early", "tokens")) for line in lines] == [
+        (0, 1, False, 4),
+        (1, 1, False, 4),
+        (4, 0, False, 4),
+        (6, 0, True, 2),
+        (2, 1, False, 4),
+        (3, 0, False, 8),
+    ]
 
 
-def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_context_on_one_teacher(monkeypatch):
-    """--opd-teacher-incremental with --opd-teacher-token-budgets on two teachers of 20 prefix tokens, the student's
-    context here: an attempt's first answered call waits until a teacher holds the context for it, and all its calls
-    follow there until it ends, tool waits included. One that ends while it waits holds nothing and is scored after it
-    ended; one that trains nothing gives its teacher to a waiting one. The calls missing from an attempt's early rows
-    hold its longest chain on its own teacher, even while the other one is idle; those behind a rejected one hold
-    nothing."""
-    monkeypatch.setattr(opd_sparse_teacher, "HORIZON", 20)
+def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_context_on_one_teacher(
+    monkeypatch, caplog
+):
+    """--opd-teacher-incremental with --opd-teacher-token-budgets on two teachers of 20 prefix tokens, twice the
+    student's context of 10 here: an attempt's first answered call waits until a teacher holds the context for it and
+    keeps room for one more, which packed attempts take, and all its calls follow there until it ends, tool waits
+    included. One that ends while it waits holds nothing and is scored after it ended; one that trains nothing gives
+    its teacher to a waiting one. The calls missing from an attempt's early rows hold its longest chain on its own
+    teacher while it has room, else once on the one with most room, their tries included; those behind a rejected one
+    hold nothing. Each held teacher logs one admission line."""
+    monkeypatch.setattr(opd_sparse_teacher, "HORIZON", 10)
     chains, teacher_by_position = _attempt()
     attempt = make_sample(index=ATTEMPT, tokens=[1, 1], response_length=1, loss_mask=[1], reward=None)
     attempt.metadata = {"family": "r2e_gym"}
@@ -986,11 +1026,15 @@ def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_c
 
             async def generate(http_request, teacher=teacher):
                 request = orjson.loads(await http_request.read())
-                requests[teacher].append((request["cache_salt"], len(request["input_ids"])))
+                entry = (request["cache_salt"], len(request["input_ids"]))
+                requests[teacher].append(entry)
                 if request["cache_salt"] == "2":
                     await release.wait()
                 if request["cache_salt"] == "4":
                     return web.json_response({"error": {"message": "stand-in"}}, status=400)
+                # the first try of the call the attempt's early rows miss meets a 503
+                if entry == (str(ATTEMPT), 9) and (requests[0] + requests[1]).count(entry) == 1:
+                    return web.json_response({"error": {"message": "stand-in"}}, status=503)
                 return web.json_response(_wire_response(request, teacher_by_position, f"req-{len(requests[teacher])}"))
 
             app = web.Application(client_max_size=2**30)
@@ -1044,7 +1088,7 @@ def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_c
             await arrival((str(ATTEMPT), 8))
             follow(1, sources[1][0], sources[1][0], [0, 7, 8])
             await arrival(("1", 8))
-            assert list(active.values()) == [20, 20]
+            assert list(active.values()) == [10, 10]
             # source 4's second call, behind the rejection, holds nothing on its full teacher and is never sent
             opd_sparse_teacher.early_rows[4] = scores[4].url, scores[4].rows
             assert await asyncio.wait_for(opd_sparse_teacher.reward_func(args, sources[4]), 5) == [0.0]
@@ -1053,19 +1097,19 @@ def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_c
             await waits(("0", 8))
             await scores[1].halt()
             await arrival(("0", 8))
-            assert list(active.values()) == [20, 20] and scores[0].url == urls[1]
-            # source 2's attempt ends while it waits: it holds nothing and is scored once a teacher has room for it
+            assert list(active.values()) == [10, 10] and scores[0].url == urls[1]
+            # source 2's attempt ends while it waits: it holds nothing and, packed, takes the room kept free
             follow(2, sources[2][0], sources[2][0], [0, 7, 8])
             await waits(("2", 8))
             await scores[2].halt()
-            assert scores[2].url is None and not scores[2].rows and list(active.values()) == [20, 20]
+            assert scores[2].url is None and not scores[2].rows and list(active.values()) == [10, 10]
             late = asyncio.create_task(opd_sparse_teacher.reward_func(args, sources[2]))
-            await waits(("2", 8))
-            # the attempt's next call after a tool wait on the same teacher; its end gives the context to source 2
+            await arrival(("2", 8))
+            assert list(active.values()) == [18, 10]
+            # the attempt's next call after a tool wait on the same teacher
             queues[ATTEMPT].put_nowait(second)
             await arrival((str(ATTEMPT), 14))
             await scores[ATTEMPT].halt()
-            await arrival(("2", 8))
             await scores[0].halt()
             assert list(active.values()) == [8, 0]
             # as native_attempt hands them over: source 0 has all its rows and sends nothing more
@@ -1073,10 +1117,10 @@ def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_c
                 opd_sparse_teacher.early_rows[index] = scores[index].url, scores[index].rows
             assert await opd_sparse_teacher.reward_func(args, sources[0]) == [0.0]
             # call 3 starts a new chain after a prefix rewrite and was never scored: the attempt's longest chain, 14
-            # tokens, waits for its own teacher
+            # tokens, has no room on its own teacher and holds the idle one for the call and its retry
             rest = asyncio.create_task(opd_sparse_teacher.reward_func(args, chains))
-            await waits((str(ATTEMPT), 9))
-            assert list(active.values()) == [8, 0]
+            await arrival((str(ATTEMPT), 9))
+            assert list(active.values()) == [8, 14]
             release.set()
             return await asyncio.wait_for(asyncio.gather(late, rest), 60), active
         finally:
@@ -1086,10 +1130,28 @@ def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_the_students_c
             for runner in runners:
                 await runner.cleanup()
 
-    rewards, active = asyncio.run(run())
+    with caplog.at_level(logging.INFO, logger=opd_sparse_teacher.__name__):
+        rewards, active = asyncio.run(run())
 
     assert rewards == [[0.0], [0.0, 0.0]] and list(active.values()) == [0, 0] and opd_sparse_teacher.early_rows == {}
-    assert requests == ([("4", 6), ("7", 8), ("7", 14), ("2", 8), ("7", 9)], [("1", 8), ("0", 8)])
+    assert requests == ([("4", 6), ("7", 8), ("2", 8), ("7", 14)], [("1", 8), ("0", 8), ("7", 9), ("7", 9)])
+    lines = [
+        json.loads(r.getMessage().split(" ", 1)[1])
+        for r in caplog.records
+        if r.getMessage().startswith("opd_teacher_admission ")
+    ]
+    fields = ("sample_index", "early", "tokens", "earlier_teacher", "teacher", "switched")
+    assert [tuple(line[key] for key in fields) for line in lines] == [
+        (4, True, 10, None, 0, False),
+        (ATTEMPT, True, 10, None, 0, False),
+        (1, True, 10, None, 1, False),
+        (0, True, 10, None, 1, False),
+        (2, False, 8, None, 0, False),
+        (ATTEMPT, False, 14, 0, 1, True),
+    ]
+    # source 0 waited for a teacher
+    assert [line["wait_seconds"] >= 0.5 for line in lines] == [False, False, False, True, False, False]
+    assert all(line["t_admit"] - line["t_enter"] == line["wait_seconds"] for line in lines)
     assert rejected.loss_mask == [0] and rejected.remove_sample
     for chain in chains:
         targets = [p for _, start, end in chain.metadata["opd_calls"] for p in range(start, end)]

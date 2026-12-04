@@ -73,8 +73,9 @@ class SparseTeacherConfig(BaseConfig):
             nargs="+",
             help=(
                 "Replicas of the teacher at --rm-url, as their full /generate URLs, every call and try of an attempt "
-                "on one teacher. Without --opd-teacher-token-budgets the teachers take the attempts in turn by "
-                "source index, each with --opd-teacher-concurrency attempts at once."
+                "on one teacher, with --opd-teacher-token-budgets those the rows scored while it ran miss on at most "
+                "one other. Without --opd-teacher-token-budgets the teachers take the attempts in turn by source "
+                "index, each with --opd-teacher-concurrency attempts at once."
             ),
         ),
     ] = None
@@ -86,7 +87,10 @@ class SparseTeacherConfig(BaseConfig):
             help=(
                 "The prefix tokens each teacher, --rm-url's and then the replicas', holds for the attempts it scores "
                 "at once: an attempt holds its longest chain's tokens from its first request to its last on the "
-                "teacher that, with them, stays within its budget and holds fewest, or on an idle one alone."
+                "teacher that, with them, stays within its budget and holds fewest, or on an idle one alone. With "
+                "--opd-teacher-incremental an attempt scored while it runs holds the student's context and only "
+                "where room for one more stays free, which packed attempts take first; the calls its rows miss stay "
+                "on its teacher while it has room and else go to the one with most room left."
             ),
         ),
     ] = None
@@ -112,27 +116,66 @@ def _teacher_slots(url: str, concurrency: int) -> asyncio.Semaphore:
 @functools.cache
 def _teacher_tokens(urls: tuple[str, ...]) -> tuple[asyncio.Condition, dict[str, int], list[SimpleNamespace]]:
     """The prefix tokens this process's attempts hold on the teachers at ``urls``, by URL, and the requests waiting
-    for them, the oldest rollout's first and each rollout's in their arrival order."""
+    for them, the oldest rollout's first, in each rollout those of packed attempts before those of attempts scored
+    while they run, and each in their arrival order."""
     return asyncio.Condition(), dict.fromkeys(urls, 0), []
 
 
 def _admit(waiting: list[SimpleNamespace], active: dict[str, int], budgets: dict[str, int]) -> None:
-    """Grants the waiting requests in their order each the teacher among its URLs that stays within its budget with
-    its tokens and holds fewest, or an idle one; a request no teacher fits leaves them to the later ones."""
+    """Grants the waiting requests in their order each a teacher among its URLs that stays within its budget with its
+    tokens, or an idle one: the one that scored its attempt while it ran if that one does, else the one with most
+    budget left, and without such a teacher the one that holds fewest; a request no teacher fits leaves them to the
+    later ones. Each grant logs one 'opd_teacher_admission' line, the teachers numbered in their configured order and
+    the rollout null without --opd-cohort-overlap."""
     for request in waiting:
-        if fits := [url for url in request.urls if not active[url] or active[url] + request.tokens <= budgets[url]]:
-            request.url = min(fits, key=active.__getitem__)
+        # an attempt scored while it runs leaves room for one more context, which packed attempts may take, also on an
+        # idle teacher
+        reserve = HORIZON if request.early else 0
+        fits = [
+            url
+            for url in request.urls
+            if active[url] + request.tokens + reserve <= budgets[url] or not (active[url] or request.early)
+        ]
+        if fits:
+            if request.earlier is None:
+                request.url = min(fits, key=active.__getitem__)
+            else:
+                # the first of equals, as the configured order lists them
+                request.url = request.earlier if request.earlier in fits else max(
+                    fits, key=lambda url: budgets[url] - active[url]
+                )
             active[request.url] += request.tokens
+            urls, t_admit = list(active), time.time()
+            logger.info(
+                "opd_teacher_admission %s",
+                json.dumps(
+                    {
+                        "sample_index": request.source,
+                        "rollout": request.rollout,
+                        "early": request.early,
+                        "tokens": request.tokens,
+                        "t_enter": request.t_enter,
+                        "t_admit": t_admit,
+                        "wait_seconds": t_admit - request.t_enter,
+                        "earlier_teacher": None if request.earlier is None else urls.index(request.earlier),
+                        "teacher": urls.index(request.url),
+                        "switched": request.earlier not in (None, request.url),
+                    }
+                ),
+            )
     waiting[:] = [request for request in waiting if request.url is None]
 
 
 @contextlib.asynccontextmanager
-async def _teacher(args: Namespace, sample: Sample, url: str, tokens: int, bound: bool = False):
+async def _teacher(
+    args: Namespace, sample: Sample, url: str, tokens: int, earlier: bool = False, early: bool = False
+):
     """Holds a teacher for calls and tries of one attempt and yields its URL: one of --opd-teacher-concurrency slots
     on ``url``, or, with --opd-teacher-token-budgets, ``tokens`` on the teacher that stays within its budget with them
-    and holds fewest, or on an idle one, among all or, ``bound``, only ``url``; no tokens hold none. Under
-    --opd-cohort-overlap with token budgets the older rollout's waiting requests go first, those the teachers can
-    take at once."""
+    and holds fewest, or on an idle one, or, ``earlier``, on ``url`` while it does so and else on the one with most
+    budget left; no tokens hold none. Under --opd-cohort-overlap with token budgets the older rollout's waiting
+    requests go first, in it a packed attempt's before those of attempts scored while they run (``early``), those the
+    teachers can take at once."""
     if (cohort := COHORT.get()) is not None and cohort.teacher_gate is not None and not args.opd_teacher_token_budgets:
         # under --opd-cohort-overlap the previous rollout's teacher work ends first; shielded, so that a scoring
         # halted meanwhile leaves the gate to the others
@@ -147,9 +190,19 @@ async def _teacher(args: Namespace, sample: Sample, url: str, tokens: int, bound
     urls = [_teacher_url_for_sample(args, sample), *(args.opd_teacher_replica_url or [])]
     budgets = dict(zip(urls, args.opd_teacher_token_budgets, strict=True))
     condition, active, waiting = _teacher_tokens(tuple(urls))
-    rollout = 0 if cohort is None else cohort.rollout_id
-    request = SimpleNamespace(rollout=rollout, urls=[url] if bound else urls, tokens=tokens, url=None)
-    bisect.insort(waiting, request, key=lambda waiter: waiter.rollout)
+    rollout = None if cohort is None else cohort.rollout_id
+    source = sample.index if sample.lineage is None else sample.lineage.source_sample_index
+    request = SimpleNamespace(
+        rollout=rollout,
+        early=early,
+        source=source,
+        urls=urls,
+        earlier=url if earlier else None,
+        tokens=tokens,
+        url=None,
+        t_enter=time.time(),
+    )
+    bisect.insort(waiting, request, key=lambda waiter: (waiter.rollout or 0, waiter.early))
     _admit(waiting, active, budgets)
     try:
         async with condition:
@@ -186,14 +239,15 @@ async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: 
         longest = max((len(chain.tokens) for chain in chains if chain.metadata["opd_calls"]), default=0)
         # one teacher held for all calls of an attempt, so that each reuses the previous one's prefix; a call missing
         # from the rows scored while the attempt ran takes its own slot on their teacher, or, with
-        # --opd-teacher-token-budgets, those calls hold the longest chain's tokens there
+        # --opd-teacher-token-budgets, those calls, blocks and tries hold the longest chain's tokens there, or, while
+        # it has no room for them, on the teacher with most budget left
         if early is None:
             held = _teacher(args, chains[0], teacher_url(args, chains[0], source), longest)
         elif args.opd_teacher_token_budgets:
             # only a call missing before the first rejected one is sent: that 4xx fails the attempt
             calls = (call[0] for chain in chains for call in chain.metadata["opd_calls"])
             missing = next((call not in early for call in calls if call not in early or early[call][2] is None), False)
-            held = _teacher(args, chains[0], url, longest if missing else 0, bound=True)
+            held = _teacher(args, chains[0], url, longest if missing else 0, earlier=True)
         else:
             held = contextlib.nullcontext(url)
         async with held as url:
@@ -251,7 +305,9 @@ class SourceScores:
                 digest = await asyncio.to_thread(_digest, tokens)
                 if self.url is None:
                     url = teacher_url(self.args, self.sample, self.source)
-                    self.url = await held.enter_async_context(_teacher(self.args, self.sample, url, HORIZON))
+                    self.url = await held.enter_async_context(
+                        _teacher(self.args, self.sample, url, HORIZON, early=True)
+                    )
                 async with _teacher(self.args, self.sample, self.url, 0):
                     self.sending = True
                     try:
