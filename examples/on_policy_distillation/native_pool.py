@@ -267,6 +267,14 @@ def main():
     # gpu_preemptible and cpu_preemptible: such a pool leaves the tickets to the others until they are full
     preemptible = os.environ["SLURM_JOB_QOS"].endswith("_preemptible")
     native = args.run_dir / "native"
+    # outside a batch step, as a bounded task step of another job (a lane job: srun -c/--mem under resources.py
+    # --bootstrap), the executor holds the step's limits, which the pool checks against its reserve, and the pool is
+    # the step, so that one job runs pools one after another on the same native/
+    coordinator = None
+    if "/step_batch/" not in Path("/proc/self/cgroup").read_text():
+        step = inspect_step()
+        coordinator = WorkerLimits(len(step["affinity"]), int(step["step_memory_max"]) // 2**20)
+        job = f"{job}.{os.environ['SLURM_STEP_ID']}"
     running = native / "running" / job
     for directory in ("tickets", "done", "stop", "pools", "readiness"):
         (native / directory).mkdir(parents=True, exist_ok=True)
@@ -274,12 +282,6 @@ def main():
     allocation = allocation_limits()
     budget = pool_budget(allocation)
     slots = budget.workers
-    # outside a batch step, as a bounded task step of another job (a lane job: srun -c/--mem under resources.py
-    # --bootstrap), the executor holds the step's limits, which the pool checks against its reserve
-    coordinator = None
-    if "/step_batch/" not in Path("/proc/self/cgroup").read_text():
-        step = inspect_step()
-        coordinator = WorkerLimits(len(step["affinity"]), int(step["step_memory_max"]) // 2**20)
     pool = ResourcePool(budget, native / "pools" / job, coordinator_limits=coordinator)
 
     families = {}
