@@ -36,7 +36,7 @@ from tests.fast.fixtures.rollout_fixtures import _build_args, _with_miles_router
 from tests.fast.rollout.inference_rollout.integration.utils import MODULAR_ROLLOUT_BASE_ARGV, load_and_call_train
 
 from examples.on_policy_distillation import native_attempt
-from examples.on_policy_distillation.native_attempt import recorded_calls
+from examples.on_policy_distillation.native_read import recorded_calls
 from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
 from miles.backends.training_utils.loss.hub.sparse_reverse_kl import TOP_K
 from miles.ray.rollout.rollout_data_conversion import postprocess_rollout_data

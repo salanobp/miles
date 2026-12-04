@@ -37,7 +37,7 @@ import socket
 import sys
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -81,6 +81,16 @@ def attempt_outcome(path: Path, response_usage, retry_responses) -> dict:
     except Exception as error:
         outcome["evidence_error"] = f"{type(error).__name__}: {error}"
     return outcome
+
+
+def _read_quietly(path: Path) -> tuple[int, float]:
+    """Reads ``path`` into the page cache for the code that reads it next: its size and when the read ended, 0 bytes
+    if it is unreadable. Never raises."""
+    try:
+        size = len(path.read_bytes())
+    except OSError:
+        size = 0
+    return size, time.monotonic()
 
 
 def worker_time(value) -> float:
@@ -304,7 +314,7 @@ def main():
     def launch(name: str, ticket: dict) -> SimpleNamespace:
         family = families[ticket["family"]]
         kind = ticket.get("kind", "attempt")
-        work = SimpleNamespace(name=name, ticket=ticket, family=family, kind=kind, future=None)
+        work = SimpleNamespace(name=name, ticket=ticket, family=family, kind=kind, future=None, published=False)
         if kind == "readiness":
             # the R2E tool's own worker (tools/prepare_r2e_readiness.py), as its coordinator starts it
             directory = native / "readiness" / f"{name}.{job}"
@@ -356,6 +366,12 @@ def main():
         the worker to the pool's watch, as the verification it was to stop ended meanwhile or its process did."""
         if reason == "verify_timeout" and not verify_stoppable(work):
             return None
+        # an attempt's call files go cold on Lustre over its run: while the worker stops, read them ahead in parallel,
+        # so that recover and attempt_outcome, which read them one by one, find them warm
+        started, wall = time.monotonic(), time.time()
+        warm = []
+        if work.kind == "attempt":
+            warm = [reader.submit(_read_quietly, file) for file in sorted(work.path.glob("call_*.json"))]
         worker, timed_out = work.worker, reason == "timeout"
         killed = reason is not None and worker.poll() is None
         if reason == "verify_timeout" and not killed:
@@ -393,6 +409,14 @@ def main():
             return {"ok": ok, "status": item.get("status"), "evidence": str(work.evidence), "exitcode": exitcode}
         if runner._record_start_refused(work.dispatch) is not None:
             return {"end_state": None, "reason": "step_start_refused"}
+        waited = time.monotonic()
+        wait(warm)
+        waited = time.monotonic() - waited
+        reads = [future.result() for future in warm]
+        took = max(end for _, end in reads) - started if reads else 0
+        megabytes = sum(size for size, _ in reads) / 1e6
+        print(f"vorlesen {work.name} {reason} dateien {len(warm)} MB {megabytes:.1f} start {wall:.1f} "
+              f"dauer {took:.2f} wartezeit {waited:.2f}", flush=True)
         _finalize_attempt_exit(
             work.family.adapter, work.path, worker, ticket["task_id"], ticket["sample_index"],
             work.dispatch / "process_limit.json", timed_out,
@@ -409,6 +433,15 @@ def main():
         )
         (running / f"{name}.json").unlink(missing_ok=True)
 
+    def finish_and_publish(work: SimpleNamespace, reason: str | None) -> dict | None:
+        """``finish``, then its done record right away on the cleaner, not at the head of the next pass of the main
+        loop; the slot and the quarantine count stay with the main loop."""
+        outcome = finish(work, reason)
+        if outcome is not None:
+            publish(work.name, work.ticket, {"stop_reason": work.reason, **outcome})
+            work.published = True
+        return outcome
+
     stop_signal = []
     signal.signal(signal.SIGTERM, lambda *_: stop_signal.append(True))
     active, pool_file, published, quarantined = {}, native / "pools" / f"{job}.json", [0.0], 0
@@ -423,6 +456,8 @@ def main():
             published[0] = time.monotonic()
 
     cleaner = ThreadPoolExecutor(16)
+    # the read-ahead of the attempts' call files, for the read load of this pool host
+    reader = ThreadPoolExecutor(16)
     alive = {}
     try:
         while True:
@@ -430,7 +465,7 @@ def main():
             stopping = bool(stop_signal) or (args.run_dir / "pool-stop").exists() or pool.uncertain
             caller, fresh = read_heartbeat(native, alive)
             for name, work in list(active.items()):
-                if supervise(work, now, stopping, alive, native, cleaner, finish):
+                if supervise(work, now, stopping, alive, native, cleaner, finish_and_publish):
                     error = work.future.exception()
                     outcome = (
                         work.future.result() if error is None else {"error": f"{type(error).__name__}: {error}"}
@@ -440,7 +475,8 @@ def main():
                         traceback.print_exception(error)
                         quarantined += 1
                         outcome["quarantined"] = True
-                    publish(name, work.ticket, {"stop_reason": work.reason, **outcome})
+                    if not work.published:
+                        publish(name, work.ticket, {"stop_reason": work.reason, **outcome})
                     del active[name]
             if stopping and not active:
                 break

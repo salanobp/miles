@@ -18,13 +18,13 @@ import asyncio
 import json
 import logging
 import os
-import re
 import socket
 import threading
 import time
 from copy import deepcopy
 from pathlib import Path
 
+from examples.on_policy_distillation.native_read import _read_attempt, pack, recorded_answer
 from miles.rollout.agentic.agent_function import call_agent_function
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.opd_sparse_teacher import SourceScores, drop_targets, early_rows
@@ -38,9 +38,6 @@ logger = logging.getLogger(__name__)
 # the end states whose recorded calls train: the loss uses no verdict, so an attempt trains whether it is right or
 # wrong, cut by its token or wall-clock budget or failed only in verification; an infrastructure error trains nothing
 TRAINED_END_STATES = frozenset({"completed", "truncated", "timeout", "verifier_error"})
-# the student's HTTP 400 for a prompt of p >= C IDs (sglang --state-passing-enforce-context-length): the native agent
-# ends the attempt there as an infrastructure error, which for distillation is its context budget, truncated
-CONTEXT_FILLED = re.compile(r"The input \((\d+) tokens\) is longer than the model's context length \((\d+) tokens\)\.")
 
 # this process towards the executors: they run attempts only while its heartbeat is fresh, and a new rollout process
 # is a new caller, whose heartbeat stops the attempts of the previous one
@@ -221,139 +218,6 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
         raise
     finally:
         _students[student] -= 1
-
-
-def recorded_calls(path: Path):
-    """The attempt's recorded calls in order as ``(call_index, http_status, prompt_ids, generated_ids)``: the status
-    is None without an answer, such as the call still running when the attempt ended, and the IDs are None unless a
-    200 answer carries the IDs of its token usage."""
-    for request in sorted(path.glob("call_*.request.json"), key=lambda p: int(p.name[5:].split(".")[0])):
-        stem = request.name.split(".")[0]
-        response = path / f"{stem}.response.json"
-        if not response.exists():
-            yield int(stem[5:]), None, None, None
-            continue
-        yield int(stem[5:]), *recorded_answer(response)
-
-
-def recorded_answer(response: Path) -> tuple[int, list[int] | None, list[int] | None]:
-    """A recorded answer's HTTP status, prompt and generated IDs, these None unless a 200 answer carries the IDs of its
-    token usage."""
-    record = json.loads(response.read_text())
-    try:
-        body = json.loads(record["body"]) if record["http_status"] == 200 else {}
-    except ValueError:
-        # a broken answer costs its call's targets, not the attempt's other records
-        body = {}
-    # the student engines return both (--return-input-ids, --return-output-ids)
-    sglext, usage = body.get("sglext") or {}, body.get("usage") or {}
-    prompt, outputs = sglext.get("input_ids"), sglext.get("output_ids")
-    if (
-        prompt is None
-        or not outputs
-        or len(prompt) != usage.get("prompt_tokens")
-        or len(outputs[0]) != usage.get("completion_tokens")
-    ):
-        return record["http_status"], None, None
-    return record["http_status"], prompt, outputs[0]
-
-
-def damage(calls: list, record: dict, result: dict) -> str | None:
-    """Why the recorded calls may lack targets of the attempt, None if they hold all of them. The executor's done
-    record lists each call's final HTTP status and output count as the native accounting knows them (None unknown):
-    a call without IDs must have a known zero output, except the last one while neither its record nor the done record
-    shows an answer: it may still have been running; a call with IDs must have its known output. A complete count in
-    ``result.json`` is exactly the IDs' output tokens, an incomplete one the tokens of the calls it counted, so the
-    IDs hold at least that many."""
-    if "calls" not in record:
-        return f"evidence: {record.get('evidence_error')}"
-    indices = [index for index, *_ in calls]
-    if indices != list(range(len(calls))) or [index for index, *_ in record["calls"]] != indices:
-        return f"call indices {indices}"
-    for (index, status, prompt, output), (_, recorded, known) in zip(calls, record["calls"], strict=True):
-        running = status is None and recorded is None and index == len(calls) - 1
-        if prompt is None and known != 0 and not running:
-            return f"call {index}: status {status}, output tokens {known}"
-        if output is not None and known != len(output):
-            return f"call {index}: generated IDs {len(output)}, output tokens {known}"
-    generated = sum(len(output) for *_, output in calls if output is not None)
-    total, complete = result.get("output_tokens"), result.get("token_count_complete") is True
-    if (complete and generated != total) or (type(total) is int and generated < total):
-        return f"generated IDs {generated}, output tokens {total}"
-    return None
-
-
-def pack(calls) -> tuple[list[tuple[list[int], list[list[int]]]], dict]:
-    """The chains with targets as ``(tokens, opd_calls)``, each cut after its last target, and the attempt's pack
-    counts: a transition is a pair of observed calls with adjacent indices, a mismatch one whose later prompt does not
-    start with the chain so far, and ``extra_prefix_tokens`` sums the full prompts of the chains started after the
-    first, which the teacher and the trainer compute again."""
-    chains, tokens, previous = [], None, None
-    counts = dict.fromkeys(
-        ["calls", "observed", "transitions", "mismatches", "generated_tokens", "extra_prefix_tokens"], 0
-    )
-    for call_index, prompt, output in calls:
-        counts["calls"] += 1
-        if prompt is None:
-            continue
-        counts["observed"] += 1
-        counts["generated_tokens"] += len(output)
-        joined = tokens is not None and prompt[: len(tokens)] == tokens
-        if joined:
-            tokens.extend(prompt[len(tokens) :])
-        else:
-            counts["extra_prefix_tokens"] += 0 if tokens is None else len(prompt)
-            tokens, spans = list(prompt), []
-            chains.append((tokens, spans))
-        if previous == call_index - 1:
-            counts["transitions"] += 1
-            counts["mismatches"] += not joined
-        previous = call_index
-        if output:
-            spans.append([call_index, len(tokens), len(tokens) + len(output)])
-            tokens.extend(output)
-    chains = [(tokens[: spans[-1][2]], spans) for tokens, spans in chains if spans]
-    counts["chains"] = len(chains)
-    return chains, counts
-
-
-async def _read_attempt(record: dict) -> tuple[str | None, str | None, list, dict]:
-    """The attempt's end state, why its calls may lack targets, its chains and pack counts; runs in a child process,
-    off the rollout loop."""
-    path = Path(record["attempt_path"])
-    result = json.loads((path / "result.json").read_text())
-    calls = list(recorded_calls(path))
-    chains, counts = pack((index, prompt, output) for index, _, prompt, output in calls)
-    end_state, damaged = result["status"], damage(calls, record, result)
-    if "verify_timeout" in record and damaged is None:
-        # the executor confirmed the worker's cleanup after its final verification gave no verdict in time
-        end_state = "verifier_error"
-    elif end_state == "infrastructure_error" and damaged is None and _context_filled(path, calls, record, result):
-        end_state = "truncated"
-    return end_state, damaged, chains, counts
-
-
-def _context_filled(path: Path, calls: list, record: dict, result: dict) -> bool:
-    """The attempt ended at its last call, refused by the student for a prompt that fills its context: the call's own
-    answer and the done record both show a 400 without output, and the native error is that 400's, which a cleanup
-    error would have replaced. The context is the root's ``context_length``, as the native agent's capacity retry
-    binds it."""
-    if not calls or result.get("error") != "RuntimeError: Inference HTTP 400":
-        return False
-    index, status, *_ = calls[-1]
-    if status != 400 or record["calls"][-1] != [index, 400, 0]:
-        return False
-    try:
-        message = json.loads(json.loads((path / f"call_{index:04d}.response.json").read_text())["body"])["message"]
-        match = CONTEXT_FILLED.fullmatch(message)
-    except (ValueError, KeyError, TypeError):
-        return False
-    if match is None:
-        return False
-    # the attempt's path relative to its root
-    root = path.parents[len(Path(result["trajectory_path"]).parts) - 1]
-    context = json.loads((root / "config.json").read_text())["context_length"]
-    return int(match[2]) == context and int(match[1]) >= context
 
 
 async def generate(input: GenerateFnInput) -> GenerateFnOutput:

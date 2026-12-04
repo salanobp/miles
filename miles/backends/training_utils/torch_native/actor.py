@@ -403,7 +403,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
             self.weight_updater.verify_engine_version(
                 info.rollout_engines, weight_version=self._published_weight_version
             )
-        clear_memory()
+        # only memory shared with the rollout engines needs the cached blocks back; otherwise the next step reuses them
+        if self.args.colocate or self.args.offload_train:
+            clear_memory()
         return WeightUpdateOutput(weight_version=self._published_weight_version, failed_cell_ids=())
 
 
