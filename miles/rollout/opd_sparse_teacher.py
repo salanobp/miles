@@ -135,7 +135,7 @@ def _teacher_slots(url: str, concurrency: int) -> asyncio.Semaphore:
 def _teacher_tokens(urls: tuple[str, ...]) -> tuple[asyncio.Condition, dict[str, int], list[SimpleNamespace]]:
     """The prefix tokens this process's attempts hold on the teachers at ``urls``, by URL, and the requests waiting
     for them, the oldest rollout's first, in each rollout those of packed attempts before those of attempts scored
-    while they run, and each in their arrival order."""
+    while they run, packed ones with more calls left first, and each in their arrival order."""
     return asyncio.Condition(), dict.fromkeys(urls, 0), []
 
 
@@ -199,6 +199,7 @@ async def _teacher(
     earlier: bool = False,
     early: bool = False,
     grow: bool = False,
+    calls: int = 0,
 ):
     """Holds a teacher for calls and tries of one attempt and yields its URL: one of --opd-teacher-concurrency slots
     on ``url``, or, with --opd-teacher-token-budgets, ``tokens`` on the teacher that stays within its budget with them
@@ -206,7 +207,8 @@ async def _teacher(
     budget left, or, ``grow``, more tokens for an attempt scored while it runs on ``url`` alone; no tokens hold none.
     Under --opd-cohort-overlap with token budgets the older rollout's waiting requests go first, in it a packed
     attempt's before those of attempts scored while they run (``early``), in those the growth of a held one before a
-    new one, those the teachers can take at once."""
+    new one, those the teachers can take at once. Packed attempts with more ``calls`` left wait before those with
+    fewer."""
     if (cohort := COHORT.get()) is not None and cohort.teacher_gate is not None and not args.opd_teacher_token_budgets:
         # under --opd-cohort-overlap the previous rollout's teacher work ends first; shielded, so that a scoring
         # halted meanwhile leaves the gate to the others
@@ -231,10 +233,13 @@ async def _teacher(
         earlier=url if earlier else None,
         tokens=tokens,
         grow=grow,
+        calls=calls,
         url=None,
         t_enter=time.time(),
     )
-    bisect.insort(waiting, request, key=lambda waiter: (waiter.rollout or 0, waiter.early, not waiter.grow))
+    bisect.insort(
+        waiting, request, key=lambda waiter: (waiter.rollout or 0, waiter.early, not waiter.grow, -waiter.calls)
+    )
     _admit(waiting, active, budgets, args.opd_teacher_early_budget_promille)
     try:
         async with condition:
@@ -269,17 +274,20 @@ async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: 
         # taken before the first await, so that no cancellation leaves them behind
         url, early = early_rows.pop(source, (None, None))
         longest = max((len(chain.tokens) for chain in chains if chain.metadata["opd_calls"]), default=0)
+        # the calls not scored while the attempt ran: a packed attempt with more of them left waits before the others,
+        # so that the last attempts to end are the short ones
+        left = sum(call[0] not in (early or {}) for chain in chains for call in chain.metadata["opd_calls"])
         # one teacher held for all calls of an attempt, so that each reuses the previous one's prefix; a call missing
         # from the rows scored while the attempt ran takes its own slot on their teacher, or, with
         # --opd-teacher-token-budgets, those calls, blocks and tries hold the longest chain's tokens there, or, while
         # it has no room for them, on the teacher with most budget left
         if early is None:
-            held = _teacher(args, chains[0], teacher_url(args, chains[0], source), longest)
+            held = _teacher(args, chains[0], teacher_url(args, chains[0], source), longest, calls=left)
         elif args.opd_teacher_token_budgets:
             # only a call missing before the first rejected one is sent: that 4xx fails the attempt
             calls = (call[0] for chain in chains for call in chain.metadata["opd_calls"])
             missing = next((call not in early for call in calls if call not in early or early[call][2] is None), False)
-            held = _teacher(args, chains[0], url, longest if missing else 0, earlier=True)
+            held = _teacher(args, chains[0], url, longest if missing else 0, earlier=True, calls=left)
         else:
             held = contextlib.nullcontext(url)
         async with held as url:

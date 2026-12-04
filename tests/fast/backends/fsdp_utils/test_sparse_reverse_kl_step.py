@@ -930,6 +930,68 @@ def test_with_token_budgets_an_attempt_waits_for_the_teacher_holding_fewest_toke
         assert all(chain.teacher_top_ids.shape[0] == sum(chain.loss_mask) > 0 for chain in sources[index])
 
 
+def test_with_token_budgets_of_the_waiting_packed_attempts_the_one_with_most_calls_left_goes_first():
+    """One teacher of 14 prefix tokens, held by source 0: the attempt with three calls left gets it before source 1,
+    which waits since earlier with one call."""
+    chains, teacher_by_position = _attempt()
+    g = torch.Generator().manual_seed(5)
+    sources = {ATTEMPT: chains}
+    for index in (0, 1):
+        tokens = torch.randint(1, VOCAB, (14,), generator=g).tolist()
+        sample = make_sample(index=index, tokens=tokens, response_length=1, loss_mask=[1], reward=None)
+        sample.metadata = {"opd_calls": [[0, 13, 14]], "family": "r2e_gym"}
+        sample.lineage = SampleLineage(source_sample_index=index, output_index=0, output_count=1)
+        sources[index] = [sample]
+    # each request's source; source 0's waits until it is released
+    requests = []
+
+    async def run():
+        arrived, release = asyncio.Event(), asyncio.Event()
+
+        async def generate(http_request):
+            request = orjson.loads(await http_request.read())
+            requests.append(request["cache_salt"])
+            arrived.set()
+            if request["cache_salt"] == "0":
+                await release.wait()
+            return web.json_response(_wire_response(request, teacher_by_position, f"req-{len(requests)}"))
+
+        app = web.Application(client_max_size=2**30)
+        app.router.add_post("/generate", generate)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/generate"
+        args = Namespace(
+            rm_url=url,
+            opd_teacher_urls=None,
+            opd_teacher_replica_url=[],
+            opd_teacher_token_budgets=[14],
+            opd_teacher_early_budget_promille=1000,
+            opd_teacher_catchup_block_rows=0,
+            opd_teacher_key="opd_teacher",
+            opd_teacher_concurrency=1,
+            sglang_router_request_timeout_secs=60,
+        )
+        try:
+            tasks = [asyncio.create_task(opd_sparse_teacher.reward_func(args, sources[0]))]
+            await asyncio.wait_for(arrived.wait(), 30)
+            for index in (1, ATTEMPT):
+                tasks.append(asyncio.create_task(opd_sparse_teacher.reward_func(args, sources[index])))
+                await asyncio.sleep(0.5)
+            release.set()
+            return await asyncio.wait_for(asyncio.gather(*tasks), 60)
+        finally:
+            release.set()
+            await runner.cleanup()
+
+    rewards = asyncio.run(run())
+
+    assert rewards == [[0.0], [0.0], [0.0, 0.0]]
+    assert requests == ["0", *[str(ATTEMPT)] * 3, "1"]
+
+
 def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_its_context_and_grows_it_before_new_attempts(
     monkeypatch, caplog
 ):
