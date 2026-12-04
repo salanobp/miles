@@ -253,7 +253,7 @@ def main():
     sys.path.insert(0, str(next(iter(roots.values())) / "code"))
     import run_dataset as runner
     from common import _write_new, attempt_timeout_seconds, response_usage, retry_responses
-    from resources import ResourcePool, allocation_limits
+    from resources import ResourcePool, WorkerLimits, allocation_limits, inspect_step
     from shared_campaign import (
         PREPARE_TIMEOUT_SECONDS,
         FrozenAdapter,
@@ -274,7 +274,13 @@ def main():
     allocation = allocation_limits()
     budget = pool_budget(allocation)
     slots = budget.workers
-    pool = ResourcePool(budget, native / "pools" / job)
+    # outside a batch step, as a bounded task step of another job (a lane job: srun -c/--mem under resources.py
+    # --bootstrap), the executor holds the step's limits, which the pool checks against its reserve
+    coordinator = None
+    if "/step_batch/" not in Path("/proc/self/cgroup").read_text():
+        step = inspect_step()
+        coordinator = WorkerLimits(len(step["affinity"]), int(step["step_memory_max"]) // 2**20)
+    pool = ResourcePool(budget, native / "pools" / job, coordinator_limits=coordinator)
 
     families = {}
     for family, root in roots.items():
