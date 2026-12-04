@@ -513,6 +513,29 @@ def test_a_preemptible_pool_takes_tickets_only_while_every_other_pool_is_full(tm
 
 
 @pytest.mark.parametrize(
+    "failure, state",
+    [("missing", "missing"), ("stale", "61 s old"), ("other", "written by b")],
+    ids=["missing", "stale", "other_caller"],
+)
+def test_a_caller_outlives_one_failed_heartbeat_read_and_is_gone_after_two_intervals(tmp_path, capsys, failure, state):
+    """On 4 Dec, twice in 75 min, one failed read of miles.heartbeat stopped every attempt of one pool."""
+    heartbeat, seen = tmp_path / "miles.heartbeat", {}
+    atomic_write_text(heartbeat, "a")
+    assert native_pool.read_heartbeat(tmp_path, 0.0, seen) == ("a", True)
+    if failure == "missing":
+        heartbeat.unlink()
+    elif failure == "stale":
+        os.utime(heartbeat, (time.time() - 61,) * 2)
+    else:
+        atomic_write_text(heartbeat, "b")
+
+    native_pool.read_heartbeat(tmp_path, 20.0, seen)
+    assert "a" in seen and capsys.readouterr().out == ""
+    native_pool.read_heartbeat(tmp_path, 20.5, seen)
+    assert "a" not in seen and capsys.readouterr().out == f"caller a gone: its heartbeat is {state}\n"
+
+
+@pytest.mark.parametrize(
     "pool",
     [
         None,

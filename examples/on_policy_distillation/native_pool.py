@@ -12,7 +12,8 @@ Its workers start as the pipeline's own bounded steps (``ResourcePool``, 1 core 
   ``prepare-<n>.json`` prepares a Smith task's image and template ``{kind: "prepare", family, task_id}`` or the R2E
   readiness of some tasks ``{kind: "readiness", family, task_ids}``.
 - ``miles.heartbeat``: miles' caller ID, rewritten every 10 s. Attempts start only for the caller of a fresh
-  heartbeat; an attempt stops once its caller's heartbeat is older than 60 s or another caller writes it.
+  heartbeat; an attempt stops once its caller's heartbeat has been missing, older than 60 s or another caller's for
+  20 s, so that a single failed read on Lustre does not stop it.
 - ``stop/<sample_index>`` holding the caller: stops that attempt.
 - ``done/<name>.json``: written after the work's native cleanup; an attempt's names its ``attempt_path`` with a
   ``result.json`` (one is recovered as timeout or infrastructure_error when the worker left none) and its ``calls``
@@ -42,6 +43,8 @@ from types import SimpleNamespace
 
 HEARTBEAT_SECONDS = 10
 STALE_SECONDS = 60
+# two heartbeat intervals without a fresh heartbeat of an attempt's caller stop the attempt
+CALLER_GONE_SECONDS = 2 * HEARTBEAT_SECONDS
 # an attempt's final verification runs at most this long on its worker's clock, then the pool stops the worker
 VERIFY_SECONDS = 600
 
@@ -157,11 +160,30 @@ def verify_timeout(work: SimpleNamespace, reason: str | None, stopped: float, cl
             "cleaned": cleaned}
 
 
-def supervise(work: SimpleNamespace, now: float, stopping: bool, fresh: bool, caller: str | None, native: Path,
-              cleaner, finish) -> bool:
+def read_heartbeat(native: Path, now: float, seen: dict[str, float]) -> tuple[str | None, bool]:
+    """miles' caller in its heartbeat and whether that is fresh. A fresh one marks its caller ``seen`` at ``now``; a
+    caller not seen so for over CALLER_GONE_SECONDS leaves ``seen`` with a line why, one failed read on Lustre not."""
+    heartbeat = native / "miles.heartbeat"
+    try:
+        caller = heartbeat.read_text().strip()
+        age = time.time() - heartbeat.stat().st_mtime
+    except FileNotFoundError:
+        caller, age = None, None
+    fresh = age is not None and age <= STALE_SECONDS
+    if fresh:
+        seen[caller] = now
+    for gone in [one for one, last in seen.items() if now - last > CALLER_GONE_SECONDS]:
+        state = "missing" if age is None else f"written by {caller}" if fresh else f"{age:.0f} s old"
+        print(f"caller {gone} gone: its heartbeat is {state}", flush=True)
+        del seen[gone]
+    return caller, fresh
+
+
+def supervise(work: SimpleNamespace, now: float, stopping: bool, seen: dict[str, float], native: Path, cleaner,
+              finish) -> bool:
     """One poll of the running ``work``: hands it to ``finish`` on ``cleaner`` once its worker ended or must stop, and
     is true once ``finish`` returned its outcome or raised. ``finish`` returning None leaves the worker to this
-    watch."""
+    watch. ``seen`` holds the callers whose heartbeat ``read_heartbeat`` still takes for alive."""
     if work.future is None:
         reason = None
         if stopping:
@@ -170,7 +192,7 @@ def supervise(work: SimpleNamespace, now: float, stopping: bool, fresh: bool, ca
             reason = "timeout"
         elif work.kind == "attempt":
             stop = native / "stop" / str(work.ticket["sample_index"])
-            if not fresh or caller != work.ticket["caller"]:
+            if work.ticket["caller"] not in seen:
                 reason = "caller_gone"
             elif stop.exists() and stop.read_text().strip() == work.ticket["caller"]:
                 reason = "stopped"
@@ -385,18 +407,14 @@ def main():
             published[0] = time.monotonic()
 
     cleaner = ThreadPoolExecutor(16)
+    seen = {}
     try:
         while True:
             now = time.monotonic()
             stopping = bool(stop_signal) or (args.run_dir / "pool-stop").exists() or pool.uncertain
-            heartbeat = native / "miles.heartbeat"
-            try:
-                caller = heartbeat.read_text().strip()
-                fresh = time.time() - heartbeat.stat().st_mtime <= STALE_SECONDS
-            except FileNotFoundError:
-                caller, fresh = None, False
+            caller, fresh = read_heartbeat(native, now, seen)
             for name, work in list(active.items()):
-                if supervise(work, now, stopping, fresh, caller, native, cleaner, finish):
+                if supervise(work, now, stopping, seen, native, cleaner, finish):
                     error = work.future.exception()
                     outcome = (
                         work.future.result() if error is None else {"error": f"{type(error).__name__}: {error}"}
