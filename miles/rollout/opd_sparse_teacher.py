@@ -60,9 +60,12 @@ EMPTY_ROWS = (
 )
 # tries of a request that meets a 5xx, a timeout or a lost connection
 TEACHER_TRIES = 6
-# with --opd-teacher-token-budgets, the tokens an attempt scored while it runs holds on its teacher: the student's
-# context, as its longest chain is known only once it ended
+# with --opd-teacher-token-budgets, the student's context: the room an attempt scored while it runs keeps free on its
+# teacher for one more, and the most it holds there
 HORIZON = 131072
+# with --opd-teacher-token-budgets, the fewest tokens an attempt scored while it runs holds on its teacher, about the
+# median final context; as its context grows past them, it holds that context and one catch-up block more
+EARLY_TOKENS = HORIZON // 2
 # the processes that decode the teacher's answers off the rollout manager's event loop
 DECODE_PROCESSES = 8
 # the teacher and the rows of the calls scored while their attempt ran, by source index, until reward_func takes them:
@@ -166,6 +169,7 @@ def _admit(waiting: list[SimpleNamespace], active: dict[str, int], budgets: dict
                         "earlier_teacher": None if request.earlier is None else urls.index(request.earlier),
                         "teacher": urls.index(request.url),
                         "switched": request.earlier not in (None, request.url),
+                        "grow": request.grow,
                     }
                 ),
             )
@@ -174,14 +178,21 @@ def _admit(waiting: list[SimpleNamespace], active: dict[str, int], budgets: dict
 
 @contextlib.asynccontextmanager
 async def _teacher(
-    args: Namespace, sample: Sample, url: str, tokens: int, earlier: bool = False, early: bool = False
+    args: Namespace,
+    sample: Sample,
+    url: str,
+    tokens: int,
+    earlier: bool = False,
+    early: bool = False,
+    grow: bool = False,
 ):
     """Holds a teacher for calls and tries of one attempt and yields its URL: one of --opd-teacher-concurrency slots
     on ``url``, or, with --opd-teacher-token-budgets, ``tokens`` on the teacher that stays within its budget with them
     and holds fewest, or on an idle one, or, ``earlier``, on ``url`` while it does so and else on the one with most
-    budget left; no tokens hold none. Under --opd-cohort-overlap with token budgets the older rollout's waiting
-    requests go first, in it a packed attempt's before those of attempts scored while they run (``early``), those the
-    teachers can take at once."""
+    budget left, or, ``grow``, more tokens for an attempt scored while it runs on ``url`` alone; no tokens hold none.
+    Under --opd-cohort-overlap with token budgets the older rollout's waiting requests go first, in it a packed
+    attempt's before those of attempts scored while they run (``early``), in those the growth of a held one before a
+    new one, those the teachers can take at once."""
     if (cohort := COHORT.get()) is not None and cohort.teacher_gate is not None and not args.opd_teacher_token_budgets:
         # under --opd-cohort-overlap the previous rollout's teacher work ends first; shielded, so that a scoring
         # halted meanwhile leaves the gate to the others
@@ -202,13 +213,14 @@ async def _teacher(
         rollout=rollout,
         early=early,
         source=source,
-        urls=urls,
+        urls=[url] if grow else urls,
         earlier=url if earlier else None,
         tokens=tokens,
+        grow=grow,
         url=None,
         t_enter=time.time(),
     )
-    bisect.insort(waiting, request, key=lambda waiter: (waiter.rollout or 0, waiter.early))
+    bisect.insort(waiting, request, key=lambda waiter: (waiter.rollout or 0, waiter.early, not waiter.grow))
     _admit(waiting, active, budgets)
     try:
         async with condition:
@@ -291,9 +303,10 @@ class SourceScores:
     """The teacher rows of one source's calls, scored while its attempt runs (``--opd-teacher-incremental`` of
     ``examples/on_policy_distillation/native_attempt.py``) with the request, teacher and slots ``reward_func`` would
     use: one call after another as they are answered, each holding a slot only while it is scored, or, with
-    --opd-teacher-token-budgets, all on the teacher on which the first holds ``HORIZON`` tokens until the scoring ends,
-    tool waits included. A 4xx ends the scoring; an error of ``_score_call`` fails the rollout once ``check`` or
-    ``halt`` raises it."""
+    --opd-teacher-token-budgets, all on the teacher on which the first holds its context and one catch-up block, at
+    least ``EARLY_TOKENS`` and at most ``HORIZON``, and a later one whose context outgrows that waits there for the
+    difference, all held until the scoring ends, tool waits included. A 4xx ends the scoring; an error of
+    ``_score_call`` fails the rollout once ``check`` or ``halt`` raises it."""
 
     def __init__(self, args: Namespace, sample: Sample):
         self.args, self.sample, self.source, self.family = args, sample, sample.index, sample.metadata.get("family")
@@ -307,13 +320,17 @@ class SourceScores:
 
     async def _follow(self, calls):
         async with contextlib.AsyncExitStack() as held:
+            holds = 0
             async for call_index, tokens, start in calls:
                 digest = await asyncio.to_thread(_digest, tokens)
-                if self.url is None:
-                    url = teacher_url(self.args, self.sample, self.source)
-                    self.url = await held.enter_async_context(
-                        _teacher(self.args, self.sample, url, HORIZON, early=True)
-                    )
+                if self.args.opd_teacher_token_budgets:
+                    need = min(max(len(tokens) + self.args.opd_teacher_catchup_block_rows, EARLY_TOKENS), HORIZON)
+                    if need > holds:
+                        url = self.url or teacher_url(self.args, self.sample, self.source)
+                        self.url = await held.enter_async_context(
+                            _teacher(self.args, self.sample, url, need - holds, early=True, grow=self.url is not None)
+                        )
+                        holds = need
                 async with _teacher(self.args, self.sample, self.url, 0):
                     self.sending = True
                     try:

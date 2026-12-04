@@ -799,7 +799,15 @@ def test_with_token_budgets_equally_fitting_teachers_are_granted_in_random_order
         for _ in range(40):
             # t0 is full, t1 and t2 are idle
             request = SimpleNamespace(
-                rollout=None, early=False, source=0, urls=list(budgets), earlier=earlier, tokens=1, url=None, t_enter=0
+                rollout=None,
+                early=False,
+                source=0,
+                urls=list(budgets),
+                earlier=earlier,
+                tokens=1,
+                grow=False,
+                url=None,
+                t_enter=0,
             )
             opd_sparse_teacher._admit([request], {"t0": 10, "t1": 0, "t2": 0}, budgets)
             picks.add(request.url)
@@ -918,6 +926,121 @@ def test_with_token_budgets_an_attempt_waits_for_the_teacher_holding_fewest_toke
         assert all(chain.teacher_top_ids.shape[0] == sum(chain.loss_mask) > 0 for chain in sources[index])
 
 
+def test_with_token_budgets_an_attempt_scored_while_it_runs_holds_its_context_and_grows_it_before_new_attempts(
+    monkeypatch, caplog
+):
+    """One teacher of 20 prefix tokens, a student's context of 10 and at least 4 tokens held by an attempt scored while
+    it runs: its first call holds its context and one catch-up block, so that two such attempts and room for one more
+    context fit. A later call whose context outgrows that waits for the difference on the same teacher, before a new
+    attempt that came earlier, and each held teacher logs one admission line."""
+    monkeypatch.setattr(opd_sparse_teacher, "HORIZON", 10)
+    monkeypatch.setattr(opd_sparse_teacher, "EARLY_TOKENS", 4)
+    _, teacher_by_position = _attempt()
+    g = torch.Generator().manual_seed(5)
+    samples = {}
+    for index in (0, 1, 2):
+        tokens = torch.randint(1, VOCAB, (6,), generator=g).tolist()
+        samples[index] = make_sample(index=index, tokens=tokens, response_length=1, loss_mask=[1], reward=None)
+        samples[index].metadata = {"family": "r2e_gym"}
+    # each request's source and input tokens
+    requests = []
+
+    async def run():
+        async def generate(http_request):
+            request = orjson.loads(await http_request.read())
+            requests.append((request["cache_salt"], len(request["input_ids"])))
+            return web.json_response(_wire_response(request, teacher_by_position, f"req-{len(requests)}"))
+
+        app = web.Application(client_max_size=2**30)
+        app.router.add_post("/generate", generate)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        site = web.TCPSite(runner, "127.0.0.1", 0)
+        await site.start()
+        url = f"http://127.0.0.1:{site._server.sockets[0].getsockname()[1]}/generate"
+        args = Namespace(
+            rm_url=url,
+            opd_teacher_urls=None,
+            opd_teacher_replica_url=[],
+            opd_teacher_token_budgets=[20],
+            opd_teacher_catchup_block_rows=1,
+            opd_teacher_key="opd_teacher",
+            opd_teacher_concurrency=1,
+            sglang_router_request_timeout_secs=60,
+        )
+        _, active, waiting = opd_sparse_teacher._teacher_tokens((url,))
+        scores, queues = {}, {}
+
+        async def answered(queue, sample):
+            # the attempt's answered calls as native_attempt reads them
+            while True:
+                call_index, start, end = await queue.get()
+                yield call_index, sample.tokens[:end], start
+
+        def follow(index, call):
+            scores[index], queues[index] = opd_sparse_teacher.SourceScores(args, samples[index]), asyncio.Queue()
+            queues[index].put_nowait(call)
+            scores[index].follow(answered(queues[index], samples[index]))
+
+        async def arrival(entry):
+            deadline = time.monotonic() + 30
+            while entry not in requests:
+                assert time.monotonic() < deadline, entry
+                await asyncio.sleep(0.05)
+
+        async def waits(entry):
+            await asyncio.sleep(0.5)
+            assert entry not in requests
+
+        try:
+            # contexts of 3 hold 4 each
+            follow(0, [0, 2, 3])
+            await arrival(("0", 3))
+            follow(1, [0, 2, 3])
+            await arrival(("1", 3))
+            assert active[url] == 8
+            # source 2 finds no room for its 4 and one more context, nor source 0's next call, of 6, for 3 more
+            follow(2, [0, 2, 3])
+            await waits(("2", 3))
+            queues[0].put_nowait([1, 5, 6])
+            # source 0's growth waits once its first call's rows are decoded, ahead of source 2
+            deadline = time.monotonic() + 30
+            while [waiter.source for waiter in waiting] != [0, 2]:
+                assert time.monotonic() < deadline, waiting
+                await asyncio.sleep(0.05)
+            assert ("0", 6) not in requests
+            # the 4 source 1 gives back go to source 0's growth, which came later
+            await scores[1].halt()
+            await arrival(("0", 6))
+            await waits(("2", 3))
+            assert active[url] == 7
+            await scores[0].halt()
+            await arrival(("2", 3))
+            assert active[url] == 4
+            await scores[2].halt()
+            return active[url]
+        finally:
+            for source in scores.values():
+                source.task.cancel()
+            await runner.cleanup()
+
+    with caplog.at_level(logging.INFO, logger=opd_sparse_teacher.__name__):
+        assert asyncio.run(run()) == 0
+
+    assert requests == [("0", 3), ("1", 3), ("0", 6), ("2", 3)]
+    lines = [
+        json.loads(r.getMessage().split(" ", 1)[1])
+        for r in caplog.records
+        if r.getMessage().startswith("opd_teacher_admission ")
+    ]
+    assert [(line["sample_index"], line["early"], line["tokens"], line["grow"]) for line in lines] == [
+        (0, True, 4, False),
+        (1, True, 4, False),
+        (0, True, 3, True),
+        (2, True, 4, False),
+    ]
+
+
 def test_under_cohort_overlap_freed_teacher_tokens_go_to_the_older_rollouts_waiting_attempt_first(monkeypatch, caplog):
     """One teacher of 8 prefix tokens, two of rollout 1's attempts holding 4 each: freed tokens go to the waiting
     attempt of rollout 0 that fits them before one of rollout 1 that came earlier, and to that one before rollout 0's
@@ -925,8 +1048,6 @@ def test_under_cohort_overlap_freed_teacher_tokens_go_to_the_older_rollouts_wait
     scored while it runs, whose context of 2 fits only where room for one more stays free, and that one before
     rollout 1's. Every request asks for its rollout's priority, and each held teacher logs one admission line. One of
     rollout 1 that waits for as many tokens as an earlier one and is halted leaves that one its place."""
-    # ties go to the first configured teacher, so that the teachers expected below are fixed
-    monkeypatch.setattr(opd_sparse_teacher, "random", SimpleNamespace(shuffle=lambda fits: None))
     monkeypatch.setattr(opd_sparse_teacher, "HORIZON", 2)
     g = torch.Generator().manual_seed(4)
     _, teacher_by_position = _attempt()
