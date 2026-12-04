@@ -109,6 +109,7 @@ def _trainer_args(micro_batch_size: int, global_batch_size: int = len(SPECS), **
         loss_type="sparse_reverse_kl",
         calculate_per_token_loss=True,
         state_passing_segment_length=SEGMENT,
+        state_passing_fork_shared_prefix=False,
         micro_batch_size=micro_batch_size,
         global_batch_size=global_batch_size,
         qkv_format="thd",
