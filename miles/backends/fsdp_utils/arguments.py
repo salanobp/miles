@@ -38,6 +38,9 @@ class FSDPArgs:
     # with state passing, pairs of consecutive chains of a rollout whose second shares whole segments with the first
     # pack together, the second cut there: it starts from the GatedDeltaNet state the first has after those segments
     state_passing_fork_shared_prefix: bool = False
+    # with the fork, a cut chain also weighs this much per token it left out, in the pair's cap and in the packing:
+    # its GatedDeltaNet layers scan that stem once more for its start state (0: tokens only)
+    state_passing_fork_stem_weight: float = 0.0
 
     # Compute kernels. "hub" resolves the module-level kernels in plugins/hf_kernels/presets.py
     # from the Hugging Face Hub instead of the image's wheels; see plugins/hf_kernels/loader.py.

@@ -464,10 +464,12 @@ def test_flops_workloads_size_from_the_hf_checkpoint_of_either_config(quadratic_
     assert dp_schedule._calculate_workloads([1, 2, 3], config) == [11.0, 23.0, 36.0]
 
 
+@pytest.mark.parametrize("stem_weight", [0.0, 1.5])
 @pytest.mark.parametrize("dp_size", [1, 2])
-def test_forked_chains_pack_right_behind_the_chain_they_fork_from(dp_size):
+def test_forked_chains_pack_right_behind_the_chain_they_fork_from(dp_size, stem_weight):
     """--state-passing-fork-shared-prefix on the rollout side: a chain cut after the whole segments it shares with the
-    chain before it starts from that chain's state, so it must pack right behind it in the same micro-batch."""
+    chain before it starts from that chain's state, so it must pack right behind it in the same micro-batch. Under
+    --state-passing-fork-stem-weight each token it left out also counts toward the cap, in the pair and the packing."""
     segment, cap = 4, 47
     fresh = itertools.count(1000)  # tokens no other chain has, so each common prefix is exactly the shared part
 
@@ -492,7 +494,11 @@ def test_forked_chains_pack_right_behind_the_chain_they_fork_from(dp_size):
             global_batch_size=4,
             delay_split_train_data_by_dp=False,
             enable_sample_ownership_checker=False,
-            raw_fsdp=SimpleNamespace(state_passing_fork_shared_prefix=True, state_passing_segment_length=segment),
+            raw_fsdp=SimpleNamespace(
+                state_passing_fork_shared_prefix=True,
+                state_passing_segment_length=segment,
+                state_passing_fork_stem_weight=stem_weight,
+            ),
         )
     )
 
@@ -503,9 +509,12 @@ def test_forked_chains_pack_right_behind_the_chain_they_fork_from(dp_size):
         for index, fork, tokens in zip(shard["sample_indices"], shard["gdn_forks"], shard["tokens"], strict=True):
             forks[index] = fork
             assert tokens == rows[index][1][fork:]
+            # the batch-global lengths the trainer gets stay the tokens, not the packer's weights
+            assert shard["total_lengths"][index] == len(tokens)
     # b: 13 shared tokens round down to 12; d: 18 shared, but its first response token is at 10, so 8; f: 30 + 30 - 12
     # physical tokens exceed the cap; x..w: the disjoint pairs (x, y) and (z, w) leave out 16, more than (y, z)'s 12
-    assert [forks[index] for index in range(len(rows))] == [0, 12, 0, 8, 0, 0, 0, 8, 0, 8]
+    # with 1.5 per token left out, (a, b) weighs 30 + 18 > 47 and stays whole
+    assert [forks[index] for index in range(len(rows))] == [0, 0 if stem_weight else 12, 0, 8, 0, 0, 0, 8, 0, 8]
     for shard in shards:
         for micro_batch in shard["micro_batch_indices"]:
             for position, row in enumerate(micro_batch):
@@ -513,5 +522,5 @@ def test_forked_chains_pack_right_behind_the_chain_they_fork_from(dp_size):
                     before = shard["sample_indices"][micro_batch[position - 1]] if position else None
                     assert before == shard["sample_indices"][row] - 1
     if dp_size == 1:
-        # both pairs of rollout 3 share one micro-batch
-        assert any(len(micro_batch) == 4 for micro_batch in shards[0]["micro_batch_indices"])
+        # both pairs of rollout 3 share one micro-batch with 18 + 26 tokens, not with their stems weighed: 30 + 38
+        assert any(len(micro_batch) == 4 for micro_batch in shards[0]["micro_batch_indices"]) == (not stem_weight)

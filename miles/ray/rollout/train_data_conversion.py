@@ -498,17 +498,26 @@ def split_train_data_by_dp_scheduled_raw(
         data = _fill_sparse_opd_steps(args, data, dp_size=train_parallel_config.dp_size, rollouts=global_batch_size)
     # the trainer-side split under --delay-split-train-data-by-dp has no rollout-side backend config and cuts nothing
     fsdp = None if args.delay_split_train_data_by_dp else args.raw_fsdp
+    stem_weight = 0.0
     if fsdp is not None and fsdp.state_passing_fork_shared_prefix:
+        stem_weight = fsdp.state_passing_fork_stem_weight
         data = _fork_shared_prefixes(
-            data, segment_length=fsdp.state_passing_segment_length, cap=args.max_tokens_per_gpu
+            data,
+            segment_length=fsdp.state_passing_segment_length,
+            cap=args.max_tokens_per_gpu,
+            stem_weight=stem_weight,
         )
     total_lengths = [len(t) for t in data["tokens"]]
     data["total_lengths"] = total_lengths
+    # --state-passing-fork-stem-weight: the packer weighs a cut chain's stem as the pair condition does
+    weights = total_lengths
+    if stem_weight:
+        weights = [n + round(stem_weight * fork) for n, fork in zip(total_lengths, data["gdn_forks"], strict=True)]
 
     partitions, micro_batch_indices, num_microbatches, num_rollouts = build_dp_schedule(
         args,
         train_parallel_config,
-        total_lengths,
+        weights,
         global_batch_size=global_batch_size,
         rollout_indices=data["rollout_ids"],
         gdn_forks=data.get("gdn_forks"),
@@ -545,13 +554,15 @@ def split_train_data_by_dp_scheduled_raw(
     return shards
 
 
-def _fork_shared_prefixes(data: dict[str, Any], *, segment_length: int, cap: int) -> dict[str, Any]:
+def _fork_shared_prefixes(
+    data: dict[str, Any], *, segment_length: int, cap: int, stem_weight: float
+) -> dict[str, Any]:
     """--state-passing-fork-shared-prefix: in each rollout, the disjoint pairs of consecutive chains that leave out the
     most tokens. The second chain of a pair leaves out the whole segments of its common prefix with the first, up to
     the position whose logits give its first response token, so its loss rows, masks and teacher rows stay; the pair
     packs into one micro-batch of at most ``cap`` tokens (``build_dp_schedule``), where the second chain starts from
-    the state the first has after them (``state_passing_packing_kwargs``). ``gdn_forks`` holds what each chain left
-    out."""
+    the state the first has after them (``state_passing_packing_kwargs``). Each token left out counts ``stem_weight``
+    toward the cap, as the stem is scanned again for that state. ``gdn_forks`` holds what each chain left out."""
     tokens = data["tokens"]
     forks = [0] * len(tokens)
     rows_of_rollout: dict[int, list[int]] = {}
@@ -571,7 +582,7 @@ def _fork_shared_prefixes(data: dict[str, Any], *, segment_length: int, cap: int
             ):
                 n += 1
             cut = n * segment_length
-            cuts.append(cut if cut > 0 and len(a) + len(b) - cut <= cap else 0)
+            cuts.append(cut if cut > 0 and len(a) + len(b) - cut + stem_weight * cut <= cap else 0)
         # best[k]: the most the first k rows leave out
         best = [0, 0]
         for k in range(2, len(rows) + 1):
