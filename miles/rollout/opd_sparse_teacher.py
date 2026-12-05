@@ -326,6 +326,16 @@ def _digest(tokens: list[int]) -> bytes:
     return hashlib.sha256(np.asarray(tokens, np.int64).tobytes()).digest()
 
 
+def _digests(tokens: list[int], ends: dict[int, int]) -> dict[int, bytes]:
+    """``_digest(tokens[:end])`` for each ``key: end`` of ``ends``, whose ends ascend, in one pass over ``tokens``:
+    SHA-256 hashes a stream, so each prefix's digest goes on from the previous one's."""
+    digests, stream, done = {}, hashlib.sha256(), 0
+    for key, end in ends.items():
+        stream.update(np.asarray(tokens[done:end], np.int64).tobytes())
+        digests[key], done = stream.copy().digest(), end
+    return digests
+
+
 class SourceScores:
     """The teacher rows of one source's calls, scored while its attempt runs (``--opd-teacher-incremental`` of
     ``examples/on_policy_distillation/native_attempt.py``) with the request, teacher and slots ``reward_func`` would
@@ -422,13 +432,16 @@ async def _score_chain(args: Namespace, sample: Sample, url: str, early: dict | 
     calls = sample.metadata["opd_calls"]
     if [p for _, start, end in calls for p in range(start, end)] != targets:
         raise ValueError(f"attempt {attempt}: its calls' tokens are not its loss-mask ones")
+    # the IDs early's calls were scored on, all in one thread hop: in loss-mask order their ends ascend
+    ends = {call_index: end for call_index, _, end in calls if call_index in (early or {})}
+    digests = await asyncio.to_thread(_digests, sample.tokens, ends) if ends else {}
 
     rows = [EMPTY_ROWS]
     for block in _blocks(args, calls, early):
         call_index, start, end = block[0]
         if early is not None and call_index in early:
             digest, early_start, call_rows = early[call_index]
-            if (digest, early_start) != (await asyncio.to_thread(_digest, sample.tokens[:end]), start):
+            if (digest, early_start) != (digests[call_index], start):
                 raise ValueError(f"attempt {attempt} call {call_index}: scored on other IDs than its chain's")
             if call_rows is None:
                 return False

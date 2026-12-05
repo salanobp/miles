@@ -753,6 +753,23 @@ def test_a_teacher_row_with_a_nan_never_reaches_the_trainer(caplog):
     assert lines[0]["client_request_id"] != lines[1]["client_request_id"]
 
 
+def test_a_call_scored_while_its_attempt_ran_on_other_ids_than_its_chains_ends_the_run():
+    chains, teacher_by_position = _attempt()
+    # the first chain's calls as SourceScores keeps them: call 0 on its IDs, call 1 on IDs that differ after call 0
+    other = list(chains[0].tokens)
+    other[12] += 1
+    rows = opd_sparse_teacher.EMPTY_ROWS
+    early = {
+        0: (opd_sparse_teacher._digest(chains[0].tokens[:8]), 5, rows),
+        1: (opd_sparse_teacher._digest(other), 10, rows),
+    }
+    opd_sparse_teacher.early_rows[ATTEMPT] = None, early
+    requests = []
+    with pytest.raises(NonRetryableError, match="call 1: scored on other IDs than its chain's"):
+        _score(chains, teacher_by_position, requests=requests)
+    assert requests == [] and opd_sparse_teacher.early_rows == {}
+
+
 def test_a_request_halted_after_it_was_sent_logs_one_failed_try(caplog):
     chains, teacher_by_position = _attempt()
     requests = []
