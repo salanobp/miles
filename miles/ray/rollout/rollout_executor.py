@@ -1,8 +1,10 @@
 import asyncio
+import contextvars
 import logging
 import time
 from collections import defaultdict
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any, TypeVar
@@ -81,6 +83,8 @@ _DATA_SOURCE_DIRNAME = "data_source"
 _GENERATE_ROLLOUT_DIRNAME = "generate_rollout"
 _EVAL_GENERATE_ROLLOUT_DIRNAME = "eval_generate_rollout"
 _EXECUTOR_DIRNAME = "executor"
+# the train data pack, on its own thread: in asyncio's default pool it would wait behind the attempts' file reads
+_PACK_EXECUTOR = ThreadPoolExecutor(1)
 
 
 class RolloutExecutor(DedicatedRpcLoopWorker):
@@ -287,17 +291,25 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
             timer_prefix += f"{rollout_id}/"
         with SampleOwnershipRecorder.suppress_drop_logging() if replay is not None else nullcontext():
             with timer(f"{timer_prefix}train_data_pack"):
-                train_data = convert_samples_to_train_data(
-                    self.args,
-                    data,
-                    metadata=metadata,
-                    custom_convert_samples_to_train_data_func=self.custom_convert_samples_to_train_data_func,
-                    custom_reward_post_process_func=self.custom_reward_post_process_func,
-                )
-                if not self.args.delay_split_train_data_by_dp:
-                    shards = split_train_data_by_dp(
+
+                def pack():
+                    train_data = convert_samples_to_train_data(
+                        self.args,
+                        data,
+                        metadata=metadata,
+                        custom_convert_samples_to_train_data_func=self.custom_convert_samples_to_train_data_func,
+                        custom_reward_post_process_func=self.custom_reward_post_process_func,
+                    )
+                    if self.args.delay_split_train_data_by_dp:
+                        return train_data, None
+                    return train_data, split_train_data_by_dp(
                         self.args, train_data, self._train_parallel_configs_of_model_id[trainer_model_id]
                     )
+
+                # off the loop, which the next rollout's start waits for; in this context, for its context variables
+                train_data, shards = await asyncio.get_running_loop().run_in_executor(
+                    _PACK_EXECUTOR, contextvars.copy_context().run, pack
+                )
             sample_indices = train_data.get("sample_indices")
             store = object_store.get_instance()
             # Off the loop: the fully-async producer keeps generating on it.

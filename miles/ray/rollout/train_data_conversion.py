@@ -561,12 +561,16 @@ def _fork_shared_prefixes(data: dict[str, Any], *, segment_length: int, cap: int
         # cuts[k]: what rows[k] leaves out when it pairs with rows[k - 1]
         cuts = [0]
         for first, second in itertools.pairwise(rows):
-            a, b = torch.as_tensor(tokens[first]), torch.as_tensor(tokens[second])
-            common = min(len(a), len(b))
-            differs = (a[:common] != b[:common]).nonzero()
-            if len(differs):
-                common = int(differs[0])
-            cut = min(common, len(b) - int(data["response_lengths"][second]) - 1) // segment_length * segment_length
+            # the whole segments both share, up to the first response token's position: compared segment by segment
+            # on the lists, without a tensor of each whole chain
+            a, b = tokens[first], tokens[second]
+            limit = min(len(a), len(b), len(b) - int(data["response_lengths"][second]) - 1)
+            n = 0
+            while (n + 1) * segment_length <= limit and (
+                a[n * segment_length : (n + 1) * segment_length] == b[n * segment_length : (n + 1) * segment_length]
+            ):
+                n += 1
+            cut = n * segment_length
             cuts.append(cut if cut > 0 and len(a) + len(b) - cut <= cap else 0)
         # best[k]: the most the first k rows leave out
         best = [0, 0]
