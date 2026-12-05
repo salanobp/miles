@@ -1,4 +1,6 @@
+import json
 import logging
+import time
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from functools import partial
@@ -19,6 +21,7 @@ from miles.backends.training_utils.data.rollout import (
 )
 from miles.backends.training_utils.loss.hub.logit_processors import get_rollout_topk_mismatch
 from miles.backends.training_utils.loss.hub.response_layout import response_layout_type
+from miles.backends.training_utils.loss.hub.sparse_reverse_kl import TOP_K
 from miles.backends.training_utils.loss.objective import (
     compute_advantages_and_returns,
     count_loss_tokens,
@@ -51,6 +54,8 @@ from miles.utils.profile_utils import TrainProfiler
 from miles.utils.timer import Timer, inverse_timer, timer
 
 logger = logging.getLogger(__name__)
+# the last mem_micro line's wall clock and allocator counters, across steps and rollouts, and its one warning
+_mem_micro = {"t": None, "retries": None, "frees": None, "warned": False}
 
 FORWARD_ONLY_KEYS = [
     "tokens",
@@ -341,7 +346,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
                 should_log=state.is_metrics_rank,
             )
 
-        self._forward_backward_steps(runner, data_iterator, num_microbatches, finish_step=apply_step)
+        self._forward_backward_steps(
+            runner, data_iterator, num_microbatches, finish_step=apply_step, rollout_id=rollout_id
+        )
 
     def _forward_backward_steps(
         self,
@@ -350,6 +357,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
         num_microbatches: list[int],
         *,
         finish_step: Callable[[int, list[dict]], None],
+        rollout_id: int | None = None,
     ) -> None:
         args = self.args
         num_step_tokens = _count_step_loss_tokens(args, data_iterator, num_microbatches)
@@ -357,6 +365,55 @@ class TorchNativeTrainRayActor(TrainRayActor):
         empty_steps = num_step_tokens.eq(0).tolist()
         data_iterator.reset()
         keys = TRAIN_KEYS + SAMPLING_MASK_KEYS if args.use_sampling_support_replay else TRAIN_KEYS
+
+        def log_memory(phase: str, step_id: int, micro: int | None, n_micro: int, batch: dict | None) -> None:
+            # one line per rank from the allocator's host-side counters and the batch's host metadata, with no sync;
+            # the peaks restart here, so the next line holds those of what is launched after this one
+            try:
+                record = {
+                    "ts": time.time(),
+                    "rank": dist.get_rank(),
+                    "rollout_id": rollout_id,
+                    "step_id": step_id,
+                    "micro": micro,
+                    "n_micro": n_micro,
+                    "phase": phase,
+                    "max_alloc_gib": torch.cuda.max_memory_allocated() / 2**30,
+                    "max_reserved_gib": torch.cuda.max_memory_reserved() / 2**30,
+                }
+                torch.cuda.reset_peak_memory_stats()
+                now, stats, last = time.monotonic(), torch.cuda.memory_stats(), dict(_mem_micro)
+                _mem_micro.update(t=now, retries=stats["num_alloc_retries"], frees=stats["num_device_free"])
+                record.update(
+                    wall_s=None if last["t"] is None else now - last["t"],
+                    reserved_gib=torch.cuda.memory_reserved() / 2**30,
+                    alloc_gib=torch.cuda.memory_allocated() / 2**30,
+                    d_alloc_retries=None if last["t"] is None else _mem_micro["retries"] - last["retries"],
+                    d_device_free=None if last["t"] is None else _mem_micro["frees"] - last["frees"],
+                )
+                if batch is not None:
+                    forks = batch.get("gdn_forks") or []
+                    lengths = [len(tokens) for tokens in batch["unconcat_tokens"]]
+                    record.update(
+                        fork_pairs=sum(1 for fork in forks if fork),
+                        stem_tokens=sum(forks),
+                        tokens=sum(lengths),
+                        n_chains=len(lengths),
+                        max_chain=max(lengths, default=0),
+                        teacher_rows=sum(rows.size for rows in batch.get("teacher_top_ids") or []) // TOP_K,
+                    )
+                logger.info("mem_micro " + json.dumps(record))
+            except Exception:
+                # a hint only: the step goes on without its lines
+                if not _mem_micro["warned"]:
+                    _mem_micro["warned"] = True
+                    logger.warning("mem_micro logging failed, no more warnings", exc_info=True)
+
+        def logged(batches: Iterator[dict], step_id: int, n_micro: int) -> Iterator[dict]:
+            for micro, batch in enumerate(batches):
+                yield batch
+                # asked for the next micro-batch, or for none: the host has launched this one's forward and backward
+                log_memory("micro", step_id, micro, n_micro, batch)
 
         for step_id, microbatches in enumerate(num_microbatches):
             if empty_steps[step_id]:
@@ -367,12 +424,16 @@ class TorchNativeTrainRayActor(TrainRayActor):
                     data_iterator.get_next(["loss_masks"])
                 continue
             runner.zero_grad()
+            # the peak between the steps (weight update, scoring passes) stays out of micro-batch 0's line
+            log_memory("vor_schritt", step_id, None, microbatches, None)
             progress = tqdm(range(microbatches), desc="actor_train", disable=dist.get_rank() != 0)
             batches = self._fetch_batches(self.prof.iterate_train_actor(progress), data_iterator, keys)
             losses_reduced = runner.forward_backward_step(
-                batches, partial(_step_loss, args, microbatches, num_step_tokens[step_id])
+                logged(batches, step_id, microbatches),
+                partial(_step_loss, args, microbatches, num_step_tokens[step_id]),
             )
             finish_step(step_id, losses_reduced)
+            log_memory("optimizer", step_id, None, microbatches, None)
         # free the last step's gradients before the log-prob passes and the weight sync hold device memory
         runner.zero_grad()
 
