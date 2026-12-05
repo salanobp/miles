@@ -127,7 +127,7 @@ async def generate_and_rm(
             sink.attempt_end(sample)
     # back from its student, the reward below being teacher work under --opd-cohort-overlap
     if (cohort := COHORT.get()) is not None:
-        cohort.student_done()
+        cohort.student_done(input_sample_index)
 
     # TODO change to `if not args.group_rm: do reward model` for more clarity after the refactor below
     # for the rm that need the whole group, we will not do the rm here

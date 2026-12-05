@@ -16,6 +16,7 @@ from fastapi.responses import JSONResponse
 from examples.on_policy_distillation import native_attempt, native_pool
 from miles.rollout import opd_sparse_teacher
 from miles.rollout.base_types import GenerateFnInput
+from miles.rollout.cohort import COHORT, Cohort
 from miles.utils.file_utils import atomic_write_text
 from miles.utils.http_utils import find_available_port
 from miles.utils.retry_utils import NonRetryableError
@@ -622,6 +623,48 @@ def test_attempts_started_at_once_spread_over_the_students_and_withdraw_tickets_
     assert all(isinstance(outcome, asyncio.CancelledError) for outcome in asyncio.run(run()))
     assert sorted(students) == [0, 0, 1, 1] and native_attempt._students == [0, 0]
     assert not any((tmp_path / "tickets").iterdir()) and not any((tmp_path / "stop").iterdir())
+
+
+def test_an_attempt_whose_agent_ended_is_back_from_its_student_once_and_keeps_its_record_through_the_abort(
+    tmp_path, monkeypatch
+):
+    """Once its pool marks its agent's end, an attempt counts back from its student while its cleanup and pack go on:
+    the abort that ends the rollout's student phase then neither withdraws it nor drops its done record, and the
+    report after its pack counts no more."""
+    for directory in ("tickets", "done", "stop", "agent_end", "pools"):
+        (tmp_path / directory).mkdir()
+    monkeypatch.setattr(native_attempt, "_students", [])
+    state = SimpleNamespace(args=SimpleNamespace(opd_native_dir=str(tmp_path), opd_native_students=1), aborted=False)
+    record = {"caller": native_attempt.CALLER, "attempt_path": str(tmp_path / "attempt")}
+
+    async def run():
+        cohort = Cohort(0)
+        cohort.drawn = 1
+        COHORT.set(cohort)
+        sample = Sample(index=3, metadata={"family": "r2e_gym", "task_id": "t"})
+        attempt = asyncio.ensure_future(native_attempt.run_attempt(state, sample, None))
+
+        async def claimed() -> Path:
+            while not (tickets := sorted((tmp_path / "tickets").glob("[!.]*.json"))):
+                await asyncio.sleep(0.05)
+            return tickets[0]
+
+        # the pool's mark on the ticket the attempt wrote, named by its stem as the pool takes it
+        ticket = await asyncio.wait_for(claimed(), 5)
+        native_pool.mark_agent_end(tmp_path, ticket.stem, json.loads(ticket.read_text())["caller"])
+        await asyncio.wait_for(asyncio.shield(cohort.students_back), 5)
+        assert native_attempt._students == [0]
+        # the rollout aborts its students, and the attempt polls at least once before its done record
+        state.aborted = True
+        await asyncio.sleep(2.5)
+        (tmp_path / "done" / "3.json").write_text(json.dumps(record))
+        returned = await asyncio.wait_for(attempt, 5)
+        cohort.student_done(sample.index)
+        return returned, cohort
+
+    returned, cohort = asyncio.run(run())
+    assert returned == record and cohort.reported == {3} and native_attempt._students == [0]
+    assert not any((tmp_path / "stop").iterdir())
 
 
 def test_an_error_outside_the_attempts_records_ends_the_run(tmp_path, monkeypatch):

@@ -15,6 +15,8 @@ Its workers start as the pipeline's own bounded steps (``ResourcePool``, 1 core 
   heartbeat; an attempt stops once the pool's reads have found its caller's heartbeat missing, older than 60 s or
   another caller's for over 20 s without a fresh read between, so that a single failed read on Lustre does not stop it.
 - ``stop/<sample_index>`` holding the caller: stops that attempt.
+- ``agent_end/<name>.json`` holding the caller: the attempt's worker is dead, so its agent calls its student no more;
+  written before its native cleanup and done record.
 - ``done/<name>.json``: written after the work's native cleanup; an attempt's names its ``attempt_path`` with a
   ``result.json`` (one is recovered as timeout or infrastructure_error when the worker left none) and its ``calls``
   (``attempt_outcome``), or none when the attempt never ran. A worker whose cleanup is not confirmed keeps its slot
@@ -242,6 +244,12 @@ def free_slot_beyond_preemption(pools: Path) -> bool:
     return False
 
 
+def mark_agent_end(native: Path, name: str, caller: str) -> None:
+    """Named as ``publish`` names the done record: miles counts the attempt back from its student from here, while its
+    cleanup and pack go on (native_attempt)."""
+    (native / "agent_end" / f"{name}.json").write_text(caller)
+
+
 def pool_budget(allocation: dict):
     """The workers an allocation of physical cores holds: one worker is 1 core and 8 GiB, the executor keeps 4 cores
     and 16 GiB, at most 48 workers; ``-c 104 --mem 400G`` (52 cores, 409600 MiB) holds all 48."""
@@ -286,7 +294,7 @@ def main():
         coordinator = WorkerLimits(len(step["affinity"]), int(step["step_memory_max"]) // 2**20)
         job = f"{job}.{os.environ['SLURM_STEP_ID']}"
     running = native / "running" / job
-    for directory in ("tickets", "done", "stop", "pools", "readiness"):
+    for directory in ("tickets", "done", "stop", "agent_end", "pools", "readiness"):
         (native / directory).mkdir(parents=True, exist_ok=True)
     running.mkdir(parents=True)
     allocation = allocation_limits()
@@ -409,6 +417,7 @@ def main():
             return {"ok": ok, "status": item.get("status"), "evidence": str(work.evidence), "exitcode": exitcode}
         if runner._record_start_refused(work.dispatch) is not None:
             return {"end_state": None, "reason": "step_start_refused"}
+        mark_agent_end(native, work.name, ticket["caller"])
         waited = time.monotonic()
         wait(warm)
         waited = time.monotonic() - waited

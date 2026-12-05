@@ -27,6 +27,7 @@ from pathlib import Path
 from examples.on_policy_distillation.native_read import _read_attempt, pack, recorded_answer
 from miles.rollout.agentic.agent_function import call_agent_function
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
+from miles.rollout.cohort import COHORT
 from miles.rollout.opd_sparse_teacher import SourceScores, drop_targets, early_rows
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.file_utils import atomic_write_text
@@ -171,7 +172,8 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
     )
     # counted before the first await, so that the next attempt picks its student by it
     _students[student] += 1
-    stopped = False
+    stopped = ended = False
+    agent_end, done = native / "agent_end" / name, native / "done" / name
     try:
         await asyncio.shield(write)
         if scores is not None:
@@ -179,15 +181,25 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
         checked = usable = time.monotonic()
         while True:
             await asyncio.sleep(2)
-            done = native / "done" / name
-            if await asyncio.to_thread(done.exists):
+            # in one thread hop, as asyncio's default pool is busy with the attempts' reads
+            agent_ended, finished = await asyncio.to_thread(
+                lambda: (not ended and agent_end.exists() and agent_end.read_text() == CALLER, done.exists())
+            )
+            if agent_ended:
+                # its worker is dead: back from its student, while its cleanup and pack go on; the rollout's abort of
+                # its students at the end of their phase does not stop it anymore
+                ended = True
+                _students[student] -= 1
+                if (cohort := COHORT.get()) is not None:
+                    cohort.student_done(sample.index)
+            if finished:
                 record = json.loads(await asyncio.to_thread(done.read_text))
                 if record.get("caller") == CALLER:
                     if stopped or record.get("attempt_path") is None:
                         logger.warning("Native attempt %s did not run to its end: %s", sample.index, record)
                         return None
                     return record
-            if state.aborted and not stopped:
+            if state.aborted and not stopped and not ended:
                 if _withdraw(native, ticket, sample.index):
                     return None
                 stopped = True
@@ -217,7 +229,8 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
         _withdraw(native, ticket, sample.index)
         raise
     finally:
-        _students[student] -= 1
+        if not ended:
+            _students[student] -= 1
 
 
 async def generate(input: GenerateFnInput) -> GenerateFnOutput:

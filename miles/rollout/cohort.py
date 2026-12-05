@@ -14,12 +14,16 @@ class Cohort:
 
     def __init__(self, rollout_id: int) -> None:
         loop = asyncio.get_running_loop()
-        self.rollout_id, self.drawn, self.reported, self.teacher_gate = rollout_id, 0, 0, None
+        self.rollout_id, self.drawn, self.teacher_gate = rollout_id, 0, None
+        # the sample indices back from their students
+        self.reported: set[int] = set()
         self.students_back, self.students_done, self.teacher_done = (loop.create_future() for _ in range(3))
 
-    def student_done(self) -> None:
-        self.reported += 1
-        if self.reported == self.drawn and not self.students_back.done():
+    def student_done(self, index: int) -> None:
+        """Sample ``index`` is back from its student; once its generate function reported it, as when its agent
+        ended, the report after it returns counts no more."""
+        self.reported.add(index)
+        if len(self.reported) == self.drawn and not self.students_back.done():
             self.students_back.set_result(None)
 
     def end(self, error: BaseException | None = None) -> None:

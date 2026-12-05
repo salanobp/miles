@@ -28,6 +28,10 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     assert not args.opd_cohort_overlap or (
         args.update_weights_interval == 1 and not args.colocate and not args.fully_async
     ), "--opd-cohort-overlap needs --update-weights-interval 1, without --colocate and --fully-async"
+    # logprobs recomputed at a rollout's end would come from its students after the next update
+    assert not (
+        args.opd_cohort_overlap and args.recompute_logprobs_via_prefill
+    ), "--opd-cohort-overlap does not support --recompute-logprobs-via-prefill"
     validate_async_off_policy_correction(args)
     capability = init_orchestration_script(startup_info, disposer=disposer)
     trainer_handles = create_trainer_handles(
