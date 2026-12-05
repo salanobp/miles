@@ -59,6 +59,7 @@ class _Provider(TorchNativeTrainRayActor):
     def __init__(self):
         self.args = SimpleNamespace(
             micro_batch_size=1,
+            colocate=False,
             offload_train=False,
             debug_rollout_only=False,
             data_pad_size_multiplier=1,
