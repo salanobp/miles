@@ -113,13 +113,18 @@ def command_loop(path: Path) -> bool:
     row among the model's commands."""
     commands = []
     for tool in sorted(path.glob("tool_*.json"), key=lambda p: int(p.stem[5:])):
-        function = json.loads(tool.read_text())["call"].get("function")
+        try:
+            function = json.loads(tool.read_text())["call"].get("function")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            # only logged: an unreadable record counts as no command rather than costing the attempt its targets
+            commands.append(None)
+            continue
         if function is None:
             # the harness's own records, not tool calls of the model
             continue
         try:
             arguments = json.loads(function.get("arguments"))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, AttributeError):
             arguments = {}
         command = arguments.get("command") if isinstance(arguments, dict) else None
         commands.append((command.strip() or None) if isinstance(command, str) else None)
