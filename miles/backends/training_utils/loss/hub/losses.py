@@ -530,9 +530,19 @@ def sparse_reverse_kl_loss_function(
 ) -> tuple[torch.Tensor, dict[str, torch.Tensor]]:
     """Under ``--loss-type sparse_reverse_kl`` the FSDP actor's output layer already returns each target row's reverse
     KL against its teacher row in place of the logits; the loss is their sum, which ``loss_function`` divides by the
-    step's target count."""
+    step's target count. Per attempt class (``opd_class``: completed, truncated, loop) it also logs the targets' share
+    and the classes' parts of that loss, which sum to it."""
     loss = logits.sum()
-    return loss, {"sparse_reverse_kl": loss.detach()}
+    log = {"sparse_reverse_kl": loss.detach()}
+    if batch.get("opd_class") is not None:
+        # the rows follow the samples in order, one per loss-mask one
+        rows = torch.stack([mask.sum() for mask in batch["loss_masks"]]).to(logits.device)
+        classes = torch.as_tensor(batch["opd_class"], device=logits.device).repeat_interleave(rows)
+        for index, name in enumerate(("completed", "truncated", "loop")):
+            mine = classes == index
+            log[f"opd_class/{name}/targets"] = mine.sum().to(loss.dtype)
+            log[f"opd_class/{name}/kl"] = logits.detach().reshape(-1)[mine].sum()
+    return loss, log
 
 
 def get_loss_function(args: Namespace, loss_fn: str | None = None) -> LossFunction:

@@ -107,6 +107,30 @@ def pack(calls) -> tuple[list[tuple[list[int], list[list[int]]]], dict]:
     return chains, counts
 
 
+def command_loop(path: Path) -> bool:
+    """The datasets' loop rule (rollout-pipeline operator/hh/datasets/build.py ``loop_flag``, on the executed tool
+    calls as eval_suite/golden_coding.py ``command_loop``): one command, or a period of two or three, three times in a
+    row among the model's commands."""
+    commands = []
+    for tool in sorted(path.glob("tool_*.json"), key=lambda p: int(p.stem[5:])):
+        function = json.loads(tool.read_text())["call"].get("function")
+        if function is None:
+            # the harness's own records, not tool calls of the model
+            continue
+        try:
+            arguments = json.loads(function.get("arguments"))
+        except (TypeError, ValueError):
+            arguments = {}
+        command = arguments.get("command") if isinstance(arguments, dict) else None
+        commands.append((command.strip() or None) if isinstance(command, str) else None)
+    return any(
+        None not in commands[i : i + p]
+        and commands[i : i + p] == commands[i + p : i + 2 * p] == commands[i + 2 * p : i + 3 * p]
+        for p in (1, 2, 3)
+        for i in range(len(commands) - 3 * p + 1)
+    )
+
+
 def _read_quietly(path: Path) -> None:
     """Reads ``path`` into the page cache for the code that reads it next; never raises."""
     try:
@@ -126,6 +150,7 @@ async def _read_attempt(record: dict) -> tuple[str | None, str | None, list, dic
     result = json.loads((path / "result.json").read_text())
     calls = list(recorded_calls(path))
     chains, counts = pack((index, prompt, output) for index, _, prompt, output in calls)
+    counts["loop"] = int(command_loop(path))
     end_state, damaged = result["status"], damage(calls, record, result)
     if "verify_timeout" in record and damaged is None:
         # the executor confirmed the worker's cleanup after its final verification gave no verdict in time

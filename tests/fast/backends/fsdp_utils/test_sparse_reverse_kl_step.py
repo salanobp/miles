@@ -295,6 +295,10 @@ def _native_attempts(path: Path) -> dict[int, Path]:
         [(call_index, output)] = ATTEMPT_CALLS[index]
         _record(path / str(index), call_index, prompt, output)
         paths[index] = _finish(path / str(index), end_state)
+    # attempt 13 ran one command three times in a row: the datasets' loop rule makes it a loop whatever ended it
+    calls = [{"type": "native_preparation"}] + [{"function": {"arguments": '{"command": "ls"}'}}] * 3
+    for index, call in enumerate(calls):
+        (path / "13" / f"tool_{index:04d}.json").write_text(json.dumps({"call": call}))
     return paths
 
 
@@ -526,6 +530,13 @@ def test_an_attempts_chains_train_in_one_update_with_rows_without_targets_fillin
     for result in results:
         logged, _ = result["logs"]
         assert abs(logged["sparse_reverse_kl"] - kl.item() / step_tokens[0]) <= 2e-5
+        # the classes' parts sum to the loss; the loop's targets are attempt 13's, the timed-out and truncated
+        # attempts' the truncated ones
+        classes = ("completed", "truncated", "loop")
+        assert abs(sum(logged[f"opd_class/{name}/kl"] for name in classes) - logged["sparse_reverse_kl"]) <= 2e-5
+        assert abs(sum(logged[f"opd_class/{name}/targets"] for name in classes) - 1) <= 1e-6
+        assert abs(logged["opd_class/loop/targets"] - len(ATTEMPT_CALLS[13][0][1]) / step_tokens[0]) <= 1e-6
+        assert logged["opd_class/completed/targets"] > 0 and logged["opd_class/truncated/targets"] > 0
 
 
 # ----------------------------- teacher scorer -----------------------------

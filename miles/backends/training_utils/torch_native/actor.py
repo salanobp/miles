@@ -77,6 +77,7 @@ TRAIN_KEYS = FORWARD_ONLY_KEYS + [
     "rollout_log_probs",
     *ROLLOUT_TOPK_KEYS,
     *TEACHER_ROW_KEYS,
+    "opd_class",
 ]
 SAMPLING_MASK_KEYS = ["rollout_sampling_mask_ids", "rollout_sampling_mask_offsets"]
 

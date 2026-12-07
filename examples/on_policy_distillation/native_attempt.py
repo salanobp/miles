@@ -270,6 +270,9 @@ async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
             damaged = f"unreadable: {type(error).__name__}: {error}"
             end_state, counts["calls"] = record.get("end_state"), len(record.get("calls") or [])
     trained = end_state in TRAINED_END_STATES and damaged is None and bool(chains)
+    # the attempt's class, whose share of the loss each step logs (sparse_reverse_kl_loss_function): 2 a loop of the
+    # datasets' rule whatever ended it, else 0 ended by the agent, verified or not, or 1 cut by a token or time budget
+    opd_class = 2 if counts.get("loop") else 0 if end_state in ("completed", "verifier_error") else 1
     logger.info(
         "opd_attempt_pack %s",
         json.dumps(
@@ -288,7 +291,7 @@ async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
     if not trained:
         # no teacher call and no target: with a set reward the row passes the rollout's filters as it is
         drop_targets(sample)
-        sample.metadata["end_state"], sample.reward = end_state, 0.0
+        sample.metadata["end_state"], sample.metadata["opd_class"], sample.reward = end_state, opd_class, 0.0
         return GenerateFnOutput(samples=sample)
 
     samples = []
@@ -299,7 +302,7 @@ async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
         chain.loss_mask = [0] * chain.response_length
         for _, start, end in calls:
             chain.loss_mask[start - prompt_length : end - prompt_length] = [1] * (end - start)
-        chain.metadata = {**sample.metadata, "opd_calls": calls, "end_state": end_state}
+        chain.metadata = {**sample.metadata, "opd_calls": calls, "end_state": end_state, "opd_class": opd_class}
         # the attempt's chains are one rollout: trained in the same update, or dropped together
         chain.rollout_id = sample.index
         # COMPLETED whatever ended the attempt: a TRUNCATED chain with its reward of 0 could be masked out of the loss

@@ -124,6 +124,7 @@ def test_a_timed_out_attempt_keeps_its_answered_calls_and_starts_a_new_chain_whe
         "mismatches": 1,
         "generated_tokens": 110 + 46 + 1 + 92,
         "extra_prefix_tokens": 209,
+        "loop": 0,
         "chains": 2,
     }
 
@@ -159,6 +160,7 @@ def test_a_call_without_generated_ids_adds_its_context_but_no_target(tmp_path):
         "mismatches": 0,
         "generated_tokens": 46,
         "extra_prefix_tokens": 0,
+        "loop": 0,
         "chains": 1,
     }
 

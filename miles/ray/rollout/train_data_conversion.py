@@ -60,6 +60,7 @@ ROLLOUT_DATA_VALUE_SPEC: dict[str, ValueSpec] = {
     "rollout_ids": ValueSpec(codec="ndarray", dtype="int64"),
     "gdn_forks": ValueSpec(codec="ndarray", dtype="int64"),
     "rollout_mask_sums": ValueSpec(codec="ndarray", dtype="int64"),
+    "opd_class": ValueSpec(codec="ndarray", dtype="int64"),
     "multimodal_train_inputs": ValueSpec(codec="ragged_tensor_dict"),
     "multimodal_inputs": ValueSpec(codec="msgpack_ragged"),
     "prompt": ValueSpec(codec="msgpack_ragged"),
@@ -107,6 +108,7 @@ SHARD_SAMPLE_KEYS = [
     "teacher_top_ids",
     "teacher_top_log_probs",
     "teacher_extra_log_probs",
+    "opd_class",
     "seq_witness_ids",
     "weight_versions",
     "adapter_slots",
@@ -282,6 +284,8 @@ def convert_samples_to_train_data(
             train_data[key] = [
                 getattr(sample, key)[: 0 if sample.remove_sample else None].reshape(-1) for sample in samples
             ]
+        # the attempt's class (examples/on_policy_distillation/native_attempt.py), whose loss share each step logs
+        train_data["opd_class"] = [sample.metadata.get("opd_class", 0) for sample in samples]
 
     x = metadata.get("dynamic_global_batch_size")
     assert args.use_dynamic_global_batch_size == (x is not None)
@@ -615,6 +619,7 @@ def _fill_sparse_opd_steps(args, data: dict[str, Any], *, dp_size: int, rollouts
         "sample_indices": lambda row: -1,
         "rollout_ids": lambda row: data["rollout_ids"][row],
         "rollout_mask_sums": lambda row: data["rollout_mask_sums"][row],
+        "opd_class": lambda row: 0,
         # teacher rows come one per target
         **{
             key: (lambda row, key=key: data[key][row][:0])
