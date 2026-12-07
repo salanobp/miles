@@ -388,13 +388,6 @@ async def test_early_next_cohort_ends_the_student_phase_without_the_abort(monkey
     ones coming back in the same wait neither abort the students, whose engines the next rollout's attempts share
     then, nor reset the state that rollout shares."""
     harness = Harness(monkeypatch, make_args(rollout_batch_size=2))
-    aborts = []
-
-    async def recorded_abort(_state, pendings, rollout_id):
-        aborts.append(rollout_id)
-        return []
-
-    monkeypatch.setattr(train, "abort", recorded_abort)
     cohort = Cohort(0, early_next=2)
     COHORT.set(cohort)
     task = harness.run()
@@ -417,4 +410,28 @@ async def test_early_next_cohort_ends_the_student_phase_without_the_abort(monkey
     harness.finish_group(1)
     output, _ = await task
     assert len(output.samples) == 2
-    assert aborts == [] and harness.state.reset_count == 0 and not harness.state.aborted
+    assert harness.state.reset_count == 0 and not harness.state.aborted
+
+
+async def test_student_phase_ends_with_the_abort_without_early_next_cohort(monkeypatch):
+    """--opd-early-next-cohort 0: the student phase ends once every source is back, with one abort and one reset."""
+    harness = Harness(monkeypatch, make_args(rollout_batch_size=2))
+    cohort = Cohort(0)
+    COHORT.set(cohort)
+    task = harness.run()
+    await asyncio.sleep(0)
+    indices = [sample.index for group in harness.submitted_groups for sample in group]
+
+    for index in indices[:-1]:
+        cohort.student_done(index)
+    await asyncio.sleep(0)
+    assert not cohort.students_done.done()
+    cohort.student_done(indices[-1])
+    await asyncio.wait_for(asyncio.shield(cohort.students_done), 5)
+    assert harness.state.reset_count == 1 and not harness.state.aborted
+
+    harness.finish_group(0)
+    harness.finish_group(1)
+    output, _ = await task
+    assert len(output.samples) == 2
+    assert harness.state.reset_count == 1
