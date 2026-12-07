@@ -44,6 +44,8 @@ logger = logging.getLogger(__name__)
 
 class FSDPTrainRayActor(TorchNativeTrainRayActor):
     backend_name = "fsdp"
+    # optimizer steps left out for a non-finite gradient norm since the actor started
+    _skipped_steps = 0
 
     @with_defer(lambda: Timer().start("train_wait"))
     def init(
@@ -394,11 +396,20 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
 
     def _apply_step(self) -> StepMetrics:
         grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.args.backend.clip_grad).full_tensor()
-        self.optimizer.step()
+        # a NaN or infinite norm, the same on every rank after its reduction, would carry into the weights and AdamW's
+        # moments: the step leaves them as they are and the next zero_grad drops its gradients; the schedule still
+        # advances, so the learning rate stays a function of the step
+        if torch.isfinite(grad_norm):
+            self.optimizer.step()
+        else:
+            self._skipped_steps += 1
         self.lr_scheduler.step()
         return StepMetrics(
             grad_norm=float(grad_norm.item()),
-            extra_metrics={f"lr-pg_{i}": group["lr"] for i, group in enumerate(self.optimizer.param_groups)},
+            extra_metrics={
+                **{f"lr-pg_{i}": group["lr"] for i, group in enumerate(self.optimizer.param_groups)},
+                "skipped_steps": self._skipped_steps,
+            },
         )
 
     def _create_ref_model(self, ref_load_path: str | None):
