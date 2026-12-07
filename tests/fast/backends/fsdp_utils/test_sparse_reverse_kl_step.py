@@ -708,14 +708,19 @@ def test_the_scorer_decodes_each_calls_rows_in_mask_order_and_logs_one_line_per_
     assert all(line["t_send"] <= line["t_headers"] <= line["t_done"] <= line["t_parsed"] for line in lines)
 
 
-def test_a_teacher_4xx_fails_the_whole_attempt_and_a_5xx_is_retried(caplog):
+def test_a_teacher_4xx_ends_the_attempt_at_the_rejected_call_and_a_5xx_is_retried(caplog):
     chains, teacher_by_position = _attempt()
     # the first chain's second call meets a 503 and is sent again; the second chain's call is rejected
     with caplog.at_level(logging.INFO, logger=opd_sparse_teacher.__name__):
         rewards, requests = _score(chains, teacher_by_position, statuses={14: [503], 9: [400]})
 
     assert rewards == [0.0, 0.0] and [len(r["input_ids"]) for r in requests] == [8, 14, 14, 9]
-    for chain in chains:
+    # the calls before the rejected one train as a truncated attempt: the whole first chain, the second nothing
+    kept, chain = chains
+    assert kept.status == Sample.Status.COMPLETED and not kept.remove_sample
+    assert kept.teacher_top_ids.shape == (sum(kept.loss_mask), 64)
+    assert [(c.metadata["end_state"], c.metadata["opd_class"]) for c in chains] == [("truncated", 1)] * 2
+    for chain in [chain]:
         assert chain.status == Sample.Status.FAILED and chain.remove_sample
         assert (chain.tokens, chain.loss_mask, chain.metadata["opd_calls"]) == ([0, 0], [0], [])
         assert chain.teacher_top_ids.shape == (0, 64) and chain.teacher_extra_log_probs.shape == (0, 34)
