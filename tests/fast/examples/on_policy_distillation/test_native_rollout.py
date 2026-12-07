@@ -19,6 +19,7 @@ import threading
 import time
 from collections import Counter
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import orjson
@@ -43,6 +44,7 @@ from miles.ray.rollout.rollout_data_conversion import postprocess_rollout_data
 from miles.ray.rollout.rollout_executor import RolloutExecutor
 from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data, split_train_data_by_dp
 from miles.rollout import opd_sparse_teacher
+from miles.rollout.base_types import GenerateFnInput
 from miles.utils import async_utils, object_store
 from miles.utils.args.custom_view import compute_custom_function_config
 from miles.utils.async_utils import with_disposer
@@ -53,11 +55,11 @@ from miles.utils.misc import SingletonMeta
 from miles.utils.orchestration_utils import ArgvOrchestratorStartupInfo
 from miles.utils.test_utils.mock_sglang_server import with_mock_server
 from miles.utils.test_utils.uvicorn_thread_server import UvicornThreadServer
-from miles.utils.types import Sample
+from miles.utils.types import Sample, SampleLineage
 
 # the attempts by the sample index the rollout draws: 0 ended in an infrastructure error after one answered call, 1
 # trains three chains (calls 2 and 3 start new ones), 2 lost the answer of its middle call, 3 is attempt 1 without its
-# last call and the teacher rejects its second chain, 4 never started, 5 has no answer with generated IDs, and 6 is
+# last call and the teacher rejects its second chain, so that it trains its first as a truncated attempt, 4 never started, 5 has no answer with generated IDs, and 6 is
 # attempt 3 without the rejection, whose first request meets a 503; 0 and 1 run the same task
 ATTEMPTS = 7
 TRAINED, REJECTED, NEVER_STARTED, RETRIED = 1, 3, 4, 6
@@ -327,6 +329,12 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
         if index in (TRAINED, RETRIED):
             assert all(chain.status == Sample.Status.COMPLETED and not chain.remove_sample for chain in chains)
             continue
+        if index == REJECTED:
+            # the calls before the rejected one train as a truncated attempt, the rejected chain nothing
+            kept, chains = chains[0], chains[1:]
+            assert kept.status == Sample.Status.COMPLETED and not kept.remove_sample
+            assert kept.metadata["opd_calls"] == [[0, 40, 43], [1, 73, 75]] and kept.tokens == CALLS[1][1] + [24, 25]
+            assert [(c.metadata["end_state"], c.metadata["opd_class"]) for c in (kept, *chains)] == [("truncated", 1)] * 2
         for chain in chains:
             assert (chain.tokens, chain.loss_mask, chain.metadata["opd_calls"]) == ([0, 0], [0], [])
             assert chain.status == Sample.Status.FAILED and chain.remove_sample
@@ -358,7 +366,7 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
         assert all(entry[3] for entry in answered[0] + answered[1])
 
     # the rollout side: eleven rows of seven attempts in one step, a filler row evens out the two DP ranks; every row's
-    # teacher rows are its targets, and only attempts 1 and 6 have any
+    # teacher rows are its targets, and only attempts 1, 3 and 6 have any
     train_data, shards = _split(monkeypatch, args, output)
     assert train_data["rollout_ids"] == [0, 1, 1, 1, 2, 3, 3, 4, 5, 6, 6]
     assert [shard["num_microbatches"] for shard in shards] == [[6], [6]]
@@ -375,10 +383,10 @@ def test_a_rollout_trains_on_every_attempt_it_drew_and_on_no_other(tmp_path, mon
             trained = np.asarray(tokens[len(tokens) - length :])[np.asarray(mask, bool)]
             assert np.asarray(top_ids).reshape(-1, TOP_K)[:, 0].tolist() == trained.tolist()
             if trained.size:
-                assert index in (TRAINED, RETRIED)
+                assert index in (TRAINED, REJECTED, RETRIED)
                 targets.extend(trained.tolist())
     assert sum(list(shard["sample_indices"]).count(-1) for shard in shards) == 1
-    assert sorted(targets) == sorted(token for *_, output in CALLS + CALLS[:3] for token in output)
+    assert sorted(targets) == sorted(token for *_, output in CALLS + CALLS[:3] + CALLS[:2] for token in output)
 
 
 def test_a_rollout_of_which_no_attempt_started_ends_the_run_before_its_split(tmp_path, monkeypatch):
@@ -489,7 +497,7 @@ def test_the_calls_missing_after_an_attempt_train_the_same_batch_sent_as_blocks_
     """Attempts 1, 3 and 6 answer one chain of calls 0 to 2, attempt 1 also call 3 in a chain of its own; the scoring
     while they run answers call 0 and sees no later call before their end. In blocks of up to 1024 rows each sends its
     calls 1 and 2 as one request: 6 trains on it, the teacher rejects those of 1 and 3, whose calls then go one by one,
-    3's answered, 1's call 2 rejected, which fails both its chains, as it does with each call sent alone."""
+    3's answered, 1's call 2 rejected, which cuts its attempt after call 1, as it does with each call sent alone."""
     monkeypatch.setattr("examples.on_policy_distillation.native_attempt.EARLY_CALL", 0)
     answered_calls = native_attempt._answered_calls
 
@@ -530,7 +538,7 @@ def test_the_calls_missing_after_an_attempt_train_the_same_batch_sent_as_blocks_
     assert opd_sparse_teacher.early_rows == {}
 
     # the same chains with the same teacher rows, Top-64 IDs and logprobs, specials and tail, and the same batch on
-    # each DP rank: 3 and 6 train all their targets, 1 none
+    # each DP rank: 3 and 6 train all their targets, 1 those of its calls before the rejected one
     for single_chains, chains in zip(_chains(single[1]), _chains(block[1]), strict=True):
         assert len(single_chains) == len(chains)
         for single_chain, chain in zip(single_chains, chains):
@@ -539,7 +547,10 @@ def test_the_calls_missing_after_an_attempt_train_the_same_batch_sent_as_blocks_
             for name in ("teacher_top_ids", "teacher_top_log_probs", "teacher_extra_log_probs"):
                 assert np.array_equal(getattr(single_chain, name), getattr(chain, name))
     samples = _chains(block[1])
-    assert [chain.loss_mask for chain in samples[TRAINED]] == [[0], [0]]
+    kept, dropped = samples[TRAINED]
+    assert kept.metadata["opd_calls"] == [[0, 40, 43], [1, 73, 75]] and not kept.remove_sample
+    assert kept.teacher_top_ids[:, 0].tolist() == [21, 22, 23, 24, 25] and kept.metadata["end_state"] == "truncated"
+    assert dropped.loss_mask == [0] and dropped.remove_sample
     for index in (REJECTED, RETRIED):
         [chain] = samples[index]
         assert chain.metadata["opd_calls"] == [[0, 40, 43], [1, 73, 75], [2, 95, 96]] and not chain.remove_sample
@@ -598,6 +609,86 @@ def test_the_calls_missing_after_an_attempt_train_the_same_batch_sent_as_blocks_
     assert (failed["sample_index"], failed["call_index"], failed["try"], failed["status"]) == (RETRIED, 0, 0, 503)
     assert failed["response_bytes"] > 0 and failed["t_send"] <= failed["t_headers"] <= failed["t_done"]
 
+
+
+def test_a_teacher_rejection_stops_the_running_attempt_and_trains_its_calls_before_the_rejected_one_as_truncated(
+    tmp_path, monkeypatch
+):
+    """With ``--opd-teacher-incremental`` the teacher answers call 0 of the running attempt and rejects call 1: the
+    generate function asks the attempt's pool to stop it by the caller's stop file, as ``native_pool.supervise`` reads
+    it, and its pool's done record after the stop trains call 0 as a truncated attempt; call 1 and the chain of call 2
+    train nothing, and call 2 never goes to the teacher."""
+    native, path = tmp_path / "native", tmp_path / "attempt"
+    for directory in ("tickets", "done", "stop", "running/job-1"):
+        (native / directory).mkdir(parents=True)
+    path.mkdir()
+    for call_index, prompt, output in CALLS[:3]:
+        _record(path, call_index, prompt, output)
+    done = native / "done" / "0.json"
+
+    def executor():
+        """Takes the ticket as ``native_pool`` does; the worker runs until the caller's stop file, then the pool's
+        cleanup recovers its result as an infrastructure error and publishes the done record."""
+        claim = native / "running" / "job-1" / "0.json"
+        while not (native / "tickets" / "0.json").exists():
+            time.sleep(0.1)
+        os.rename(native / "tickets" / "0.json", claim)
+        claimed = {**json.loads(claim.read_text()), "attempt_path": str(path)}
+        atomic_write_text(claim, json.dumps(claimed))
+        stop, deadline = native / "stop" / "0", time.monotonic() + 60
+        while not (stop.exists() and stop.read_text().strip() == claimed["caller"]) and time.monotonic() < deadline:
+            time.sleep(0.1)
+        stopped = stop.exists()
+        _finish(path, "infrastructure_error" if stopped else "completed", output_tokens=6)
+        outcome = {"stop_reason": "stopped" if stopped else None, **_done(path)}
+        atomic_write_text(done, json.dumps({**claimed, "name": "0", "job": "job-1", "host": "stand-in", **outcome}))
+        claim.unlink()
+
+    monkeypatch.setattr(native_attempt, "_students", [0])
+    # the reward function's own arguments are these
+    monkeypatch.setattr(native_attempt, "compute_custom_function_config", lambda args, function: args)
+    opd_sparse_teacher._teacher_slots.cache_clear()
+    answered = []
+    app = _teacher(answered, threading.Event(), rejects=lambda salt, tokens, start: TOOL_1[0] in tokens)
+    teacher = UvicornThreadServer(app, host="127.0.0.1", port=find_available_port(27000))
+    args = SimpleNamespace(
+        opd_native_dir=str(native),
+        opd_native_students=1,
+        opd_teacher_incremental=True,
+        custom_rm_path=None,
+        rm_url=f"{teacher.url}/generate",
+        opd_teacher_urls=None,
+        opd_teacher_replica_url=None,
+        opd_teacher_token_budgets=None,
+        opd_teacher_concurrency=1,
+        opd_teacher_catchup_block_rows=0,
+        sglang_router_request_timeout_secs=60,
+    )
+    sample = Sample(index=0, metadata={"family": "r2e_gym", "task_id": "t"})
+    sample.lineage = SampleLineage(source_sample_index=0, output_index=0, output_count=1)
+    generate_input = GenerateFnInput(
+        state=SimpleNamespace(args=args, aborted=False), sample=sample, sampling_params={}, evaluation=False
+    )
+    teacher.start()
+    threading.Thread(target=executor, daemon=True).start()
+
+    async def run():
+        chains = (await native_attempt.generate(generate_input)).samples
+        await opd_sparse_teacher.reward_func(args, chains)
+        return chains
+
+    try:
+        kept, dropped = asyncio.run(run())
+    finally:
+        teacher.stop()
+    assert (native / "stop" / "0").read_text() == native_attempt.CALLER
+    assert json.loads(done.read_text())["stop_reason"] == "stopped" and opd_sparse_teacher.early_rows == {}
+    assert [entry[:3] for entry in answered] == [("0", 43, 200), ("0", 75, 400)]
+    assert kept.tokens == SYSTEM + [21, 22, 23] and kept.metadata["opd_calls"] == [[0, 40, 43]]
+    assert kept.loss_mask == [1, 1, 1] and kept.teacher_top_ids[:, 0].tolist() == [21, 22, 23]
+    assert kept.status == Sample.Status.COMPLETED and not kept.remove_sample
+    assert dropped.loss_mask == [0] and dropped.remove_sample
+    assert [(c.metadata["end_state"], c.metadata["opd_class"]) for c in (kept, dropped)] == [("truncated", 1)] * 2
 
 class _Trainer(FakeTrainingModel):
     """The actor, which takes the DP shards of each rollout it trains on out of the object store."""

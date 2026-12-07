@@ -172,7 +172,7 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
     )
     # counted before the first await, so that the next attempt picks its student by it
     _students[student] += 1
-    stopped = ended = False
+    stopped = ended = cut = False
     agent_end, done = native / "agent_end" / name, native / "done" / name
     try:
         await asyncio.shield(write)
@@ -199,7 +199,7 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
                         logger.warning("Native attempt %s did not run to its end: %s", sample.index, record)
                         return None
                     return record
-            if state.aborted and not stopped and not ended:
+            if state.aborted and not stopped and not ended and not cut:
                 if _withdraw(native, ticket, sample.index):
                     return None
                 stopped = True
@@ -210,6 +210,11 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
                     # the teacher failed: the rollout loop ends the run on this error
                     _withdraw(native, ticket, sample.index)
                     raise
+                if scores.rejected and not cut and not ended:
+                    # the teacher rejected a call: the attempt ends there, its pool stops the worker, cleans it up and
+                    # frees its slot, and its done record trains the calls before that one as a truncated attempt
+                    await asyncio.to_thread((native / "stop" / str(sample.index)).write_text, CALLER)
+                    cut = True
             if time.monotonic() - checked >= 30:
                 checked = time.monotonic()
                 claims = await asyncio.to_thread(lambda: list((native / "running").glob(f"*/{name}")))
@@ -269,6 +274,9 @@ async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
             # an unreadable attempt costs the attempt, not the rollout; its report keeps what the done record knows
             damaged = f"unreadable: {type(error).__name__}: {error}"
             end_state, counts["calls"] = record.get("end_state"), len(record.get("calls") or [])
+        if scores is not None and scores.rejected:
+            # ended at the teacher's rejection: reward_func cuts its chains before the rejected call
+            end_state = "truncated"
     trained = end_state in TRAINED_END_STATES and damaged is None and bool(chains)
     # the attempt's class, whose share of the loss each step logs (sparse_reverse_kl_loss_function): 2 a loop of the
     # datasets' rule whatever ended it, else 0 ended by the agent, verified or not, or 1 cut by a token or time budget

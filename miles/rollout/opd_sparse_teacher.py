@@ -9,8 +9,9 @@ requested Top-``TOP_K`` and of the special IDs and, in their repeated last slot,
 vocabulary, outside both.
 The rows land on the sample in loss-mask order and the reward is 0: the trainer distills against the rows. Every
 answered request logs one ``opd_teacher_call {json}`` line. A request the teacher answers with a 4xx, such as one
-longer than its context, logs one ``opd_teacher_rejection {json}`` line and fails its whole attempt, whose chains then
-stay in the batch as short rows without targets (``drop_targets``); a 5xx, a timeout or a lost connection logs one
+longer than its context, logs one ``opd_teacher_rejection {json}`` line and ends its attempt there: the calls before it
+train as a truncated attempt, the rejected call and all after it stay in the batch as short rows without targets
+(``drop_targets``); a 5xx, a timeout or a lost connection logs one
 ``opd_teacher_failed_try {json}`` line and is retried and, once the tries are spent, fails the rollout, as does an
 answer or a chain that breaks the rows' contract.
 With ``--opd-teacher-incremental`` the generate function scores each answered call while its attempt runs
@@ -296,11 +297,15 @@ async def reward_func(args: Namespace, sample: Sample | list[Sample], **kwargs: 
         else:
             held = contextlib.nullcontext(url)
         async with held as url:
-            for chain in chains:
+            for i, chain in enumerate(chains):
                 if not await _score_chain(args, chain, url, early):
-                    # a teacher 4xx is a technical failure of the whole attempt: none of its chains trains
-                    for chain in chains:
-                        drop_targets(chain)
+                    # a teacher 4xx ends the attempt at the rejected call: the calls before it train as a truncated
+                    # attempt, the later chains nothing
+                    for later in chains[i + 1 :]:
+                        drop_targets(later)
+                    for one in chains:
+                        cut = {"end_state": "truncated", "opd_class": max(one.metadata.get("opd_class", 0), 1)}
+                        one.metadata = {**one.metadata, **cut}
                     break
     except NonRetryableError:
         raise
@@ -395,6 +400,11 @@ class SourceScores:
             await asyncio.wait([self.task])
         self.check()
 
+    @property
+    def rejected(self) -> bool:
+        """The teacher rejected a call with a 4xx, which ended the scoring."""
+        return any(rows is None for *_, rows in self.rows.values())
+
 
 def drop_targets(sample: Sample) -> None:
     """Keeps ``sample`` in the batch as a short row without targets or teacher rows: its attempt still counts toward
@@ -423,7 +433,7 @@ def _blocks(args: Namespace, calls: list, early: dict | None) -> list[list]:
 
 async def _score_chain(args: Namespace, sample: Sample, url: str, early: dict | None) -> bool:
     """Sets the sample's teacher rows in loss-mask order, those of ``early`` where it has a call's; False if the
-    teacher rejects a call with a 4xx. Adjacent calls missing from ``early`` go as one request while their rows from
+    teacher rejects a call with a 4xx, the sample then cut after the calls before it (``_cut``). Adjacent calls missing from ``early`` go as one request while their rows from
     the first one's first target to the last one's last are at most --opd-teacher-catchup-block-rows; the teacher
     rejecting such a block, its calls go again one by one."""
     attempt, family = sample.lineage.source_sample_index, sample.metadata.get("family")
@@ -444,7 +454,7 @@ async def _score_chain(args: Namespace, sample: Sample, url: str, early: dict | 
             if (digest, early_start) != (digests[call_index], start):
                 raise ValueError(f"attempt {attempt} call {call_index}: scored on other IDs than its chain's")
             if call_rows is None:
-                return False
+                return _cut(sample, rows, start)
             rows.append(call_rows)
             continue
         # a slot of its own, or, with --opd-teacher-token-budgets, the tokens reward_func holds, for the block and,
@@ -459,12 +469,29 @@ async def _score_chain(args: Namespace, sample: Sample, url: str, early: dict | 
             for call_index, start, end in block:
                 call_rows = await _score_call(args, url, attempt, family, call_index, sample.tokens[:end], start)
                 if call_rows is None:
-                    return False
+                    return _cut(sample, rows, start)
                 rows.append(call_rows)
     sample.teacher_top_ids, sample.teacher_top_log_probs, sample.teacher_extra_log_probs = (
         np.concatenate(column) for column in zip(*rows, strict=True)
     )
     return True
+
+
+def _cut(sample: Sample, rows: list, start: int) -> bool:
+    """Keeps the sample's calls before the rejected one at target ``start`` with their teacher ``rows``, or, without
+    any, drops its targets; False, the rejection."""
+    calls = [call for call in sample.metadata["opd_calls"] if call[2] <= start]
+    if not calls:
+        drop_targets(sample)
+        return False
+    prompt_length = len(sample.tokens) - sample.response_length
+    sample.tokens, sample.response_length = sample.tokens[: calls[-1][2]], calls[-1][2] - prompt_length
+    sample.loss_mask = sample.loss_mask[: sample.response_length]
+    sample.metadata = {**sample.metadata, "opd_calls": calls}
+    sample.teacher_top_ids, sample.teacher_top_log_probs, sample.teacher_extra_log_probs = (
+        np.concatenate(column) for column in zip(*rows, strict=True)
+    )
+    return False
 
 
 async def _score_call(
