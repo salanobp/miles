@@ -134,7 +134,8 @@ async def generate_rollout_async(
 
         if cohort is not None and not cohort.students_done.done():
             await asyncio.wait([*pendings, cohort.students_back], return_when=asyncio.FIRST_COMPLETED)
-            if cohort.students_back.done():
+            # unless --opd-early-next-cohort ended the student phase meanwhile
+            if cohort.students_back.done() and not cohort.students_done.done():
                 # each source it drew is back from its student: the student phase ends as a rollout ends, so that the
                 # next rollout's students start on a clean state while the teacher work of this one goes on
                 await abort(state, set(), rollout_id)

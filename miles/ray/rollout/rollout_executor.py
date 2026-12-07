@@ -248,7 +248,7 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
     async def get(self, rollout_id: int, trainer_model_id: str | None = None) -> RolloutDataPack:
         if not self.args.opd_cohort_overlap:
             return await self._get(rollout_id, trainer_model_id)
-        cohort = self._cohorts.setdefault(rollout_id, Cohort(rollout_id))
+        cohort = self._cohorts.setdefault(rollout_id, Cohort(rollout_id, self.args.opd_early_next_cohort))
         if (previous := self._cohorts.get(rollout_id - 1)) is not None:
             cohort.teacher_gate = previous.teacher_done
         token = COHORT.set(cohort)
@@ -263,8 +263,10 @@ class RolloutExecutor(DedicatedRpcLoopWorker):
 
     async def wait_student_done(self, rollout_id: int) -> None:
         """Returns once each source rollout ``rollout_id`` drew is back from its student and its student phase ended,
-        under --opd-cohort-overlap; raises if the rollout failed first."""
-        await asyncio.shield(self._cohorts.setdefault(rollout_id, Cohort(rollout_id)).students_done)
+        under --opd-cohort-overlap, or all but --opd-early-next-cohort of them; raises if the rollout failed first."""
+        await asyncio.shield(
+            self._cohorts.setdefault(rollout_id, Cohort(rollout_id, self.args.opd_early_next_cohort)).students_done
+        )
 
     async def _get(self, rollout_id: int, trainer_model_id: str | None) -> RolloutDataPack:
         self.last_get_rollout_id_of_model_id[trainer_model_id] = rollout_id

@@ -11,6 +11,7 @@ from tests.fast.fixtures.args_fixtures import parser_defaults, resolve_parse_bou
 from tests.fast.ray.rollout.conftest import make_args as make_rollout_args
 
 import miles.rollout.inference_rollout.inference_rollout_train as train
+from miles.rollout.cohort import COHORT, Cohort
 from miles.ray.rollout.rollout_data_conversion import postprocess_rollout_data
 from miles.ray.rollout.train_data_conversion import convert_samples_to_train_data
 from miles.rollout.submission_scheduler import (
@@ -380,3 +381,40 @@ async def test_a_filtered_group_hands_its_output_store_refs_over(monkeypatch):
     await task
 
     assert sorted(take_dropped_refs()) == [f"key-{10 + i}" for i in range(GROUP_SIZE)]
+
+
+async def test_early_next_cohort_ends_the_student_phase_without_the_abort(monkeypatch):
+    """--opd-early-next-cohort 2: the student phase ends once at most 2 sources are at their students, and the last
+    ones coming back in the same wait neither abort the students, whose engines the next rollout's attempts share
+    then, nor reset the state that rollout shares."""
+    harness = Harness(monkeypatch, make_args(rollout_batch_size=2))
+    aborts = []
+
+    async def recorded_abort(_state, pendings, rollout_id):
+        aborts.append(rollout_id)
+        return []
+
+    monkeypatch.setattr(train, "abort", recorded_abort)
+    cohort = Cohort(0, early_next=2)
+    COHORT.set(cohort)
+    task = harness.run()
+    await asyncio.sleep(0)
+    indices = [sample.index for group in harness.submitted_groups for sample in group]
+    assert cohort.drawn == len(indices) == 2 * GROUP_SIZE
+
+    # as the native attempts report their agents' ends, several within one wait of the rollout loop
+    for index in indices[:5]:
+        cohort.student_done(index)
+    assert not cohort.students_done.done()
+    cohort.student_done(indices[5])
+    assert cohort.students_done.done() and not cohort.students_back.done()
+    for index in indices[6:]:
+        cohort.student_done(index)
+    await asyncio.sleep(0)
+    assert cohort.students_back.done()
+
+    harness.finish_group(0)
+    harness.finish_group(1)
+    output, _ = await task
+    assert len(output.samples) == 2
+    assert aborts == [] and harness.state.reset_count == 0 and not harness.state.aborted

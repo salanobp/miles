@@ -12,9 +12,9 @@ class Cohort:
     work waits for ``teacher_gate``, the previous rollout's ``teacher_done``, or, with token budgets, ranks by
     ``rollout_id``."""
 
-    def __init__(self, rollout_id: int) -> None:
+    def __init__(self, rollout_id: int, early_next: int = 0) -> None:
         loop = asyncio.get_running_loop()
-        self.rollout_id, self.drawn, self.teacher_gate = rollout_id, 0, None
+        self.rollout_id, self.drawn, self.teacher_gate, self.early_next = rollout_id, 0, None, early_next
         # the sample indices back from their students
         self.reported: set[int] = set()
         self.students_back, self.students_done, self.teacher_done = (loop.create_future() for _ in range(3))
@@ -25,6 +25,10 @@ class Cohort:
         self.reported.add(index)
         if len(self.reported) == self.drawn and not self.students_back.done():
             self.students_back.set_result(None)
+        if self.early_next and self.drawn - len(self.reported) <= self.early_next and not self.students_done.done():
+            # --opd-early-next-cohort: the student phase ends without the abort, as the sources still at their students
+            # go on on the next update and the rollout after it may start beside them
+            self.students_done.set_result(None)
 
     def end(self, error: BaseException | None = None) -> None:
         """Ends what the rollout left open: on its error, raised to whoever waits for it."""

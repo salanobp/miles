@@ -47,6 +47,16 @@ class OnPolicyDistillationConfig(BaseConfig):
             )
         ),
     ] = False
+    opd_early_next_cohort: A[
+        int,
+        Arg(
+            help=(
+                "With --opd-cohort-overlap, a rollout's student phase counts as done once at most this many of its "
+                "sources are still at their students: the next update ships to the students while these run on, and "
+                "the rollout after starts on it. Their tokens are then at most one update old as well. 0 waits for all."
+            )
+        ),
+    ] = 0
 
 
 class OnPolicyDistillationRolloutOnlyConfig(BaseConfig):
