@@ -18,9 +18,9 @@ CONTEXT_FILLED = re.compile(r"The input \((\d+) tokens\) is longer than the mode
 # (KETTEN-PLAN.md); the measured replacements leave a gap between 11 and 16 tokens
 TOLERANCE, ANCHOR = 12, 4
 # the template's </think> after an output without one, as measured (KETTEN-CODE.md, Strikte Variante): the ends of the
-# earlier and the later IDs, before which their text agrees: \n</think>, </think>\n\n after a \n, an empty thinking
-# block's \n\n</think>\n\n in place of the generation prompt's \n, and \n</think>\n\n in place of three spaces and \n
-THINK_ADDED = [((), (198, 248069)), ((), (248069, 271)), ((198,), (271, 248069, 271)), ((5690,), (198, 248069, 271))]
+# earlier and the later IDs, before which their text agrees: \n</think>, </think>\n\n after a \n, and an empty
+# thinking block's \n\n</think>\n\n in place of the generation prompt's \n
+THINK_ADDED = [((), (198, 248069)), ((), (248069, 271)), ((198,), (271, 248069, 271))]
 
 
 def recorded_calls(path: Path):

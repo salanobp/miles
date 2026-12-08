@@ -26,7 +26,7 @@ import time
 from copy import deepcopy
 from pathlib import Path
 
-from examples.on_policy_distillation.native_read import _read_attempt, follow, pack, recorded_answer
+from examples.on_policy_distillation.native_read import _read_attempt, _vocabulary, follow, pack, recorded_answer
 from miles.rollout.agentic.agent_function import call_agent_function
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.cohort import COHORT
@@ -158,6 +158,8 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
     ``scores`` scores the attempt's answered calls meanwhile."""
     native = Path(state.args.opd_native_dir)
     if not _students:
+        # read once at the start, so that a wrong tokenizer path ends the run instead of each attempt's reading
+        _vocabulary(state.args.hf_checkpoint)
         _students.extend([0] * state.args.opd_native_students)
         threading.Thread(target=_heartbeat, args=(native / "miles.heartbeat",), daemon=True).start()
     student = _students.index(min(_students))

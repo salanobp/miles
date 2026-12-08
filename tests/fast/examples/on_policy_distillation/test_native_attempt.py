@@ -214,6 +214,8 @@ RENDERED = {
     "3_tokens_apart": ([27, 28, 27, 28, 9000, 9001, 9002, 27, 28, 27, 28], [7946, 7946, 9000, 9001, 9002, 7946, 7946]),
     # the answer unchanged after a changed second-to-last token of the earlier prompt
     "changed_prompt": ([], []),
+    # an inserted \n\n, after the same text
+    "inserted_newlines": ([], [271]),
 }
 
 
@@ -670,7 +672,8 @@ def test_a_ticket_no_executor_can_take_ends_the_run_while_a_live_pool_keeps_it_w
     monkeypatch.setattr(native_attempt, "time", clock_module)
     monkeypatch.setattr(native_attempt, "NO_POOL_SECONDS", 60)
     monkeypatch.setattr(native_attempt, "_students", [])
-    state = SimpleNamespace(args=SimpleNamespace(opd_native_dir=str(tmp_path), opd_native_students=1), aborted=False)
+    args = SimpleNamespace(opd_native_dir=str(tmp_path), opd_native_students=1, hf_checkpoint=TOKENIZER)
+    state = SimpleNamespace(args=args, aborted=False)
     attempt = native_attempt.run_attempt(state, Sample(index=3, metadata={"family": "r2e_gym", "task_id": "t"}), None)
 
     if pool is not None and pool["quarantined"] < pool["slots"] and not pool["stopping"]:
@@ -700,7 +703,8 @@ def test_attempts_started_at_once_spread_over_the_students_and_withdraw_tickets_
 
     monkeypatch.setattr(native_attempt, "atomic_write_text", write)
     monkeypatch.setattr(native_attempt, "_students", [])
-    state = SimpleNamespace(args=SimpleNamespace(opd_native_dir=str(tmp_path), opd_native_students=2), aborted=False)
+    args = SimpleNamespace(opd_native_dir=str(tmp_path), opd_native_students=2, hf_checkpoint=TOKENIZER)
+    state = SimpleNamespace(args=args, aborted=False)
 
     async def run():
         attempts = [
@@ -728,7 +732,8 @@ def test_an_attempt_whose_agent_ended_is_back_from_its_student_once_and_keeps_it
     for directory in ("tickets", "done", "stop", "agent_end", "pools"):
         (tmp_path / directory).mkdir()
     monkeypatch.setattr(native_attempt, "_students", [])
-    state = SimpleNamespace(args=SimpleNamespace(opd_native_dir=str(tmp_path), opd_native_students=1), aborted=False)
+    args = SimpleNamespace(opd_native_dir=str(tmp_path), opd_native_students=1, hf_checkpoint=TOKENIZER)
+    state = SimpleNamespace(args=args, aborted=False)
     record = {"caller": native_attempt.CALLER, "attempt_path": str(tmp_path / "attempt")}
 
     async def run():
