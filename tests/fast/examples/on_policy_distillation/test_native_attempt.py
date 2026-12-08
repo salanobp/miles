@@ -122,6 +122,8 @@ def test_a_timed_out_attempt_keeps_its_answered_calls_and_starts_a_new_chain_whe
         "observed": 4,
         "transitions": 2,
         "mismatches": 1,
+        "tolerated": 0,
+        "tolerated_tokens": 0,
         "generated_tokens": 110 + 46 + 1 + 92,
         "extra_prefix_tokens": 209,
         "loop": 0,
@@ -129,19 +131,62 @@ def test_a_timed_out_attempt_keeps_its_answered_calls_and_starts_a_new_chain_whe
     }
 
 
-def test_a_longer_rerendered_tool_turn_starts_a_chain_at_its_own_prompt():
+def test_a_longer_rerendered_tool_turn_continues_its_chain():
     # Shortened token-ID excerpts from opd-ganzknoten, source 0, calls 34/35. Rendering the tool turn
     # inserted a newline and </think> before <tool_call>, then appended tool feedback and the next prompt.
     prompt = [248068, 198]
     first = [369, 25, 271, 248058]
     rewritten = prompt + [369, 25, 198, 248069, 271, 248058, 198, 27, 248068, 198]
     second = [9764, 728]
-    chains, _ = native_attempt.pack([(34, prompt, first), (35, rewritten, second)])
+    chains, counts = native_attempt.pack([(34, prompt, first), (35, rewritten, second)])
 
-    assert chains == [
-        (prompt + first, [[34, len(prompt), len(prompt) + len(first)]]),
-        (rewritten + second, [[35, len(rewritten), len(rewritten) + len(second)]]),
-    ]
+    # the generated IDs stay, and only the new context after their rendering joins, masked
+    assert chains == [(prompt + first + [198, 27, 248068, 198] + second, [[34, 2, 6], [35, 10, 12]])]
+    assert (counts["mismatches"], counts["tolerated"], counts["tolerated_tokens"], counts["chains"]) == (0, 1, 2, 1)
+
+
+# shortened excerpts of real calls of opd-lauf, the first of each kind in KETTEN-PLAN.md's seed order
+CHAINS = json.loads((Path(__file__).parent / "native_chains.json").read_text())
+
+
+# the replaced tokens of each transition, as tmp/ketten-plan/kandidat.py measured them
+@pytest.mark.parametrize(
+    "case, replaced", [("retokenized", [4]), ("rerendered_turns", [4, 2]), ("dropped_thinking", None)]
+)
+def test_a_prompt_that_renders_the_previous_answer_anew_continues_its_chain_and_a_new_context_does_not(
+    tmp_path, case, replaced
+):
+    """Real calls: an answer tokenized anew, then a thinking block the template renders empty with ``</think>`` and a
+    ``</think>`` it inserts, each continuing the chain on the generated IDs; a prompt that leaves out an earlier
+    thinking block starts a new chain. The reader of --opd-teacher-incremental yields each call on the chain ``pack``
+    trains, which the teacher's rows must match."""
+    records = CHAINS[case]["records"]
+    for call_index, (prompt, output) in enumerate(records):
+        _record(tmp_path, call_index, prompt, output)
+    end_state, damaged, chains, counts = _read(_finish(tmp_path, "completed", sum(len(o) for _, o in records)))
+
+    assert end_state == "completed" and damaged is None
+    if replaced is None:
+        assert chains == [(p + o, [[i, len(p), len(p) + len(o)]]) for i, (p, o) in enumerate(records)]
+        assert (counts["mismatches"], counts["tolerated"], counts["extra_prefix_tokens"]) == (1, 0, len(records[1][0]))
+    else:
+        # the generated IDs stay, and a later prompt adds its context after the stop token that ends its rendering of
+        # the previous answer
+        expected, spans = list(records[0][0]), []
+        for call_index, (prompt, output) in enumerate(records):
+            if call_index:
+                expected += prompt[prompt.index(STOP, len(records[call_index - 1][0]) - 1) + 1 :]
+            spans.append([call_index, len(expected), len(expected) + len(output)])
+            expected += output
+        assert chains == [(expected, spans)]
+        assert (counts["mismatches"], counts["extra_prefix_tokens"]) == (0, 0)
+        assert (counts["tolerated"], counts["tolerated_tokens"]) == (len(replaced), sum(replaced))
+
+    chain, answered, call = [None, None], [], 0
+    while (read := native_attempt._next_answered(tmp_path, call, chain))[1] is not None:
+        call = read[0]
+        answered.append(read[1])
+    assert answered == [(index, tokens[:end], start) for tokens, spans in chains for index, start, end in spans]
 
 
 def test_a_call_without_generated_ids_adds_its_context_but_no_target(tmp_path):
@@ -158,6 +203,8 @@ def test_a_call_without_generated_ids_adds_its_context_but_no_target(tmp_path):
         "observed": 3,
         "transitions": 2,
         "mismatches": 0,
+        "tolerated": 0,
+        "tolerated_tokens": 0,
         "generated_tokens": 46,
         "extra_prefix_tokens": 0,
         "loop": 0,

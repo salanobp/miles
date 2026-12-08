@@ -3,13 +3,15 @@
 Each training sample (``metadata`` with ``family`` and ``task_id``) runs one attempt of its task in the rollout
 pipeline's runtime root of its family; the pipeline's agent talks to a student engine and records every call's request
 and answer. The recorded calls become chains to distill with ``miles.rollout.opd_sparse_teacher.reward_func``: a chain
-starts at a call's prompt and takes the call's generated IDs as targets; the next call joins it while its prompt starts
-with the chain so far, adding the new context masked, else it starts a new chain at its own full prompt. An attempt
-that cannot train stays in the batch as one short row without targets, so that every rollout trains on the attempts
-it drew and none it drew instead. Every attempt logs one ``opd_attempt_pack {json}`` line, trained or not. With
-``--opd-teacher-incremental`` the teacher scores each answered call while the attempt runs (``SourceScores``), and the
-reward function takes those rows; with ``--opd-teacher-token-budgets`` as well, only an attempt that answered call
-``EARLY_CALL``, whose teacher then holds the student's context for it, and the others after they ended.
+starts at a call's prompt and takes the call's generated IDs as targets; the next call joins it while its prompt
+continues the previous call's prompt and generated IDs, up to small replacements where the template renders them anew
+(``native_read.continuation``), adding the new context masked and keeping the generated IDs, else it starts a new chain
+at its own full prompt. An attempt that cannot train stays in the batch as one short row without targets, so that every
+rollout trains on the attempts it drew and none it drew instead. Every attempt logs one ``opd_attempt_pack {json}``
+line, trained or not. With ``--opd-teacher-incremental`` the teacher scores each answered call while the attempt runs
+(``SourceScores``), in its chain as far as it goes, and the reward function takes those rows; with
+``--opd-teacher-token-budgets`` as well, only an attempt that answered call ``EARLY_CALL``, whose teacher then holds the
+student's context for it, and the others after they ended.
 
 The attempts run in the resident executors of ``native_pool.py``, which share ``--opd-native-dir`` with this process.
 """
@@ -24,7 +26,7 @@ import time
 from copy import deepcopy
 from pathlib import Path
 
-from examples.on_policy_distillation.native_read import _read_attempt, pack, recorded_answer
+from examples.on_policy_distillation.native_read import _read_attempt, follow, pack, recorded_answer
 from miles.rollout.agentic.agent_function import call_agent_function
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
 from miles.rollout.cohort import COHORT
@@ -104,16 +106,24 @@ def _claimed_path(native: Path, name: str) -> Path | None:
     return None
 
 
-def _next_answered(path: Path, call: int) -> tuple[int, tuple | None]:
-    """From call ``call`` on, the first recorded answer with generated IDs as ``(call_index, prompt + output,
-    len(prompt))`` and the call after it, or None and the first call not answered yet: the recorder links an answer
-    under its name once it is complete, and a call ended without one once the next call's request exists."""
+def _next_answered(path: Path, call: int, chain: list) -> tuple[int, tuple | None]:
+    """From call ``call`` on, the first recorded answer with generated IDs as ``(call_index, its chain up to its
+    generated IDs, their start in it)`` and the call after it, or None and the first call not answered yet: the
+    recorder links an answer under its name once it is complete, and a call ended without one once the next call's
+    request exists. ``chain`` carries ``pack``'s chain and previous observed call from one read to the next, also
+    through the observed calls without generated IDs."""
     while True:
         response = path / f"call_{call:04d}.response.json"
         if response.exists():
             _, prompt, output = recorded_answer(response)
-            if prompt is not None and output:
-                return call + 1, (call, prompt + output, len(prompt))
+            if prompt is not None:
+                tokens, _ = follow(*chain, prompt)
+                start = len(tokens)
+                tokens.extend(output)
+                chain[:] = tokens, (call, prompt, output)
+                if output:
+                    # a copy: the scoring digests it in a thread while the chain grows
+                    return call + 1, (call, tokens[:], start)
         elif not (path / f"call_{call + 1:04d}.request.json").exists():
             return call, None
         call += 1
@@ -123,7 +133,7 @@ async def _answered_calls(native: Path, name: str, early: int | None):
     """The attempt's answered calls with generated IDs in order as its records show them, read off the rollout loop,
     from the time call ``early`` has a published answer on, if given; an unreadable record ends them, and what it costs
     is told by the read after done."""
-    path, call = None, 0
+    path, call, chain = None, 0, [None, None]
     while True:
         path = path or await asyncio.to_thread(_claimed_path, native, name)
         found = None
@@ -132,7 +142,7 @@ async def _answered_calls(native: Path, name: str, early: int | None):
                 early = None
         if path is not None and early is None:
             try:
-                call, found = await asyncio.to_thread(_next_answered, path, call)
+                call, found = await asyncio.to_thread(_next_answered, path, call, chain)
             except Exception as error:
                 logger.warning("Native attempt %s: its records stay unread until done: %s", name, error)
                 return

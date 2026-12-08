@@ -30,14 +30,14 @@ import train_async
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from tests.fast.backends.fsdp_utils.test_sparse_reverse_kl_step import VOCAB, _on_rank, _wire_response
-from tests.fast.examples.on_policy_distillation.test_native_attempt import NUDGE, SYSTEM, TOOL_1, TOOL_2, _done
+from tests.fast.examples.on_policy_distillation.test_native_attempt import CHAINS, NUDGE, SYSTEM, TOOL_1, TOOL_2, _done
 from tests.fast.examples.on_policy_distillation.test_native_attempt import _finish, _record
 from tests.fast.fixtures.driver_fakes import FakeInferenceController, FakeObjectStore, FakeTrainingModel
 from tests.fast.fixtures.rollout_fixtures import _build_args, _with_miles_router, _write_jsonl
 from tests.fast.rollout.inference_rollout.integration.utils import MODULAR_ROLLOUT_BASE_ARGV, load_and_call_train
 
 from examples.on_policy_distillation import native_attempt
-from examples.on_policy_distillation.native_read import recorded_calls
+from examples.on_policy_distillation.native_read import pack, recorded_calls
 from miles.backends.fsdp_utils.actor import FSDPTrainRayActor
 from miles.backends.training_utils.loss.hub.sparse_reverse_kl import TOP_K
 from miles.ray.rollout.rollout_data_conversion import postprocess_rollout_data
@@ -69,6 +69,18 @@ CALLS = [
     (2, TOOL_2, [26]),
     (3, NUDGE, [27, 28, 29]),
 ]
+# CALLS with call 0's answer rendered anew in call 1's prompt, and after call 3 a call without generated IDs, whose
+# context the next call leaves out: the chain on call 3 ends there, also for the teacher while the attempt runs
+TOLERATED_CALLS = [
+    CALLS[0],
+    (1, SYSTEM + [21, 77, 23] + TOOL_1, [24, 25]),
+    CALLS[2],
+    CALLS[3],
+    (4, NUDGE + [27, 77, 29] + TOOL_1, []),
+    (5, NUDGE + [27, 77, 29] + TOOL_2, [30, 31]),
+]
+# the real calls of native_chains.json: a thinking block rendered empty with </think>, then a </think> inserted
+REAL_CALLS = [(i, prompt, output) for i, (prompt, output) in enumerate(CHAINS["rerendered_turns"]["records"])]
 # with --opd-teacher-incremental, an attempt's records from its call ``first`` on and its end follow only once the
 # teacher answered ``answers`` of its requests, so that it scores them while the attempt runs: attempt 1 with a tool
 # step open, 3 up to its rejection, 6 all its calls with the retry and the one that starts its second chain, 0 and 2,
@@ -413,15 +425,17 @@ def _same(a, b) -> bool:
 
 
 # with token budgets, an attempt's calls are scored while it runs from its first answer on, each attempt holding the
-# student's context on one teacher
+# student's context on one teacher; the trained attempts' calls continue their chains on answers rendered anew, made up
+# or the real ones of native_chains.json
 @pytest.mark.parametrize("budgets", [None, [10**6, 10**6]], ids=["two_teachers", "token_budgets"])
+@pytest.mark.parametrize("calls", [TOLERATED_CALLS, REAL_CALLS], ids=["tolerated", "real"])
 def test_scoring_the_calls_while_their_attempts_run_trains_the_same_batch_on_the_same_requests(
-    tmp_path, monkeypatch, budgets
+    tmp_path, monkeypatch, budgets, calls
 ):
     monkeypatch.setattr("examples.on_policy_distillation.native_attempt.EARLY_CALL", 0)
-    late = _rollout(tmp_path / "late", replica=True, incremental=False, budgets=budgets)
+    late = _rollout(tmp_path / "late", replica=True, incremental=False, budgets=budgets, calls=calls)
     drawn, output, args, answered, released = _rollout(
-        tmp_path / "incremental", replica=True, incremental=True, budgets=budgets
+        tmp_path / "incremental", replica=True, incremental=True, budgets=budgets, calls=calls
     )
 
     # the teacher answered each held attempt's calls before its end; reward_func took every scored row
@@ -444,17 +458,19 @@ def test_scoring_the_calls_while_their_attempts_run_trains_the_same_batch_on_the
         assert not late_requests - early_requests
         extra = [("0", 43, 200), ("2", 41, 200), ("2", 93, 200)] if teacher == 0 else []
         assert sorted(entry[:3] for entry in (early_requests - late_requests).elements()) == extra
-    # every request scores one answered call's prompt and generated IDs, from the first generated ID on
-    calls = {
-        (str(index), tuple(prompt + output_ids), len(prompt) - 1)
+    # every request scores one answered call on its chain up to its generated IDs, from the first generated ID on
+    scored = {
+        (str(index), tuple(tokens[:end]), start - 1)
         for index in range(ATTEMPTS)
         if index != NEVER_STARTED
-        for _, _, prompt, output_ids in recorded_calls(tmp_path / "late" / "staged" / str(index))
-        if prompt is not None and output_ids
+        for tokens, spans in pack(
+            (i, p, o) for i, _, p, o in recorded_calls(tmp_path / "late" / "staged" / str(index))
+        )[0]
+        for _, start, end in spans
     }
     for salt, *_, body in late[3][0] + late[3][1] + answered[0] + answered[1]:
         request = orjson.loads(body)
-        assert (salt, tuple(request["input_ids"]), request["logprob_start_len"]) in calls
+        assert (salt, tuple(request["input_ids"]), request["logprob_start_len"]) in scored
 
     # the same chains with the same teacher rows, Top-64 IDs and logprobs, specials and tail, each row at its target,
     # and the same batch on each DP rank

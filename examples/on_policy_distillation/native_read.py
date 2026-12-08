@@ -11,6 +11,11 @@ from pathlib import Path
 # the student's HTTP 400 for a prompt of p >= C IDs (sglang --state-passing-enforce-context-length): the native agent
 # ends the attempt there as an infrastructure error, which for distillation is its context budget, truncated
 CONTEXT_FILLED = re.compile(r"The input \((\d+) tokens\) is longer than the model's context length \((\d+) tokens\)\.")
+# a later prompt renders the previous call's output anew: it continues that call's chain while it differs from the
+# previous prompt and output only from the last prompt token on, each change a replacement of at most TOLERANCE tokens
+# after which ANCHOR tokens agree again, or the output's rest (KETTEN-PLAN.md: the same text tokenized anew, a </think>
+# the template adds); the measured replacements leave a gap between 11 and 16 tokens
+TOLERANCE, ANCHOR = 12, 4
 
 
 def recorded_calls(path: Path):
@@ -73,14 +78,69 @@ def damage(calls: list, record: dict, result: dict) -> str | None:
     return None
 
 
+def continuation(previous: tuple, prompt: list[int]) -> tuple[int, int] | None:
+    """Where ``prompt`` continues the chain whose last observed call ``previous`` was ``(call_index, prompt,
+    output)``: the start of its new context and the tokens it replaced, or None if it starts a new chain."""
+    _, before, output = previous
+    n = len(before)
+    if prompt[:n] == before and prompt[n : n + len(output)] == output:
+        return n + len(output), 0
+    # a change before the last prompt token is a new context, such as a compacted or cut history
+    if prompt[: n - 1] != before[: n - 1]:
+        return None
+    a, b = before[n - 1 :] + output, prompt[n - 1 :]
+    i = j = replaced = 0
+    while i < len(a):
+        if j < len(b) and a[i] == b[j]:
+            i, j = i + 1, j + 1
+            continue
+        # the smallest replacement of x tokens of a by y of b after which ANCHOR tokens, or a's rest, agree again
+        step = next(
+            (
+                (x, d - x)
+                for d in range(1, TOLERANCE + 1)
+                for x in range(d + 1)
+                if i + x < len(a)
+                and a[i + x : i + x + ANCHOR] == b[j + d - x : j + d - x + min(ANCHOR, len(a) - i - x)]
+            ),
+            None,
+        )
+        if step is None:
+            return None
+        i, j, replaced = i + step[0], j + step[1], replaced + sum(step)
+    return n - 1 + j, replaced
+
+
+def follow(tokens: list[int] | None, previous: tuple | None, prompt: list[int]) -> tuple[list[int], tuple | None]:
+    """The chain an observed call with ``prompt`` belongs to, its new context added, and its ``continuation``:
+    ``tokens`` extended, or a new chain at ``prompt`` (None). ``pack`` and the scoring while an attempt runs both build
+    their chains with it, so that the teacher scores exactly the trained chains."""
+    joined = None if previous is None else continuation(previous, prompt)
+    if joined is None:
+        return list(prompt), None
+    tokens.extend(prompt[joined[0] :])
+    return tokens, joined
+
+
 def pack(calls) -> tuple[list[tuple[list[int], list[list[int]]]], dict]:
     """The chains with targets as ``(tokens, opd_calls)``, each cut after its last target, and the attempt's pack
-    counts: a transition is a pair of observed calls with adjacent indices, a mismatch one whose later prompt does not
-    start with the chain so far, and ``extra_prefix_tokens`` sums the full prompts of the chains started after the
-    first, which the teacher and the trainer compute again."""
+    counts: a transition is a pair of observed calls with adjacent indices, a mismatch one whose later call starts a
+    new chain, a tolerated one whose later call continues the chain on a rendering that differs from the earlier
+    call's IDs, ``tolerated_tokens`` sums the tokens they replaced, and ``extra_prefix_tokens`` sums the full prompts
+    of the chains started after the first, which the teacher and the trainer compute again."""
     chains, tokens, previous = [], None, None
     counts = dict.fromkeys(
-        ["calls", "observed", "transitions", "mismatches", "generated_tokens", "extra_prefix_tokens"], 0
+        [
+            "calls",
+            "observed",
+            "transitions",
+            "mismatches",
+            "tolerated",
+            "tolerated_tokens",
+            "generated_tokens",
+            "extra_prefix_tokens",
+        ],
+        0,
     )
     for call_index, prompt, output in calls:
         counts["calls"] += 1
@@ -88,17 +148,17 @@ def pack(calls) -> tuple[list[tuple[list[int], list[list[int]]]], dict]:
             continue
         counts["observed"] += 1
         counts["generated_tokens"] += len(output)
-        joined = tokens is not None and prompt[: len(tokens)] == tokens
-        if joined:
-            tokens.extend(prompt[len(tokens) :])
-        else:
-            counts["extra_prefix_tokens"] += 0 if tokens is None else len(prompt)
-            tokens, spans = list(prompt), []
+        tokens, joined = follow(tokens, previous, prompt)
+        if joined is None:
+            counts["extra_prefix_tokens"] += 0 if previous is None else len(prompt)
+            spans = []
             chains.append((tokens, spans))
-        if previous == call_index - 1:
+        if previous is not None and previous[0] == call_index - 1:
             counts["transitions"] += 1
-            counts["mismatches"] += not joined
-        previous = call_index
+            counts["mismatches"] += joined is None
+            counts["tolerated"] += joined is not None and joined[1] > 0
+            counts["tolerated_tokens"] += 0 if joined is None else joined[1]
+        previous = call_index, prompt, output
         if output:
             spans.append([call_index, len(tokens), len(tokens) + len(output)])
             tokens.extend(output)
