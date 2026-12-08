@@ -296,6 +296,10 @@ async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
     # the attempt's class, whose share of the loss each step logs (sparse_reverse_kl_loss_function): 2 a loop of the
     # datasets' rule whatever ended it, else 0 ended by the agent, verified or not, or 1 cut by a token or time budget
     opd_class = 2 if counts.get("loop") else 0 if end_state in ("completed", "verifier_error") else 1
+    if record is not None:
+        # the verifier's verdict, for the rollout's solve rate only, which counts the attempts that ran to their end:
+        # 0 without one, also for unreadable records; the chains take it with the sample's metadata
+        sample.metadata["opd_solved"] = counts.get("solved", 0)
     logger.info(
         "opd_attempt_pack %s",
         json.dumps(

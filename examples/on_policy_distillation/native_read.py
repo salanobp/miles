@@ -257,6 +257,8 @@ async def _read_attempt(record: dict, tokenizer: str) -> tuple[str | None, str |
     calls = list(recorded_calls(path))
     chains, counts = pack(((index, prompt, output) for index, _, prompt, output in calls), tokenizer)
     counts["loop"] = int(command_loop(path))
+    # the verifier's verdict, which the rollout's solve rate counts and the loss does not use
+    counts["solved"] = int(result.get("correct") is True)
     end_state, damaged = result["status"], damage(calls, record, result)
     if "verify_timeout" in record and damaged is None:
         # the executor confirmed the worker's cleanup after its final verification gave no verdict in time
