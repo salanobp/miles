@@ -9,6 +9,8 @@ from typing import Any
 import torch
 import torch.distributed as dist
 import torch.distributed.checkpoint as dcp
+from torch.distributed.checkpoint._nested_dict import flatten_state_dict
+from torch.distributed.checkpoint.default_planner import DefaultLoadPlanner
 from torch.distributed.checkpoint.state_dict import get_state_dict, set_state_dict
 from torch.distributed.checkpoint.stateful import Stateful
 
@@ -136,8 +138,27 @@ def load(actor: Any) -> dict[str, Any] | None:
     if load_optimizer and optimizer_dir.exists():
         optimizer_state = OptimizerState(actor.model, actor.optimizer)
         optim_state_dict = {"optim_state": optimizer_state}
+        # Parameters that never received a gradient (the frozen-in-practice vision tower, the tied lm_head) have no
+        # Adam state in the checkpoint, while the fresh optimizer's template has one for every parameter. Only those
+        # may be missing; anything else aborts the load (opd-lauf-s2, 08.12.).
+        saved = dcp.FileSystemReader(str(optimizer_dir)).read_metadata().state_dict_metadata
+        flat, _ = flatten_state_dict({"optim_state": optimizer_state.state_dict()})
+        prefix = "optim_state.optim.state."
+        missing = [k for k in flat if k not in saved]
+        unexpected = [
+            k
+            for k in missing
+            if not (k.startswith(prefix + "model.visual.") or k.startswith(prefix + "lm_head.weight."))
+        ]
+        if unexpected:
+            raise RuntimeError(f"Optimizer checkpoint {optimizer_dir} lacks {len(unexpected)} keys, e.g. {unexpected[:5]}")
+        logger.info(f"[FSDP] Optimizer checkpoint lacks {len(missing)} keys of untrained parameters; loading partially")
         try:
-            dcp.load(state_dict=optim_state_dict, checkpoint_id=str(optimizer_dir))
+            dcp.load(
+                state_dict=optim_state_dict,
+                checkpoint_id=str(optimizer_dir),
+                planner=DefaultLoadPlanner(allow_partial_load=True),
+            )
             logger.info(f"[FSDP] Loaded optimizer from {optimizer_dir}")
         except Exception as e:
             logger.warning(f"[FSDP] Failed to load optimizer from {optimizer_dir}: {e}")
