@@ -34,6 +34,12 @@ NATIVE_CODE = Path(
         "/ictstr01/scratch/users/franz.srambical/salan/distillation-rollouts/runtimes/opd-full-8gpu/swe_smith/code",
     )
 )
+# the students' tokenizer, whose tokenizer.json gives the text of the IDs a template renders anew (native_read)
+TOKENIZER = os.environ.get(
+    "OPD_TOKENIZER",
+    "/ictstr01/scratch/users/franz.srambical/salan/distillation-rollouts/cache/hf/hub/models--Qwen--Qwen3.5-4B/"
+    "snapshots/851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+)
 
 
 def _native_common():
@@ -87,7 +93,7 @@ def _done(path: Path) -> dict:
 
 
 def _read(path: Path):
-    return asyncio.run(native_attempt._read_attempt(_done(path)))
+    return asyncio.run(native_attempt._read_attempt(_done(path), TOKENIZER))
 
 
 def _timed_out_attempt(path: Path) -> Path:
@@ -138,7 +144,7 @@ def test_a_longer_rerendered_tool_turn_continues_its_chain():
     first = [369, 25, 271, 248058]
     rewritten = prompt + [369, 25, 198, 248069, 271, 248058, 198, 27, 248068, 198]
     second = [9764, 728]
-    chains, counts = native_attempt.pack([(34, prompt, first), (35, rewritten, second)])
+    chains, counts = native_attempt.pack([(34, prompt, first), (35, rewritten, second)], TOKENIZER)
 
     # the generated IDs stay, and only the new context after their rendering joins, masked
     assert chains == [(prompt + first + [198, 27, 248068, 198] + second, [[34, 2, 6], [35, 10, 12]])]
@@ -151,15 +157,23 @@ CHAINS = json.loads((Path(__file__).parent / "native_chains.json").read_text())
 
 # the replaced tokens of each transition, as tmp/ketten-plan/kandidat.py measured them
 @pytest.mark.parametrize(
-    "case, replaced", [("retokenized", [4]), ("rerendered_turns", [4, 2]), ("dropped_thinking", None)]
+    "case, replaced",
+    [
+        ("retokenized", [4]),
+        ("rerendered_turns", [4, 2]),
+        ("dropped_thinking", None),
+        ("deleted_text", None),
+        ("whitespace", None),
+    ],
 )
 def test_a_prompt_that_renders_the_previous_answer_anew_continues_its_chain_and_a_new_context_does_not(
     tmp_path, case, replaced
 ):
     """Real calls: an answer tokenized anew, then a thinking block the template renders empty with ``</think>`` and a
     ``</think>`` it inserts, each continuing the chain on the generated IDs; a prompt that leaves out an earlier
-    thinking block starts a new chain. The reader of --opd-teacher-incremental yields each call on the chain ``pack``
-    trains, which the teacher's rows must match."""
+    thinking block starts a new chain, as do a rendering without 12 tokens of the answer (rollout_848, call 59 of
+    KETTEN-REVIEW.md) and one with ``\n\n`` for the answer's ``\n``, though both replace only a few tokens. The reader
+    of --opd-teacher-incremental yields each call on the chain ``pack`` trains, which the teacher's rows must match."""
     records = CHAINS[case]["records"]
     for call_index, (prompt, output) in enumerate(records):
         _record(tmp_path, call_index, prompt, output)
@@ -183,10 +197,41 @@ def test_a_prompt_that_renders_the_previous_answer_anew_continues_its_chain_and_
         assert (counts["tolerated"], counts["tolerated_tokens"]) == (len(replaced), sum(replaced))
 
     chain, answered, call = [None, None], [], 0
-    while (read := native_attempt._next_answered(tmp_path, call, chain))[1] is not None:
+    while (read := native_attempt._next_answered(tmp_path, call, chain, TOKENIZER))[1] is not None:
         call = read[0]
         answered.append(read[1])
     assert answered == [(index, tokens[:end], start) for tokens, spans in chains for index, start, end in spans]
+
+
+# made-up generated IDs around "<=<=", which a later prompt renders anew with the same text; the review's rejections of
+# KETTEN-REVIEW.md, each of the same text, so that only the size or place of the replacement breaks the chain
+BODY = list(range(5000, 5030))
+RENDERED = {
+    "joins": ([27, 28, 27, 28], [7946, 7946]),
+    # a replacement of 13 tokens, "<=<<<<=>"
+    "13_tokens": ([27, 28, 27, 27, 27, 27, 2110], [7946, 27, 27, 27, 7946, 29]),
+    # two replacements with only 3 equal tokens between them
+    "3_tokens_apart": ([27, 28, 27, 28, 9000, 9001, 9002, 27, 28, 27, 28], [7946, 7946, 9000, 9001, 9002, 7946, 7946]),
+    # the answer unchanged after a changed second-to-last token of the earlier prompt
+    "changed_prompt": ([], []),
+}
+
+
+@pytest.mark.parametrize("case", RENDERED)
+def test_only_a_short_replacement_with_the_same_text_continues_the_chain(case):
+    old, new = RENDERED[case]
+    before = SYSTEM[:-2] + [9998] + SYSTEM[-1:] if case == "changed_prompt" else SYSTEM
+    output = BODY[:10] + old + BODY[10:] + [STOP]
+    prompt = before + BODY[:10] + new + BODY[10:] + [STOP] + TOOL_1
+    chains, counts = native_attempt.pack([(0, SYSTEM, output), (1, prompt, [24, STOP])], TOKENIZER)
+
+    if case == "joins":
+        assert chains == [(SYSTEM + output + TOOL_1 + [24, STOP], [[0, 40, 75], [1, 105, 107]])]
+        assert (counts["mismatches"], counts["tolerated"], counts["tolerated_tokens"]) == (0, 1, 6)
+    else:
+        n = len(prompt)
+        assert chains == [(SYSTEM + output, [[0, 40, 40 + len(output)]]), (prompt + [24, STOP], [[1, n, n + 2]])]
+        assert (counts["mismatches"], counts["tolerated"]) == (1, 0)
 
 
 def test_a_call_without_generated_ids_adds_its_context_but_no_target(tmp_path):
@@ -243,7 +288,7 @@ def test_a_timed_out_attempt_whose_last_answer_was_counted_cannot_pass_it_as_sti
     record = _done(tmp_path)
     if lost == "after_done":
         (tmp_path / "call_0001.response.json").unlink()
-    end_state, damaged, chains, _ = asyncio.run(native_attempt._read_attempt(record))
+    end_state, damaged, chains, _ = asyncio.run(native_attempt._read_attempt(record, TOKENIZER))
 
     assert end_state == "timeout" and chains == [(SYSTEM + [11], [[0, 40, 41]])]
     assert damaged == {
@@ -277,7 +322,7 @@ def test_an_answer_file_holding_another_calls_answer_damages_the_attempt(tmp_pat
     (tmp_path / "result.json").write_text(json.dumps(result))
     record = _done(tmp_path)
     (tmp_path / "call_0001.response.json").write_text((tmp_path / "call_0000.response.json").read_text())
-    _, damaged, _, _ = asyncio.run(native_attempt._read_attempt(record))
+    _, damaged, _, _ = asyncio.run(native_attempt._read_attempt(record, TOKENIZER))
 
     assert damaged == "call 1: generated IDs 2, output tokens 1"
 
@@ -361,7 +406,7 @@ def _generated(monkeypatch, path: Path, **fields) -> list[Sample]:
 
     monkeypatch.setattr(native_attempt, "run_attempt", run_attempt)
     sample = Sample(index=3, metadata={"family": "r2e_gym", "task_id": "t"})
-    state = SimpleNamespace(args=SimpleNamespace(opd_teacher_incremental=False))
+    state = SimpleNamespace(args=SimpleNamespace(opd_teacher_incremental=False, hf_checkpoint=TOKENIZER))
     generate_input = GenerateFnInput(state=state, sample=sample, sampling_params={}, evaluation=False)
     output = asyncio.run(native_attempt.generate(generate_input))
     return output.samples if isinstance(output.samples, list) else [output.samples]
@@ -508,7 +553,7 @@ def test_an_attempt_whose_verification_ran_out_trains_its_calls_as_a_verifier_er
     # as the pool's finish, after the worker's confirmed cleanup
     timeout = native_pool.verify_timeout(work, reason, 1600.2, 1603.0)
     fields = {"stop_reason": reason} if timeout is None else {"stop_reason": reason, "verify_timeout": timeout}
-    read = asyncio.run(native_attempt._read_attempt({**_done(tmp_path), **fields}))
+    read = asyncio.run(native_attempt._read_attempt({**_done(tmp_path), **fields}, TOKENIZER))
 
     assert read[:2] == (end_state, None)
     assert read[2] == [(SYSTEM + o0 + TOOL_1 + o1, [[0, 40, 150], [1, 180, 226]])]
@@ -773,6 +818,7 @@ def test_a_teacher_that_fails_every_try_ends_the_run_also_for_an_attempt_that_tr
         opd_native_dir=str(native),
         opd_native_students=1,
         opd_teacher_incremental=True,
+        hf_checkpoint=TOKENIZER,
         custom_rm_path=None,
         rm_url=f"{teacher.url}/generate",
         opd_teacher_urls=None,
@@ -807,7 +853,7 @@ def test_with_token_budgets_the_teacher_follows_an_attempt_from_call_0_once_its_
     _record(path, 2, SYSTEM + [21] + TOOL_1 + [22] + TOOL_2, None)
 
     async def run():
-        calls = native_attempt._answered_calls(native, "5.json", 2)
+        calls = native_attempt._answered_calls(native, "5.json", 2, TOKENIZER)
         first = asyncio.ensure_future(anext(calls))
         await asyncio.sleep(5)
         assert not first.done()

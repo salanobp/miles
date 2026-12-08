@@ -106,7 +106,7 @@ def _claimed_path(native: Path, name: str) -> Path | None:
     return None
 
 
-def _next_answered(path: Path, call: int, chain: list) -> tuple[int, tuple | None]:
+def _next_answered(path: Path, call: int, chain: list, tokenizer: str) -> tuple[int, tuple | None]:
     """From call ``call`` on, the first recorded answer with generated IDs as ``(call_index, its chain up to its
     generated IDs, their start in it)`` and the call after it, or None and the first call not answered yet: the
     recorder links an answer under its name once it is complete, and a call ended without one once the next call's
@@ -117,7 +117,7 @@ def _next_answered(path: Path, call: int, chain: list) -> tuple[int, tuple | Non
         if response.exists():
             _, prompt, output = recorded_answer(response)
             if prompt is not None:
-                tokens, _ = follow(*chain, prompt)
+                tokens, _ = follow(*chain, prompt, tokenizer)
                 start = len(tokens)
                 tokens.extend(output)
                 chain[:] = tokens, (call, prompt, output)
@@ -129,7 +129,7 @@ def _next_answered(path: Path, call: int, chain: list) -> tuple[int, tuple | Non
         call += 1
 
 
-async def _answered_calls(native: Path, name: str, early: int | None):
+async def _answered_calls(native: Path, name: str, early: int | None, tokenizer: str):
     """The attempt's answered calls with generated IDs in order as its records show them, read off the rollout loop,
     from the time call ``early`` has a published answer on, if given; an unreadable record ends them, and what it costs
     is told by the read after done."""
@@ -142,7 +142,7 @@ async def _answered_calls(native: Path, name: str, early: int | None):
                 early = None
         if path is not None and early is None:
             try:
-                call, found = await asyncio.to_thread(_next_answered, path, call, chain)
+                call, found = await asyncio.to_thread(_next_answered, path, call, chain, tokenizer)
             except Exception as error:
                 logger.warning("Native attempt %s: its records stay unread until done: %s", name, error)
                 return
@@ -187,7 +187,8 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
     try:
         await asyncio.shield(write)
         if scores is not None:
-            scores.follow(_answered_calls(native, name, EARLY_CALL if scores.args.opd_teacher_token_budgets else None))
+            early = EARLY_CALL if scores.args.opd_teacher_token_budgets else None
+            scores.follow(_answered_calls(native, name, early, state.args.hf_checkpoint))
         checked = usable = time.monotonic()
         while True:
             await asyncio.sleep(2)
@@ -275,10 +276,12 @@ async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
         if scores is not None and scores.task is not None:
             scores.task.cancel()
         raise
-    end_state, damaged, (chains, counts) = None, None, pack([])
+    end_state, damaged, (chains, counts) = None, None, pack([], args.hf_checkpoint)
     if record is not None:
         try:
-            read = await call_agent_function(_read_attempt, mode="subproc", record=record)
+            read = await call_agent_function(
+                _read_attempt, mode="subproc", record=record, tokenizer=args.hf_checkpoint
+            )
             end_state, damaged, chains, counts = read
         except Exception as error:
             # an unreadable attempt costs the attempt, not the rollout; its report keeps what the done record knows

@@ -31,6 +31,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from tests.fast.backends.fsdp_utils.test_sparse_reverse_kl_step import VOCAB, _on_rank, _wire_response
 from tests.fast.examples.on_policy_distillation.test_native_attempt import CHAINS, NUDGE, SYSTEM, TOOL_1, TOOL_2, _done
+from tests.fast.examples.on_policy_distillation.test_native_attempt import TOKENIZER
 from tests.fast.examples.on_policy_distillation.test_native_attempt import _finish, _record
 from tests.fast.fixtures.driver_fakes import FakeInferenceController, FakeObjectStore, FakeTrainingModel
 from tests.fast.fixtures.rollout_fixtures import _build_args, _with_miles_router, _write_jsonl
@@ -69,15 +70,16 @@ CALLS = [
     (2, TOOL_2, [26]),
     (3, NUDGE, [27, 28, 29]),
 ]
-# CALLS with call 0's answer rendered anew in call 1's prompt, and after call 3 a call without generated IDs, whose
-# context the next call leaves out: the chain on call 3 ends there, also for the teacher while the attempt runs
+# CALLS with call 0's answer "<=>" rendered anew in call 1's prompt, "<" and "=" as "<=", and after call 3 a call
+# without generated IDs, whose context the next call leaves out: the chain on call 3 ends there, also for the teacher
+# while the attempt runs
 TOLERATED_CALLS = [
-    CALLS[0],
-    (1, SYSTEM + [21, 77, 23] + TOOL_1, [24, 25]),
+    (0, SYSTEM, [27, 28, 29]),
+    (1, SYSTEM + [7946, 29] + TOOL_1, [24, 25]),
     CALLS[2],
     CALLS[3],
-    (4, NUDGE + [27, 77, 29] + TOOL_1, []),
-    (5, NUDGE + [27, 77, 29] + TOOL_2, [30, 31]),
+    (4, NUDGE + [7946, 29] + TOOL_1, []),
+    (5, NUDGE + [7946, 29] + TOOL_2, [30, 31]),
 ]
 # the real calls of native_chains.json: a thinking block rendered empty with </think>, then a </think> inserted
 REAL_CALLS = [(i, prompt, output) for i, (prompt, output) in enumerate(CHAINS["rerendered_turns"]["records"])]
@@ -258,6 +260,8 @@ def _rollout(
         with with_mock_server() as mock_server:
             # the production flags of miles-cmd.sh that reach the rollout and its split
             extra_argv = MODULAR_ROLLOUT_BASE_ARGV + [
+                "--hf-checkpoint",
+                TOKENIZER,
                 "--custom-generate-function-path",
                 "examples.on_policy_distillation.native_attempt.generate",
                 "--opd-native-dir",
@@ -464,7 +468,7 @@ def test_scoring_the_calls_while_their_attempts_run_trains_the_same_batch_on_the
         for index in range(ATTEMPTS)
         if index != NEVER_STARTED
         for tokens, spans in pack(
-            (i, p, o) for i, _, p, o in recorded_calls(tmp_path / "late" / "staged" / str(index))
+            ((i, p, o) for i, _, p, o in recorded_calls(tmp_path / "late" / "staged" / str(index))), TOKENIZER
         )[0]
         for _, start, end in spans
     }
@@ -517,9 +521,9 @@ def test_the_calls_missing_after_an_attempt_train_the_same_batch_sent_as_blocks_
     monkeypatch.setattr("examples.on_policy_distillation.native_attempt.EARLY_CALL", 0)
     answered_calls = native_attempt._answered_calls
 
-    async def first_call(native, name, early):
+    async def first_call(native, name, early, tokenizer):
         # the attempt ends before the scoring sees its next call, as for calls answered shortly before an end
-        async for found in answered_calls(native, name, early):
+        async for found in answered_calls(native, name, early, tokenizer):
             yield found
             await asyncio.Event().wait()
 
@@ -671,6 +675,7 @@ def test_a_teacher_rejection_stops_the_running_attempt_and_trains_its_calls_befo
         opd_native_dir=str(native),
         opd_native_students=1,
         opd_teacher_incremental=True,
+        hf_checkpoint=TOKENIZER,
         custom_rm_path=None,
         rm_url=f"{teacher.url}/generate",
         opd_teacher_urls=None,
