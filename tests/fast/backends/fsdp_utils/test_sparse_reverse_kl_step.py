@@ -618,6 +618,9 @@ def _score(
             opd_teacher_concurrency=8,
             sglang_router_request_timeout_secs=60,
         )
+        # early rows without a teacher yet: the stand-in is the one that scored them
+        if opd_sparse_teacher.early_rows.get(ATTEMPT, (0, 0))[0] is None:
+            opd_sparse_teacher.early_rows[ATTEMPT] = args.rm_url, opd_sparse_teacher.early_rows[ATTEMPT][1]
         scoring.append(asyncio.create_task(opd_sparse_teacher.reward_func(args, chains)))
         try:
             return await scoring[0]
@@ -769,7 +772,7 @@ def test_a_teacher_row_with_a_nan_never_reaches_the_trainer(caplog):
     assert lines[0]["client_request_id"] != lines[1]["client_request_id"]
 
 
-def test_a_call_scored_while_its_attempt_ran_on_other_ids_than_its_chains_ends_the_run():
+def test_a_call_scored_while_its_attempt_ran_on_other_ids_than_its_chains_is_scored_again(caplog):
     chains, teacher_by_position = _attempt()
     # the first chain's calls as SourceScores keeps them: call 0 on its IDs, call 1 on IDs that differ after call 0
     other = list(chains[0].tokens)
@@ -780,10 +783,14 @@ def test_a_call_scored_while_its_attempt_ran_on_other_ids_than_its_chains_ends_t
         1: (opd_sparse_teacher._digest(other), 10, rows),
     }
     opd_sparse_teacher.early_rows[ATTEMPT] = None, early
-    requests = []
-    with pytest.raises(NonRetryableError, match="call 1: scored on other IDs than its chain's"):
-        _score(chains, teacher_by_position, requests=requests)
-    assert requests == [] and opd_sparse_teacher.early_rows == {}
+    with caplog.at_level(logging.WARNING, logger=opd_sparse_teacher.__name__):
+        rewards, requests = _score(chains, teacher_by_position)
+    # call 0 keeps its early rows, call 1 and the second chain's call 3 go to the teacher
+    assert rewards == [0.0, 0.0] and [len(r["input_ids"]) for r in requests] == [14, 9]
+    assert [r.getMessage() for r in caplog.records if "other IDs" in r.getMessage()] == [
+        f"attempt {ATTEMPT} call 1: scored on other IDs than its chain's, scoring it again"
+    ]
+    assert opd_sparse_teacher.early_rows == {}
 
 
 def test_a_request_halted_after_it_was_sent_logs_one_failed_try(caplog):

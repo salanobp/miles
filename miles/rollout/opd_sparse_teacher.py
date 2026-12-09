@@ -445,14 +445,18 @@ async def _score_chain(args: Namespace, sample: Sample, url: str, early: dict | 
     # the IDs early's calls were scored on, all in one thread hop: in loss-mask order their ends ascend
     ends = {call_index: end for call_index, _, end in calls if call_index in (early or {})}
     digests = await asyncio.to_thread(_digests, sample.tokens, ends) if ends else {}
+    # rows scored early on other IDs than the chain's (a call missed while the attempt ran) are only a cache: scored again
+    other = {i for i, start, _ in calls if i in ends and early[i][:2] != (digests[i], start)}
+    for call_index in sorted(other):
+        logger.warning(f"attempt {attempt} call {call_index}: scored on other IDs than its chain's, scoring it again")
+    if other:
+        early = {i: v for i, v in early.items() if i not in other}
 
     rows = [EMPTY_ROWS]
     for block in _blocks(args, calls, early):
         call_index, start, end = block[0]
         if early is not None and call_index in early:
-            digest, early_start, call_rows = early[call_index]
-            if (digest, early_start) != (digests[call_index], start):
-                raise ValueError(f"attempt {attempt} call {call_index}: scored on other IDs than its chain's")
+            call_rows = early[call_index][2]
             if call_rows is None:
                 return _cut(sample, rows, start)
             rows.append(call_rows)
