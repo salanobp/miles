@@ -152,9 +152,9 @@ def compute_advantages_and_returns(
 
 
 def count_loss_tokens(args: Namespace, loss_masks: list[torch.Tensor]) -> torch.Tensor:
-    """Count real targets for sparse reverse KL and FSDP PG, with a minimum of one per sample for other losses."""
+    """Count real targets for sparse reverse KL and per-attempt FSDP PG; otherwise count at least one per sample."""
     count_real_targets = args.loss_type == "sparse_reverse_kl" or (
-        args.loss_type == "policy_loss" and args.train_backend == "fsdp"
+        args.loss_type == "policy_loss" and args.train_backend == "fsdp" and not args.backend.calculate_per_token_loss
     )
     empty_sample = 0 if count_real_targets else 1
     return sum(torch.clamp_min(loss_mask.sum(), empty_sample) for loss_mask in loss_masks)

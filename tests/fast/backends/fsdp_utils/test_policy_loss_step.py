@@ -13,6 +13,7 @@ from torch.distributed.device_mesh import init_device_mesh
 
 from miles.backends.fsdp_utils.actor import apply_fsdp2
 from miles.backends.training_utils.data.rollout import prepare_rollout_data
+from miles.backends.training_utils.loss.objective import count_loss_tokens
 from miles.backends.training_utils.parallel import GroupInfo, get_parallel_state
 from miles.backends.training_utils.torch_native import actor as torch_native_actor
 from miles.ray.rollout.train_data_conversion import (
@@ -30,6 +31,7 @@ def test_policy_step_counts_each_attempt_once_across_forked_microbatches(monkeyp
         (1, stem + [13, 14, 15, 16, 17, 18], [1, 1, 1, 1, 1], 1.0),
         (1, list(range(20, 33)), [1, 1, 1], 1.0),  # same attempt in a different microbatch
         (2, [33, 34, 35, 36, 37], [1], 0.0),  # verifier_error still participates with reward 0
+        (3, [0, 0], [0], 1.0),  # completed attempt whose tokens could not be trained
     ]
     samples = []
     for index, (attempt, tokens, mask, reward) in enumerate(specs):
@@ -40,10 +42,12 @@ def test_policy_step_counts_each_attempt_once_across_forked_microbatches(monkeyp
         samples.append(sample)
     samples[0].remove_sample = True
     samples[0].metadata["opd_no_attempt"] = True
-    samples[-1].metadata["end_state"] = "verifier_error"
+    samples[-2].metadata["end_state"] = "verifier_error"
+    samples[-1].remove_sample = True
+    samples[-1].metadata["opd_no_attempt"] = False
 
     data_args = make_args(
-        global_batch_size=3,
+        global_batch_size=4,
         use_dynamic_batch_size=True,
         max_tokens_per_gpu=20,
         balance_by_flops=False,
@@ -53,7 +57,7 @@ def test_policy_step_counts_each_attempt_once_across_forked_microbatches(monkeyp
     trainer_args = make_trainer_args(
         train_backend="fsdp",
         loss_type="policy_loss",
-        global_batch_size=3,
+        global_batch_size=4,
         use_dynamic_batch_size=True,
         max_tokens_per_gpu=20,
         micro_batch_size=1,
@@ -92,9 +96,9 @@ def test_policy_step_counts_each_attempt_once_across_forked_microbatches(monkeyp
             return data, rollout_data
 
         data, rollout_data = pack(samples)
-        assert data["rewards"] == [0.0, 0.5, 0.5, 0.5, -0.5]
-        assert data["rollout_mask_sums"] == [0, 10, 10, 10, 1]
-        assert rollout_data["num_rollouts"] == [3]
+        assert data["rewards"] == pytest.approx([0.0, 1 / 3, 1 / 3, 1 / 3, -2 / 3, 1 / 3])
+        assert data["rollout_mask_sums"] == [0, 10, 10, 10, 1, 0]
+        assert rollout_data["num_rollouts"] == [4]
         assert len(rollout_data["micro_batch_indices"]) > 1
 
         apply_fsdp2(
@@ -128,20 +132,25 @@ def test_policy_step_counts_each_attempt_once_across_forked_microbatches(monkeyp
         assert rollout_data.get("log_probs") is None
         assert len(reports) == 1
         (report,) = reports
-        assert report["train/pg_loss"] == pytest.approx(0.0, abs=1e-7)
+        assert report["train/pg_loss"] == pytest.approx(1 / 6)
         assert report["train/grad_norm"] > 0
-        assert report["train/tis_clipfrac"] == pytest.approx(2 / 3)
+        assert report["train/tis_clipfrac"] == pytest.approx(2 / 4)
         assert report["train/train_rollout_logprob_abs_diff"] > 0
         assert report["train/train_rollout_kl"] > 0
 
         # With initialized AdamW moments, an all-lost rollout must keep the optimizer and scheduler still.
-        lost = [copy(samples[0]) for _ in range(3)]
+        lost = [copy(samples[0]) for _ in range(4)]
         for index, sample in enumerate(lost):
             sample.index = sample.rollout_id = index + len(samples)
         data, empty_rollout_data = pack(lost)
-        assert data["rewards"] == [0.0, 0.0, 0.0]
+        assert data["rewards"] == [0.0] * 4
         actor._train_core(1, empty_rollout_data)
         assert actor.lr_scheduler.last_epoch == starting_step + 1
         assert len(reports) == 1
     finally:
         dist.destroy_process_group()
+
+
+def test_fsdp_policy_token_mean_keeps_the_legacy_empty_sample_count():
+    args = make_trainer_args(train_backend="fsdp", loss_type="policy_loss", calculate_per_token_loss=True)
+    assert count_loss_tokens(args, [torch.ones(1), torch.zeros(1)]).item() == 2
