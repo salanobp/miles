@@ -406,13 +406,14 @@ class SourceScores:
         return any(rows is None for *_, rows in self.rows.values())
 
 
-def drop_targets(sample: Sample) -> None:
+def drop_targets(sample: Sample, *, teacher: bool = True) -> None:
     """Keeps ``sample`` in the batch as a short row without targets or teacher rows: its attempt still counts toward
     the rollout's one update, and it trains nothing."""
     sample.tokens, sample.response, sample.response_length, sample.loss_mask = [0, 0], "", 1, [0]
     sample.metadata = {**sample.metadata, "opd_calls": []}
     sample.status, sample.remove_sample = Sample.Status.FAILED, True
-    sample.teacher_top_ids, sample.teacher_top_log_probs, sample.teacher_extra_log_probs = EMPTY_ROWS
+    if teacher:
+        sample.teacher_top_ids, sample.teacher_top_log_probs, sample.teacher_extra_log_probs = EMPTY_ROWS
 
 
 def _blocks(args: Namespace, calls: list, early: dict | None) -> list[list]:
