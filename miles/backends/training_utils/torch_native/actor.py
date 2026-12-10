@@ -374,7 +374,6 @@ class TorchNativeTrainRayActor(TrainRayActor):
     ) -> None:
         args = self.args
         num_step_tokens = _count_step_loss_tokens(args, data_iterator, num_microbatches)
-        # only the sparse reverse KL counts no token for a sample without targets
         empty_steps = num_step_tokens.eq(0).tolist()
         data_iterator.reset()
         keys = TRAIN_KEYS + SAMPLING_MASK_KEYS if args.use_sampling_support_replay else TRAIN_KEYS

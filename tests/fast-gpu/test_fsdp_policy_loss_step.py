@@ -29,7 +29,7 @@ def test_forked_policy_loss_matches_full_logits():
     try:
         size = dist.get_world_size()
         assert size == 2, "launch the test with torchrun on two GPUs"
-        trivial = GroupInfo(rank=0, size=1, group=None)
+        trivial = GroupInfo(rank=0, size=1, group=dist.new_group([rank], use_local_synchronization=True))
         dp = GroupInfo(rank=rank, size=size, group=dist.group.WORLD)
         set_parallel_state(
             ParallelState(
@@ -53,6 +53,7 @@ def assert_forked_policy_loss_matches_full_logits(rank, size):
         calculate_per_token_loss=False,
         skip_actor_forward_only=True,
         use_tis=True,
+        eps_clip_high=0.2,
         entropy_coef=0.01,
     )
     torch.manual_seed(42)

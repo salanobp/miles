@@ -1,5 +1,6 @@
 """One real Torch Native FSDP policy step on CPU with a rollout-side fork and TIS."""
 
+from copy import copy
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +13,7 @@ from torch.distributed.device_mesh import init_device_mesh
 
 from miles.backends.fsdp_utils.actor import apply_fsdp2
 from miles.backends.training_utils.data.rollout import prepare_rollout_data
+from miles.backends.training_utils.parallel import GroupInfo, get_parallel_state
 from miles.backends.training_utils.torch_native import actor as torch_native_actor
 from miles.ray.rollout.train_data_conversion import (
     convert_samples_to_train_data,
@@ -60,6 +62,7 @@ def test_policy_step_counts_each_attempt_once_across_forked_microbatches(monkeyp
         calculate_per_token_loss=False,
         skip_actor_forward_only=True,
         use_tis=True,
+        eps_clip_high=0.2,
         qkv_format="thd",
         data_pad_size_multiplier=8,
         use_pytorch_profiler=False,
@@ -68,20 +71,29 @@ def test_policy_step_counts_each_attempt_once_across_forked_microbatches(monkeyp
     dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'rdzv'}", rank=0, world_size=1)
     try:
         _on_rank(monkeypatch, rank=0, dp_size=1, group=dist.group.WORLD)
+        get_parallel_state().tp = GroupInfo(rank=0, size=1, group=dist.group.WORLD)
         # HF's CPU GDN kernel cannot read a different initial state per packed chain.
         # The GPU parity test exercises that scan; here the real FSDP step verifies the fork data and loss.
         model = _model(torch.float32, layer_types=("full_attention", "full_attention"))
         actor = _actor(model, trainer_args)
-        data = convert_samples_to_train_data(
-            data_args, samples, metadata={},
-            custom_convert_samples_to_train_data_func=None, custom_reward_post_process_func=None,
-        )
+
+        def pack(samples):
+            data = convert_samples_to_train_data(
+                data_args,
+                samples,
+                metadata={},
+                custom_convert_samples_to_train_data_func=None,
+                custom_reward_post_process_func=None,
+            )
+            (shard,) = split_train_data_by_dp(data_args, data, actor.train_parallel_config)
+            rollout_data = prepare_rollout_data(
+                trainer_args, process_rollout_data_shard(trainer_args, shard), sample_device=torch.device("cpu")
+            )
+            return data, rollout_data
+
+        data, rollout_data = pack(samples)
         assert data["rewards"] == [0.0, 0.5, 0.5, 0.5, -0.5]
         assert data["rollout_mask_sums"] == [0, 10, 10, 10, 1]
-        (shard,) = split_train_data_by_dp(data_args, data, actor.train_parallel_config)
-        rollout_data = prepare_rollout_data(
-            trainer_args, process_rollout_data_shard(trainer_args, shard), sample_device=torch.device("cpu")
-        )
         assert rollout_data["num_rollouts"] == [3]
         assert len(rollout_data["micro_batch_indices"]) > 1
 
@@ -121,5 +133,15 @@ def test_policy_step_counts_each_attempt_once_across_forked_microbatches(monkeyp
         assert report["train/tis_clipfrac"] == pytest.approx(2 / 3)
         assert report["train/train_rollout_logprob_abs_diff"] > 0
         assert report["train/train_rollout_kl"] > 0
+
+        # With initialized AdamW moments, an all-lost rollout must keep the optimizer and scheduler still.
+        lost = [copy(samples[0]) for _ in range(3)]
+        for index, sample in enumerate(lost):
+            sample.index = sample.rollout_id = index + len(samples)
+        data, empty_rollout_data = pack(lost)
+        assert data["rewards"] == [0.0, 0.0, 0.0]
+        actor._train_core(1, empty_rollout_data)
+        assert actor.lr_scheduler.last_epoch == starting_step + 1
+        assert len(reports) == 1
     finally:
         dist.destroy_process_group()

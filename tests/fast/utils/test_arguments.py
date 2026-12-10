@@ -3508,7 +3508,7 @@ class TestValidateRematerializeParamFromMasterWeight:
     @pytest.mark.parametrize(
         "overrides",
         [
-            {"train_backend": "torchtitan"},
+            {"train_backend": "fsdp"},
             {"lora_rank": 8},
             {"lora_adapter_path": "/path/to/adapter"},
             {"debug_disable_optimizer": True},
@@ -3696,7 +3696,7 @@ class TestValidateSkipActorForwardOnly:
     @pytest.mark.parametrize(
         "overrides",
         [
-            {"train_backend": "fsdp"},
+            {"train_backend": "torchtitan"},
             {"loss_type": "custom_loss"},
             {"compute_advantages_and_returns": False},
             {"keep_old_actor": True},
