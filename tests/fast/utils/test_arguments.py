@@ -1291,7 +1291,7 @@ def _fused_lm_head_args(extra):
     ("extra", "message"),
     [
         (["--true-on-policy-mode"], "fused_lm_head does not support --true-on-policy-mode"),
-        (["--train-backend", "fsdp"], "needs --train-backend megatron"),
+        (["--train-backend", "fsdp", "--loss-type", "sft_loss"], "on FSDP needs --loss-type policy_loss"),
         (["--loss-type", "custom_loss"], "supports --loss-type policy_loss and sft_loss"),
         (["--loss-type", "score_centering"], "supports --loss-type policy_loss and sft_loss"),
         (["--multi-lora-n-adapters", "2"], "does not support multi-LoRA"),
@@ -3508,7 +3508,7 @@ class TestValidateRematerializeParamFromMasterWeight:
     @pytest.mark.parametrize(
         "overrides",
         [
-            {"train_backend": "fsdp"},
+            {"train_backend": "torchtitan"},
             {"lora_rank": 8},
             {"lora_adapter_path": "/path/to/adapter"},
             {"debug_disable_optimizer": True},
@@ -3573,6 +3573,34 @@ def test_skip_actor_forward_only_is_gated_during_miles_validation():
 
     with pytest.raises(AssertionError, match="--skip-actor-forward-only"):
         miles_validate_args(args)
+
+
+def test_fsdp_forked_policy_accepts_the_production_batch_and_skips_forward(monkeypatch):
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "train_async.py",
+            "--train-backend", "fsdp",
+            "--loss-type", "policy_loss",
+            "--log-probs-backend", "fused_lm_head",
+            "--skip-actor-forward-only",
+            "--disable-grpo-std-normalization",
+            "--state-passing-segment-length", "16384",
+            "--state-passing-fork-shared-prefix",
+            "--use-dynamic-batch-size",
+            "--max-tokens-per-gpu", "114688",
+            "--micro-batch-size", "1",
+            "--rollout-batch-size", "32",
+            "--n-samples-per-prompt", "16",
+            "--global-batch-size", "512",
+            "--actor-num-gpus-per-node", "6",
+            "--num-rollout", "1",
+        ],
+    )
+    args, _ = parse_args_and_get_parser()
+    assert args.skip_actor_forward_only
+    assert not args.raw_fsdp.calculate_per_token_loss
 
 
 def _make_skip_actor_forward_only_args(**overrides) -> SimpleNamespace:

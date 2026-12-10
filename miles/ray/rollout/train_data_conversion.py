@@ -397,9 +397,17 @@ def _normalize_rewards_by_rollout(
     if not samples:
         return []
 
-    normalized_rewards = torch.empty(len(raw_rewards), dtype=torch.float)
+    normalized_rewards = torch.zeros(len(raw_rewards), dtype=torch.float)
     for prompt_segments in reward_group_segments(args, samples, prompt_group_sizes):
         rollout_segment_groups = rollout_segments(samples, prompt_segments)
+        if args.loss_type == "policy_loss":
+            rollout_segment_groups = [
+                rows
+                for rows in rollout_segment_groups
+                if not all(samples[row].metadata.get("opd_no_attempt") is True for row in rows)
+            ]
+            if not rollout_segment_groups:
+                continue
         shared_rewards: list[float] = []
         for sibling_rows in rollout_segment_groups:
             sibling_rewards = [raw_rewards[segment_index] for segment_index in sibling_rows]
@@ -415,7 +423,7 @@ def _normalize_rewards_by_rollout(
         # In all-correct groups the only signal is length. Standardizing it would
         # amplify arbitrarily small penalties into full-strength advantages.
         length_only = unshaped_rewards is not None and all(
-            is_correct_reward(unshaped_rewards[row]) for row in prompt_segments
+            is_correct_reward(unshaped_rewards[row]) for rows in rollout_segment_groups for row in rows
         )
         if (
             args.advantage_estimator in ["grpo", "gspo"]

@@ -11,6 +11,7 @@ from miles.backends.fsdp_utils import checkpoint
 from miles.backends.fsdp_utils.adaptations import routing_replay
 from miles.backends.fsdp_utils.config import FsdpArgsNamespace
 from miles.backends.megatron_utils.checkpoint_request import MegatronCkptLoadConfig
+from miles.backends.training_utils.loss.hub.logit_processors import DEFAULT_LM_HEAD_TILE_ROWS
 from miles.backends.training_utils.loss.hub.sparse_reverse_kl import (
     SPECIAL_IDS,
     TOP_K,
@@ -98,6 +99,11 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
 
         self.arch_adapter = resolve_arch_adapter(self.hf_config)
         validate_hf_config(self.hf_config, verified=self.arch_adapter.verified, rank=dist.get_rank())
+        if self.args.log_probs_backend == "fused_lm_head" and self.hf_config.model_type not in (
+            "qwen3_5",
+            "qwen3_5_text",
+        ):
+            raise ValueError("FSDP fused_lm_head requires a Qwen3.5 model")
         self.precision_policy = self.arch_adapter.resolve_precision(default_precision_policy(args), args)
 
         routing_replay.enable(args)
@@ -340,7 +346,44 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         per-response chunks, which avoids a full-vocab fp32 tensor."""
         model_args = self._get_model_inputs_args(batch)
         with precision_forward_context(self.precision_policy):
+            if self.args.log_probs_backend == "fused_lm_head":
+                return self._target_logprob_forward(model, model_args, batch, with_entropy=False)
             return model(**model_args).logits
+
+    def _target_logprob_forward(self, model, model_args, batch, *, with_entropy: bool) -> torch.Tensor:
+        from miles.backends.training_utils.loss.hub.fused_log_probs import fused_lm_head_log_probs_and_entropy
+
+        rows = batch["input_loss_masks"][0].nonzero().squeeze(-1)
+        targets = batch["tokens"][0, rows]
+        response_mask = torch.cat(batch["loss_masks"]).bool()
+        tile_rows = self.args.log_probs_chunk_size
+        head = model.get_output_embeddings()
+
+        def score_targets(hidden):
+            # Capture the unsharded weight inside the FSDP forward, including for tile recomputation.
+            project = partial(torch.nn.functional.linear, weight=head.weight, bias=head.bias)
+            log_probs, entropy = fused_lm_head_log_probs_and_entropy(
+                hidden[0],
+                project,
+                torch.arange(rows.numel(), device=rows.device),
+                targets,
+                tp_group=None,
+                temperature=self.args.rollout_temperature,
+                with_entropy=with_entropy,
+                entropy_requires_grad=self.args.entropy_coef != 0,
+                tile_rows=tile_rows if tile_rows > 0 else DEFAULT_LM_HEAD_TILE_ROWS,
+            )
+            # Preserve response alignment for the policy loss, TIS and the no-grad pass.
+            columns = [log_probs.new_zeros(response_mask.shape).masked_scatter(response_mask, log_probs)]
+            if entropy is not None:
+                columns.append(entropy.new_zeros(response_mask.shape).masked_scatter(response_mask, entropy))
+            return torch.stack(columns, dim=-1)
+
+        head.forward = score_targets
+        try:
+            return model(**model_args, logits_to_keep=rows - 1).logits
+        finally:
+            del head.forward
 
     def _step_runner(self) -> LinearStepRunner:
         return LinearStepRunner(self._forward, self._zero_grad, self._apply_step)
@@ -372,6 +415,11 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         replay_stage = routing_replay.stage(routing_replay.REPLAY_FORWARD) if replaying else nullcontext()
         with replay_stage, precision_forward_context(self.precision_policy):
             if self.args.loss_type != "sparse_reverse_kl":
+                if self.args.log_probs_backend == "fused_lm_head":
+                    with_entropy = (
+                        not torch.is_grad_enabled() or self.args.entropy_coef != 0 or self.args.observe_training_entropy
+                    )
+                    return self._target_logprob_forward(self.model, model_args, batch, with_entropy=with_entropy)
                 return self.model(**model_args).logits
             # HF hands the output layer only the hidden rows that predict a target (row p - 1 predicts token p); for
             # this forward it returns their reverse KL against the teacher rows, a block at a time, not their logits

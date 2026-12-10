@@ -956,9 +956,13 @@ def validate_log_probs_backend_args(args) -> None:
 
 def _validate_fused_lm_head_args(args) -> None:
     """The model returns the output layer's input, so only losses that score target tokens can read it."""
+    if args.train_backend == "fsdp":
+        if args.loss_type != "policy_loss":
+            raise ValueError("--log-probs-backend fused_lm_head on FSDP needs --loss-type policy_loss")
+        return
     if args.train_backend != "megatron":
         raise ValueError(
-            "--log-probs-backend fused_lm_head needs --train-backend megatron (GPTModel's output_processor)"
+            "--log-probs-backend fused_lm_head needs --train-backend megatron or fsdp"
         )
     if args.loss_type not in ("policy_loss", "sft_loss"):
         raise ValueError(
@@ -2118,25 +2122,26 @@ def miles_validate_args(args):
 
 def validate_skip_actor_forward_only(args) -> None:
     option = "--skip-actor-forward-only"
-    assert args.train_backend == "megatron", f"{option} only supports --train-backend megatron"
+    assert args.train_backend in ("megatron", "fsdp"), f"{option} only supports --train-backend megatron or fsdp"
     assert args.loss_type == "policy_loss", f"{option} only supports --loss-type policy_loss"
     assert args.compute_advantages_and_returns, f"{option} requires actor advantage computation"
 
+    megatron = args.train_backend == "megatron"
     incompatible_options = [
         name
         for name, enabled in (
             ("--keep-old-actor", args.keep_old_actor),
             ("--kl-coef", args.kl_coef != 0),
             ("--use-opd", args.use_opd),
-            ("--hidden-dropout", args.hidden_dropout != 0),
-            ("--attention-dropout", args.attention_dropout != 0),
+            ("--hidden-dropout", megatron and args.hidden_dropout != 0),
+            ("--attention-dropout", megatron and args.attention_dropout != 0),
             ("--lora-dropout", args.lora_dropout != 0),
-            ("--moe-input-jitter-eps", args.moe_input_jitter_eps not in (None, 0)),
-            ("--moe-router-force-load-balancing", args.moe_router_force_load_balancing),
-            ("--moe-router-force-biased", args.moe_router_force_biased is not None),
+            ("--moe-input-jitter-eps", megatron and args.moe_input_jitter_eps not in (None, 0)),
+            ("--moe-router-force-load-balancing", megatron and args.moe_router_force_load_balancing),
+            ("--moe-router-force-biased", megatron and args.moe_router_force_biased is not None),
             (
                 "--moe-router-load-balancing-type sinkhorn",
-                "sinkhorn" in args.moe_router_load_balancing_type,
+                megatron and "sinkhorn" in args.moe_router_load_balancing_type,
             ),
             ("--use-rollout-entropy", args.use_rollout_entropy),
             ("--true-on-policy-mode", args.true_on_policy_mode),

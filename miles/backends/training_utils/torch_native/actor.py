@@ -111,9 +111,14 @@ class TorchNativeTrainRayActor(TrainRayActor):
 
     @property
     def train_parallel_config(self) -> TrainParallelConfig:
-        # the sparse OPD schedules on the rollout side, so an attempt's chains train in one update
+        # Schedule chains on the rollout side so each attempt trains in one update, including its forks.
+        fsdp_forked_policy = (
+            self.backend_name == "fsdp"
+            and self.args.loss_type == "policy_loss"
+            and self.args.backend.state_passing_fork_shared_prefix
+        )
         return get_parallel_state().train_parallel_config(
-            supports_precomputed_schedule=self.args.loss_type == "sparse_reverse_kl"
+            supports_precomputed_schedule=self.args.loss_type == "sparse_reverse_kl" or fsdp_forked_policy
         )
 
     def _build_weight_updater(self, model, iterator_factory: Callable) -> WeightUpdater:
@@ -266,11 +271,15 @@ class TorchNativeTrainRayActor(TrainRayActor):
         if self.args.loss_type == "sparse_reverse_kl":
             return data_iterator, num_microbatches
 
+        if self.args.skip_actor_forward_only:
+            assert len(num_microbatches) == 1, "--skip-actor-forward-only requires one optimizer step per rollout"
+            assert rollout_data.get("log_probs") is None, "--skip-actor-forward-only needs no pre-scored actor log-probs"
         if self.ref_runner is not None:
             with routing_replay.stage(routing_replay.FALLTHROUGH), self._ref_context():
                 rollout_data.update(self._log_probs(self.ref_runner, data_iterator, num_microbatches, "ref_"))
-        with routing_replay.stage(routing_replay.log_prob_stage(self.args)):
-            rollout_data.update(self._log_probs(runner, data_iterator, num_microbatches))
+        if not self.args.skip_actor_forward_only:
+            with routing_replay.stage(routing_replay.log_prob_stage(self.args)):
+                rollout_data.update(self._log_probs(runner, data_iterator, num_microbatches))
         routing_replay.rewind()
 
         # PaddedRows keeps the per-sample tensors on the host, so their whitening reduces over the gloo group
@@ -323,6 +332,7 @@ class TorchNativeTrainRayActor(TrainRayActor):
     ) -> None:
         args = self.args
         state = get_parallel_state()
+        num_rollouts = None if args.backend.calculate_per_token_loss else data_iterator.rollout_data.get("num_rollouts")
 
         def apply_step(step_id: int, losses_reduced: list[dict]) -> None:
             metrics = runner.apply_step()
@@ -337,7 +347,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
                 )
             log_train_step(
                 args=args,
-                loss_dict=aggregate_train_losses(losses_reduced),
+                loss_dict=aggregate_train_losses(
+                    losses_reduced, num_rollouts=None if num_rollouts is None else num_rollouts[step_id]
+                ),
                 grad_norm=metrics.grad_norm,
                 rollout_id=rollout_id,
                 step_id=step_id,
@@ -366,6 +378,9 @@ class TorchNativeTrainRayActor(TrainRayActor):
         empty_steps = num_step_tokens.eq(0).tolist()
         data_iterator.reset()
         keys = TRAIN_KEYS + SAMPLING_MASK_KEYS if args.use_sampling_support_replay else TRAIN_KEYS
+        num_rollouts = None if args.backend.calculate_per_token_loss else data_iterator.rollout_data.get("num_rollouts")
+        if not args.backend.calculate_per_token_loss and args.loss_type == "policy_loss" and self.backend_name == "fsdp":
+            keys = keys + ["rollout_mask_sums"]
 
         def log_memory(phase: str, step_id: int, micro: int | None, n_micro: int, batch: dict | None) -> None:
             # one line per rank from the allocator's host-side counters and the batch's host metadata, with no sync;
@@ -431,7 +446,13 @@ class TorchNativeTrainRayActor(TrainRayActor):
             batches = self._fetch_batches(self.prof.iterate_train_actor(progress), data_iterator, keys)
             losses_reduced = runner.forward_backward_step(
                 logged(batches, step_id, microbatches),
-                partial(_step_loss, args, microbatches, num_step_tokens[step_id]),
+                partial(
+                    _step_loss,
+                    args,
+                    microbatches,
+                    num_step_tokens[step_id],
+                    num_rollouts=None if num_rollouts is None else num_rollouts[step_id],
+                ),
             )
             finish_step(step_id, losses_reduced)
             log_memory("optimizer", step_id, None, microbatches, None)
@@ -487,7 +508,13 @@ def _count_step_loss_tokens(args, data_iterator: DataIterator, num_microbatches:
 
 
 def _step_loss(
-    args, num_microbatches: int, num_step_tokens: torch.Tensor, logits: torch.Tensor, batch: dict
+    args,
+    num_microbatches: int,
+    num_step_tokens: torch.Tensor,
+    logits: torch.Tensor,
+    batch: dict,
+    *,
+    num_rollouts: int | None = None,
 ) -> tuple[torch.Tensor, dict]:
     loss, _normalizer, log_dict = loss_function(
         args=args,
@@ -496,5 +523,6 @@ def _step_loss(
         logits=logits,
         apply_megatron_loss_scaling=False,
         num_step_tokens=num_step_tokens,
+        num_rollouts=num_rollouts,
     )
     return loss, log_dict

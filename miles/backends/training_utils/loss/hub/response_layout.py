@@ -239,6 +239,9 @@ class PackedSlices:
         return torch.cat(self.local_loss_masks, dim=0).to(device=self.device)
 
     def score(self, logits, *, with_entropy, entropy_requires_grad):
+        if self.args.train_backend == "fsdp" and self.args.log_probs_backend == "fused_lm_head":
+            # FSDP scores its output layer inside the sharded forward and returns packed response scores.
+            return logits[:, 0], logits[:, 1] if with_entropy else None
         result = get_log_probs_and_entropy(
             logits,
             args=self.args,
@@ -315,6 +318,12 @@ class PackedSlices:
         )
 
     def forward_log_probs(self, logits, *, with_entropy, use_sampling_mask):
+        if self.args.train_backend == "fsdp" and self.args.log_probs_backend == "fused_lm_head":
+            log_probs, entropy = self.score(logits, with_entropy=with_entropy, entropy_requires_grad=False)
+            result = {"log_probs": self.per_sample(log_probs)}
+            if entropy is not None:
+                result["entropy"] = self.per_sample(entropy)
+            return result
         return get_log_probs_and_entropy(
             logits=logits,
             args=self.args,

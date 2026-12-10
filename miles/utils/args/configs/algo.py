@@ -216,7 +216,7 @@ class AlgoConfig(BaseConfig):
         bool,
         Arg(
             help=(
-                "Skip the standalone Megatron actor forward-only pass. With --use-rollout-logprobs, those log-"
+                "Skip the standalone Megatron or FSDP actor forward-only pass. With --use-rollout-logprobs, those log-"
                 "probs remain the old-policy baseline; otherwise detached training log-probs are reused and the"
                 " actor importance log-ratio is exactly 0. This requires a single optimizer step. The skipped "
                 "pass's rollout/log_probs metric is not emitted. Custom model providers and the before-train-"

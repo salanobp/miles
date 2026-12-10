@@ -68,6 +68,7 @@ class _Provider(TorchNativeTrainRayActor):
             use_sampling_support_replay=False,
             save_debug_train_data=None,
             loss_type="policy_loss",
+            skip_actor_forward_only=False,
         )
         self.model_parts = [MagicMock()]
         self.optimizers = [object()]
@@ -258,7 +259,7 @@ def _train_one_dp_rank(rank: int, world_size: int, port: int) -> None:
     )
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(base_module, "get_batch", _cpu_batch)
-        patch.setattr(base_module, "aggregate_train_losses", lambda losses: {})
+        patch.setattr(base_module, "aggregate_train_losses", lambda losses, **kwargs: {})
         patch.setattr(base_module, "log_train_step", lambda **kwargs: None)
         # the gloo ranks have no accelerator to reduce the token counts on
         patch.setattr(base_module.platforms.current_platform, "current_device", lambda: torch.device("cpu"))
