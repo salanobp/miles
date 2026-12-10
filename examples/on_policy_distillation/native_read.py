@@ -24,17 +24,14 @@ TOLERANCE, ANCHOR = 12, 4
 THINK_ADDED = [((), (198, 248069)), ((), (248069, 271)), ((198,), (271, 248069, 271))]
 
 
-def recorded_calls(path: Path):
-    """The attempt's recorded calls in order as ``(call_index, http_status, prompt_ids, generated_ids, logprobs)``: the status
-    is None without an answer, such as the call still running when the attempt ended, and the IDs are None unless a
-    200 answer carries the IDs of its token usage."""
+def recorded_calls(path: Path, *, with_logprobs: bool = False):
+    """The recorded calls in order, as index, HTTP status, prompt IDs and output IDs, with optional sampled logprobs.
+    The status is None without an answer, and the IDs are None unless a 200 answer carries the IDs of its token usage."""
     for request in sorted(path.glob("call_*.request.json"), key=lambda p: int(p.name[5:].split(".")[0])):
         stem = request.name.split(".")[0]
         response = path / f"{stem}.response.json"
-        if not response.exists():
-            yield int(stem[5:]), None, None, None, None
-            continue
-        yield int(stem[5:]), *recorded_answer(response)
+        answer = recorded_answer(response) if response.exists() else (None, None, None, None)
+        yield (int(stem[5:]), *(answer if with_logprobs else answer[:3]))
 
 
 def recorded_answer(response: Path) -> tuple[int, list[int] | None, list[int] | None, list[float] | None]:
@@ -267,7 +264,7 @@ async def _read_attempt(
     with ThreadPoolExecutor(16) as pool:
         list(pool.map(_read_quietly, sorted(path.glob("call_*.response.json"))))
     result = json.loads((path / "result.json").read_text())
-    calls = list(recorded_calls(path))
+    calls = list(recorded_calls(path, with_logprobs=True))
     end_state, damaged = result["status"], damage(calls, record, result)
     if "verify_timeout" in record and damaged is None:
         # the executor confirmed the worker's cleanup after its final verification gave no verdict in time
@@ -292,7 +289,7 @@ async def _read_attempt(
     chains, counts = pack(((i, prompt, output) for i, _, prompt, output, _ in calls), tokenizer, logprobs_by_call)
     counts["loop"] = int(command_loop(path))
     if rl:
-        counts["solved"] = int(result.get("correct") is True)
+        counts["solved"] = int(end_state == "completed" and result.get("correct") is True)
     return end_state, damaged, chains, counts
 
 

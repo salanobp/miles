@@ -319,9 +319,11 @@ async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
         ),
     )
     if rl:
-        sample.metadata["opd_no_attempt"] = record is None
+        # A start error can have created a result directory without ever reaching a model call.
+        no_attempt = record is None or (end_state == "infrastructure_error" and record.get("calls") == [])
+        sample.metadata["opd_no_attempt"] = no_attempt
         sample.reward = float(counts.get("solved", 0))
-        if record is not None:
+        if not no_attempt:
             sample.metadata["opd_solved"] = int(sample.reward)
     if not trained:
         # no teacher call and no target: with a set reward the row passes the rollout's filters as it is
