@@ -408,7 +408,9 @@ def _generated(monkeypatch, path: Path, **fields) -> list[Sample]:
 
     monkeypatch.setattr(native_attempt, "run_attempt", run_attempt)
     sample = Sample(index=3, metadata={"family": "r2e_gym", "task_id": "t"})
-    state = SimpleNamespace(args=SimpleNamespace(opd_teacher_incremental=False, hf_checkpoint=TOKENIZER))
+    state = SimpleNamespace(
+        args=SimpleNamespace(opd_teacher_incremental=False, hf_checkpoint=TOKENIZER, loss_type="sparse_reverse_kl")
+    )
     generate_input = GenerateFnInput(state=state, sample=sample, sampling_params={}, evaluation=False)
     output = asyncio.run(native_attempt.generate(generate_input))
     return output.samples if isinstance(output.samples, list) else [output.samples]
@@ -769,7 +771,12 @@ def test_an_attempt_whose_agent_ended_is_back_from_its_student_once_and_keeps_it
 def test_an_error_outside_the_attempts_records_ends_the_run(tmp_path, monkeypatch):
     """The executors' directory is gone: the ticket cannot be written, which every later attempt meets as well."""
     monkeypatch.setattr(native_attempt, "_students", [0])
-    args = SimpleNamespace(opd_native_dir=str(tmp_path / "gone"), opd_native_students=1, opd_teacher_incremental=False)
+    args = SimpleNamespace(
+        opd_native_dir=str(tmp_path / "gone"),
+        opd_native_students=1,
+        opd_teacher_incremental=False,
+        loss_type="sparse_reverse_kl",
+    )
     state = SimpleNamespace(args=args)
     sample = Sample(index=3, metadata={"family": "r2e_gym", "task_id": "t"})
     generate_input = GenerateFnInput(state=state, sample=sample, sampling_params={}, evaluation=False)
@@ -823,6 +830,7 @@ def test_a_teacher_that_fails_every_try_ends_the_run_also_for_an_attempt_that_tr
         opd_native_dir=str(native),
         opd_native_students=1,
         opd_teacher_incremental=True,
+        loss_type="sparse_reverse_kl",
         hf_checkpoint=TOKENIZER,
         custom_rm_path=None,
         rm_url=f"{teacher.url}/generate",

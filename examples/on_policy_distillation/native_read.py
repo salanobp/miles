@@ -5,6 +5,7 @@ in starts without miles' imports.
 
 import functools
 import json
+import math
 import re
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -24,21 +25,20 @@ THINK_ADDED = [((), (198, 248069)), ((), (248069, 271)), ((198,), (271, 248069, 
 
 
 def recorded_calls(path: Path):
-    """The attempt's recorded calls in order as ``(call_index, http_status, prompt_ids, generated_ids)``: the status
+    """The attempt's recorded calls in order as ``(call_index, http_status, prompt_ids, generated_ids, logprobs)``: the status
     is None without an answer, such as the call still running when the attempt ended, and the IDs are None unless a
     200 answer carries the IDs of its token usage."""
     for request in sorted(path.glob("call_*.request.json"), key=lambda p: int(p.name[5:].split(".")[0])):
         stem = request.name.split(".")[0]
         response = path / f"{stem}.response.json"
         if not response.exists():
-            yield int(stem[5:]), None, None, None
+            yield int(stem[5:]), None, None, None, None
             continue
         yield int(stem[5:]), *recorded_answer(response)
 
 
-def recorded_answer(response: Path) -> tuple[int, list[int] | None, list[int] | None]:
-    """A recorded answer's HTTP status, prompt and generated IDs, these None unless a 200 answer carries the IDs of its
-    token usage."""
+def recorded_answer(response: Path) -> tuple[int, list[int] | None, list[int] | None, list[float] | None]:
+    """The HTTP status, prompt and generated IDs, and optional sampled logprobs from a recorded answer."""
     record = json.loads(response.read_text())
     try:
         body = json.loads(record["body"]) if record["http_status"] == 200 else {}
@@ -54,8 +54,9 @@ def recorded_answer(response: Path) -> tuple[int, list[int] | None, list[int] | 
         or len(prompt) != usage.get("prompt_tokens")
         or len(outputs[0]) != usage.get("completion_tokens")
     ):
-        return record["http_status"], None, None
-    return record["http_status"], prompt, outputs[0]
+        return record["http_status"], None, None, None
+    logprobs = sglext.get("output_logprobs")
+    return record["http_status"], prompt, outputs[0], logprobs[0] if logprobs else None
 
 
 def damage(calls: list, record: dict, result: dict) -> str | None:
@@ -70,13 +71,13 @@ def damage(calls: list, record: dict, result: dict) -> str | None:
     indices = [index for index, *_ in calls]
     if indices != list(range(len(calls))) or [index for index, *_ in record["calls"]] != indices:
         return f"call indices {indices}"
-    for (index, status, prompt, output), (_, recorded, known) in zip(calls, record["calls"], strict=True):
+    for (index, status, prompt, output, _), (_, recorded, known) in zip(calls, record["calls"], strict=True):
         running = status is None and recorded is None and index == len(calls) - 1
         if prompt is None and known != 0 and not running:
             return f"call {index}: status {status}, output tokens {known}"
         if output is not None and known != len(output):
             return f"call {index}: generated IDs {len(output)}, output tokens {known}"
-    generated = sum(len(output) for *_, output in calls if output is not None)
+    generated = sum(len(output) for _, _, _, output, _ in calls if output is not None)
     total, complete = result.get("output_tokens"), result.get("token_count_complete") is True
     if (complete and generated != total) or (type(total) is int and generated < total):
         return f"generated IDs {generated}, output tokens {total}"
@@ -163,7 +164,7 @@ def follow(
     return tokens, joined
 
 
-def pack(calls, tokenizer: str) -> tuple[list[tuple[list[int], list[list[int]]]], dict]:
+def pack(calls, tokenizer: str, logprobs_by_call: dict[int, list[float]] | None = None) -> tuple[list, dict]:
     """The chains with targets as ``(tokens, opd_calls)``, each cut after its last target, and the attempt's pack
     counts: a transition is a pair of observed calls with adjacent indices, a mismatch one whose later call starts a
     new chain, a tolerated one whose later call continues the chain on a rendering that differs from the earlier
@@ -205,6 +206,16 @@ def pack(calls, tokenizer: str) -> tuple[list[tuple[list[int], list[list[int]]]]
             tokens.extend(output)
     chains = [(tokens[: spans[-1][2]], spans) for tokens, spans in chains if spans]
     counts["chains"] = len(chains)
+    if logprobs_by_call is not None:
+        # Project onto the same spans as the training mask, even after re-rendering and forks.
+        scored_chains = []
+        for tokens, spans in chains:
+            prompt_length = spans[0][1]
+            logprobs = [0.0] * (len(tokens) - prompt_length)
+            for index, start, end in spans:
+                logprobs[start - prompt_length : end - prompt_length] = logprobs_by_call[index]
+            scored_chains.append((tokens, spans, logprobs))
+        chains = scored_chains
     return chains, counts
 
 
@@ -245,7 +256,9 @@ def _read_quietly(path: Path) -> None:
         pass
 
 
-async def _read_attempt(record: dict, tokenizer: str) -> tuple[str | None, str | None, list, dict]:
+async def _read_attempt(
+    record: dict, tokenizer: str, *, rl: bool = False, with_logprobs: bool = False
+) -> tuple[str | None, str | None, list, dict]:
     """The attempt's end state, why its calls may lack targets, its chains and pack counts; runs in a child process,
     off the rollout loop."""
     path = Path(record["attempt_path"])
@@ -255,14 +268,31 @@ async def _read_attempt(record: dict, tokenizer: str) -> tuple[str | None, str |
         list(pool.map(_read_quietly, sorted(path.glob("call_*.response.json"))))
     result = json.loads((path / "result.json").read_text())
     calls = list(recorded_calls(path))
-    chains, counts = pack(((index, prompt, output) for index, _, prompt, output in calls), tokenizer)
-    counts["loop"] = int(command_loop(path))
     end_state, damaged = result["status"], damage(calls, record, result)
     if "verify_timeout" in record and damaged is None:
         # the executor confirmed the worker's cleanup after its final verification gave no verdict in time
         end_state = "verifier_error"
     elif end_state == "infrastructure_error" and damaged is None and _context_filled(path, calls, record, result):
         end_state = "truncated"
+    logprobs_by_call = None
+    if with_logprobs and damaged is None:
+        logprobs_by_call = {}
+        for index, _, _, output, logprobs in calls:
+            if not output:
+                continue
+            if (
+                not isinstance(logprobs, list)
+                or len(logprobs) != len(output)
+                or any(type(value) not in (int, float) or not math.isfinite(value) for value in logprobs)
+            ):
+                damaged = f"call {index}: missing or invalid sampled output logprobs"
+                logprobs_by_call = None
+                break
+            logprobs_by_call[index] = logprobs
+    chains, counts = pack(((i, prompt, output) for i, _, prompt, output, _ in calls), tokenizer, logprobs_by_call)
+    counts["loop"] = int(command_loop(path))
+    if rl:
+        counts["solved"] = int(result.get("correct") is True)
     return end_state, damaged, chains, counts
 
 

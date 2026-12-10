@@ -119,6 +119,17 @@ def _compute_metrics_from_samples(args, samples):
     log_dict |= _compute_reward_cat_metrics(args, samples)
     log_dict["repetition_frac"] = np.mean([int(has_repetition(s.response)) for s in samples]).item()
     log_dict["truncated_ratio"] = np.mean([int(s.status == Sample.Status.TRUNCATED) for s in samples]).item()
+    # the verifier's verdicts of native OPD attempts (examples/on_policy_distillation/native_attempt.py): one per
+    # attempt however many chains it trains as, over the rollout's attempts that ran to their end
+    solved = {
+        _get_rollout_key(sample, position): sample.metadata["opd_solved"]
+        for position, sample in enumerate(samples)
+        if "opd_solved" in sample.metadata
+    }
+    if solved:
+        log_dict["solved"] = sum(solved.values())
+        log_dict["attempts"] = len(solved)
+        log_dict["solve_rate"] = log_dict["solved"] / log_dict["attempts"]
 
     log_dict |= _compute_weight_version_span_metrics(
         samples,

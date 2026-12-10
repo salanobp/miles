@@ -115,7 +115,7 @@ def _next_answered(path: Path, call: int, chain: list, tokenizer: str) -> tuple[
     while True:
         response = path / f"call_{call:04d}.response.json"
         if response.exists():
-            _, prompt, output = recorded_answer(response)
+            _, prompt, output, _ = recorded_answer(response)
             if prompt is not None:
                 tokens, _ = follow(*chain, prompt, tokenizer)
                 start = len(tokens)
@@ -264,6 +264,8 @@ async def generate(input: GenerateFnInput) -> GenerateFnOutput:
 
 async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
     sample, args, scores = input.sample, input.state.args, None
+    rl = args.loss_type == "policy_loss"
+    with_logprobs = rl and args.use_tis
     if args.opd_teacher_incremental:
         # with the reward function's own arguments, as rm_hub passes them, once for the process's args
         global _rm_config
@@ -282,7 +284,12 @@ async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
     if record is not None:
         try:
             read = await call_agent_function(
-                _read_attempt, mode="subproc", record=record, tokenizer=args.hf_checkpoint
+                _read_attempt,
+                mode="subproc",
+                record=record,
+                tokenizer=args.hf_checkpoint,
+                rl=rl,
+                with_logprobs=with_logprobs,
             )
             end_state, damaged, chains, counts = read
         except Exception as error:
@@ -311,15 +318,26 @@ async def _generate(input: GenerateFnInput) -> GenerateFnOutput:
             }
         ),
     )
+    if rl:
+        sample.metadata["opd_no_attempt"] = record is None
+        sample.reward = float(counts.get("solved", 0))
+        if record is not None:
+            sample.metadata["opd_solved"] = int(sample.reward)
     if not trained:
         # no teacher call and no target: with a set reward the row passes the rollout's filters as it is
-        drop_targets(sample)
-        sample.metadata["end_state"], sample.metadata["opd_class"], sample.reward = end_state, opd_class, 0.0
+        drop_targets(sample, teacher=not rl)
+        sample.metadata["end_state"], sample.metadata["opd_class"] = end_state, opd_class
+        if not rl:
+            sample.reward = 0.0
+        if with_logprobs:
+            sample.rollout_log_probs = [0.0]
         return GenerateFnOutput(samples=sample)
 
     samples = []
-    for tokens, calls in chains:
+    for tokens, calls, *logprobs in chains:
         chain = deepcopy(sample)
+        if with_logprobs:
+            (chain.rollout_log_probs,) = logprobs
         prompt_length = calls[0][1]
         chain.tokens, chain.response, chain.response_length = tokens, "", len(tokens) - prompt_length
         chain.loss_mask = [0] * chain.response_length
