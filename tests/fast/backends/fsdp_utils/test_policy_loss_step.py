@@ -68,7 +68,9 @@ def test_policy_step_counts_each_attempt_once_across_forked_microbatches(monkeyp
     dist.init_process_group("gloo", init_method=f"file://{tmp_path / 'rdzv'}", rank=0, world_size=1)
     try:
         _on_rank(monkeypatch, rank=0, dp_size=1, group=dist.group.WORLD)
-        model = _model(torch.float32)
+        # HF's CPU GDN kernel cannot read a different initial state per packed chain.
+        # The GPU parity test exercises that scan; here the real FSDP step verifies the fork data and loss.
+        model = _model(torch.float32, layer_types=("full_attention", "full_attention"))
         actor = _actor(model, trainer_args)
         data = convert_samples_to_train_data(
             data_args, samples, metadata={},

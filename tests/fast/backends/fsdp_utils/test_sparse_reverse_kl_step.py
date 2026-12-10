@@ -159,14 +159,14 @@ def _rollout_data_per_rank(samples: list[Sample], dp_size: int, trainer_args) ->
     ]
 
 
-def _model(dtype: torch.dtype) -> Qwen3_5ForCausalLM:
+def _model(dtype: torch.dtype, *, layer_types=("linear_attention", "full_attention")) -> Qwen3_5ForCausalLM:
     torch.manual_seed(0)
     config = Qwen3_5TextConfig(
         vocab_size=VOCAB,
         hidden_size=16,
         intermediate_size=32,
         num_hidden_layers=2,
-        layer_types=["linear_attention", "full_attention"],
+        layer_types=list(layer_types),
         num_attention_heads=2,
         num_key_value_heads=1,
         head_dim=8,
