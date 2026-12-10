@@ -266,7 +266,7 @@ async def _read_attempt(
     result = json.loads((path / "result.json").read_text())
     calls = list(recorded_calls(path, with_logprobs=True))
     end_state, damaged = result["status"], damage(calls, record, result)
-    if "verify_timeout" in record and damaged is None:
+    if "verify_timeout" in record and (damaged is None or rl):
         # the executor confirmed the worker's cleanup after its final verification gave no verdict in time
         end_state = "verifier_error"
     elif end_state == "infrastructure_error" and damaged is None and _context_filled(path, calls, record, result):
