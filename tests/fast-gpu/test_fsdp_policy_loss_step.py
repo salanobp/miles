@@ -41,7 +41,8 @@ def test_forked_policy_loss_matches_full_logits():
         dist.destroy_process_group()
 
 
-def assert_forked_policy_loss_matches_full_logits(rank, size):
+def assert_forked_policy_loss_matches_full_logits(rank, size, device="cuda"):
+    gpu = torch.device(device).type == "cuda"
     args = make_trainer_args(
         train_backend="fsdp",
         loss_type="policy_loss",
@@ -55,6 +56,8 @@ def assert_forked_policy_loss_matches_full_logits(rank, size):
         use_tis=True,
         eps_clip_high=0.2,
         entropy_coef=0.01,
+        use_pytorch_profiler=False,
+        record_memory_history=False,
     )
     torch.manual_seed(42)
     config = Qwen3_5TextConfig(
@@ -62,7 +65,7 @@ def assert_forked_policy_loss_matches_full_logits(rank, size):
         hidden_size=256,
         intermediate_size=512,
         num_hidden_layers=2,
-        layer_types=["linear_attention", "full_attention"],
+        layer_types=["linear_attention", "full_attention"] if gpu else ["full_attention", "full_attention"],
         num_attention_heads=4,
         num_key_value_heads=2,
         head_dim=64,
@@ -72,24 +75,26 @@ def assert_forked_policy_loss_matches_full_logits(rank, size):
         linear_value_head_dim=64,
         tie_word_embeddings=True,
     )
-    model = Qwen3_5ForCausalLM._from_config(config, attn_implementation="flash_attention_4", dtype=torch.bfloat16)
-    model.float().cuda()
+    dtype = torch.bfloat16 if gpu else torch.float32
+    attention = "flash_attention_4" if gpu else "sdpa"
+    model = Qwen3_5ForCausalLM._from_config(config, attn_implementation=attention, dtype=dtype)
+    model.float().to(device)
     model.gradient_checkpointing_enable()
     model.train()
     actor = _actor(model, args)
-    actor.precision_policy.param_dtype = torch.bfloat16
-    apply_fsdp2(model, init_device_mesh("cuda", (size,)), args=args, param_dtype=torch.bfloat16)
+    actor.precision_policy.param_dtype = dtype
+    apply_fsdp2(model, init_device_mesh(torch.device(device).type, (size,)), args=args, param_dtype=dtype)
     assert model.get_input_embeddings().weight is model.get_output_embeddings().weight
 
     # The second chain has its first segment removed. Each rank scores different tokens, and only the
     # first rank has targets, so both a multi-tile and an empty-selection backward enter FSDP.
-    generator = torch.Generator(device="cuda").manual_seed(rank)
-    masks = [torch.arange(length, device="cuda").remainder(3).ne(0).int() for length in (68, 61)]
+    generator = torch.Generator(device=device).manual_seed(rank)
+    masks = [torch.arange(length, device=device).remainder(3).ne(0).int() for length in (68, 61)]
     if rank:
         masks = [torch.zeros_like(mask) for mask in masks]
     total_targets = sum(mask.sum() for mask in masks).to(torch.float32)
     data = {
-        "tokens": [torch.randint(1, config.vocab_size, (n,), device="cuda", generator=generator) for n in (170, 99)],
+        "tokens": [torch.randint(1, config.vocab_size, (n,), device=device, generator=generator) for n in (170, 99)],
         "loss_masks": masks,
         "total_lengths": [170, 99],
         "response_lengths": [len(mask) for mask in masks],
@@ -108,7 +113,7 @@ def assert_forked_policy_loss_matches_full_logits(rank, size):
     active = torch.cat(masks).bool()
 
     results = {}
-    for backend in ("torch", "fused_lm_head"):
+    for backend in (("torch", "fused_lm_head") if gpu else ("torch",)):
         args.log_probs_backend = backend
         model.zero_grad(set_to_none=True)
         with torch.no_grad():
@@ -127,6 +132,11 @@ def assert_forked_policy_loss_matches_full_logits(rank, size):
             dict(zip(log["keys"], log["values"][1:].tolist(), strict=True)),
             gradients,
         )
+
+    if not gpu:
+        loss, _, _, _, gradients = results["torch"]
+        assert torch.isfinite(loss) and any(gradient.abs().max().item() > 0 for gradient in gradients.values())
+        return
 
     loss, log_probs, entropy, metrics, grads = results["fused_lm_head"]
     ref_loss, ref_log_probs, ref_entropy, ref_metrics, ref_grads = results["torch"]
