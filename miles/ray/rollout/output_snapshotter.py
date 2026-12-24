@@ -32,8 +32,19 @@ class _RolloutExecutorOutputSnapshotter:
             "a replayed batch must not be captured again"
         )
 
+        # Flat numeric lists can be copied without visiting every element in deepcopy.
+        # Seed the memo so references shared with other samples or metadata stay shared.
+        memo = {}
+        for sample in data:
+            for values in (sample.tokens, sample.loss_mask, sample.rollout_log_probs):
+                if (
+                    type(values) is list
+                    and id(values) not in memo
+                    and all(type(value) in (int, float, bool) for value in values)
+                ):
+                    memo[id(values)] = values.copy()
         self._snapshots[key] = copy.deepcopy(
-            _OutputSnapshotEntry(data=data, metadata=metadata, phase=_OutputSnapshotPhase.CAPTURED)
+            _OutputSnapshotEntry(data=data, metadata=metadata, phase=_OutputSnapshotPhase.CAPTURED), memo
         )
         captured = [one for one, entry in self._snapshots.items() if entry.phase is _OutputSnapshotPhase.CAPTURED]
         for stale in captured[: max(len(captured) - _MAX_RETAINED_OUTPUTS, 0)]:
