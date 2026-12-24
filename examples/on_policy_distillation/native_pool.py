@@ -264,11 +264,17 @@ def main():
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--root", action="append", required=True, help="FAMILY=ROOT")
     args = parser.parse_args()
-    roots = {family: Path(root) for family, root in (item.split("=", 1) for item in args.root)}
-    digests = {family: code_digest(root) for family, root in roots.items()}
-    if len(set(digests.values())) != 1:
-        raise SystemExit(f"The roots' code/ differs: {digests}")
-    sys.path.insert(0, str(next(iter(roots.values())) / "code"))
+    roots = [(family, Path(root)) for family, root in (item.split("=", 1) for item in args.root)]
+    configs = {root: json.loads((root / "config.json").read_text()) for _, root in roots}
+    if all("selected_attempt_keys" in config for config in configs.values()):
+        # Hardened campaigns may bind different adapter revisions. Frozen adapter calls run
+        # in their own roots, but the coordinator must share its resource and record contracts.
+        for module in ("resources.py", "common.py"):
+            if len({(root / "code" / module).read_bytes() for _, root in roots}) != 1:
+                raise SystemExit(f"The roots' coordinator {module} differs")
+    elif len({code_digest(root) for _, root in roots}) != 1:
+        raise SystemExit("The roots' code/ differs")
+    sys.path.insert(0, str(roots[0][1] / "code"))
     import run_dataset as runner
     from common import _write_new, attempt_timeout_seconds, response_usage, retry_responses
     from resources import ResourcePool, WorkerLimits, allocation_limits, inspect_step
@@ -302,8 +308,8 @@ def main():
     slots = budget.workers
     pool = ResourcePool(budget, native / "pools" / job, coordinator_limits=coordinator)
 
-    families = {}
-    for family, root in roots.items():
+    families, selected_tasks = {}, {}
+    for family, root in roots:
         control = str((root / "audits/controls" / family / "control_receipt.json").resolve())
         facts = _frozen(
             root,
@@ -312,16 +318,24 @@ def main():
             "--campaign-family",
             timeout=None,
         )
-        config = json.loads((root / "config.json").read_text())
-        families[family] = SimpleNamespace(
+        config = configs[root]
+        runtime = SimpleNamespace(
             root=root, config=config, plan=facts["plan"], control=control, adapter=FrozenAdapter(root, family, facts),
             python=str(root / ".venv-runner/bin/python"), timeout=attempt_timeout_seconds(config),
         )
+        if "selected_attempt_keys" in config:
+            for dataset, task_id, _ in config["selected_attempt_keys"]:
+                key = (dataset, task_id)
+                if selected_tasks.setdefault(key, runtime) is not runtime:
+                    raise ValueError(f"{key} occurs in multiple runtime roots")
+        else:
+            families[family] = runtime
     owner = runner._owner_identity(os.getpid())
 
     def launch(name: str, ticket: dict) -> SimpleNamespace:
-        family = families[ticket["family"]]
         kind = ticket.get("kind", "attempt")
+        dataset = ticket["family"]
+        family = selected_tasks.get((dataset, ticket.get("task_id"))) or families[dataset]
         work = SimpleNamespace(name=name, ticket=ticket, family=family, kind=kind, future=None, published=False)
         if kind == "readiness":
             # the R2E tool's own worker (tools/prepare_r2e_readiness.py), as its coordinator starts it
@@ -350,7 +364,12 @@ def main():
             spec.update(rollout_index=0, server=None, evidence=str(work.evidence))
             work.limit = PREPARE_TIMEOUT_SECONDS
         else:
+            # Miles uses a global sample ID for tickets. The native pre-bound attempt key
+            # uses the index within the prompt group, which Miles draws consecutively.
             index = ticket["sample_index"]
+            if "selected_attempt_keys" in family.config:
+                index %= family.config["rollouts_per_task"]
+            work.rollout_index = index
             work.path = runner._attempt_path(family.root, dataset, "full", task_id, index)
             work.dispatch = runner._ticket_path(family.root, dataset, "full", task_id, index)
             if work.path.exists() or work.dispatch.exists():
@@ -427,7 +446,7 @@ def main():
         print(f"vorlesen {work.name} {reason} dateien {len(warm)} MB {megabytes:.1f} start {wall:.1f} "
               f"dauer {took:.2f} wartezeit {waited:.2f}", flush=True)
         _finalize_attempt_exit(
-            work.family.adapter, work.path, worker, ticket["task_id"], ticket["sample_index"],
+            work.family.adapter, work.path, worker, ticket["task_id"], work.rollout_index,
             work.dispatch / "process_limit.json", timed_out,
         )
         cleaned = time.monotonic()
