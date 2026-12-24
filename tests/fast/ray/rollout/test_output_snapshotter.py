@@ -1,11 +1,14 @@
+import copy
 from argparse import Namespace
 from pathlib import Path
 
 import numpy as np
 import pytest
 
+from tests.fast.ray.rollout.conftest import make_rollout_config
+
 from miles.ray.rollout.output_snapshotter import _MAX_RETAINED_OUTPUTS, _RolloutExecutorOutputSnapshotter
-from miles.utils.types import Sample
+from miles.utils.types import Sample, SampleLineage, WeightVersionsPerCall, WeightVersionSpan
 
 
 def _args(**overrides) -> Namespace:
@@ -169,6 +172,88 @@ class TestRolloutExecutorOutputSnapshotter:
         output = restored.get(trainer_model_id="actor", rollout_id=3)
         assert output.data == [Sample(index=7, tokens=[1, 2])]
         assert output.metadata == {"prompt_group_sizes": [1]}
+
+    def test_native_rl_checkpoint_preserves_values_and_shared_references(self, tmp_path: Path) -> None:
+        args = make_rollout_config(
+            save=str(tmp_path),
+            loss_type="policy_loss",
+            advantage_estimator="grpo",
+            use_tis=True,
+            rollout_batch_size=32,
+            n_samples_per_prompt=16,
+            global_batch_size=512,
+        )
+        snapshotter = _RolloutExecutorOutputSnapshotter(args=args)
+        tokens = [1, 2, 3, 4]
+        samples = [
+            Sample(
+                index=7,
+                rollout_id=7,
+                lineage=SampleLineage(source_sample_index=7, output_index=0, output_count=2),
+                tokens=tokens,
+                response_length=2,
+                loss_mask=[1, 0],
+                rollout_log_probs=[-0.1, -0.2],
+                weight_versions=[WeightVersionsPerCall(spans=[WeightVersionSpan("3", 2, 4)], output_start=2)],
+                status=Sample.Status.COMPLETED,
+                reward=1.0,
+                metadata={"opd_calls": [{"output_tokens": 2}]},
+                train_metadata={"loss_mask": [1, 0]},
+            ),
+            Sample(
+                index=8,
+                rollout_id=7,
+                tokens=tokens,
+                response_length=2,
+                loss_mask=[0, 1],
+                rollout_log_probs=[-0.3, -0.4],
+                status=Sample.Status.TRUNCATED,
+                reward=0.0,
+            ),
+            Sample(
+                index=9,
+                rollout_id=9,
+                tokens=tokens.copy(),
+                response_length=2,
+                loss_mask=[1, 1],
+                rollout_log_probs=[-0.2, -0.5],
+                status=Sample.Status.COMPLETED,
+                reward=1.0,
+            ),
+            Sample(index=10, rollout_id=10, status=Sample.Status.FAILED),
+        ]
+        metadata = {"prompt_group_sizes": [3, 1], "tokens": tokens}
+        expected = copy.deepcopy((samples, metadata))
+        snapshotter.capture(trainer_model_id="actor", rollout_id=3, data=samples, metadata=metadata)
+        tokens.append(5)
+        samples[0].loss_mask[0] = 0
+        samples[0].rollout_log_probs[0] = -9.0
+        samples[0].metadata["opd_calls"][0]["output_tokens"] = 0
+        samples[0].train_metadata["loss_mask"].append(1)
+        metadata["prompt_group_sizes"].append(1)
+
+        snapshotter.save(tmp_path)
+        restored = _RolloutExecutorOutputSnapshotter(args=args)
+        restored.load(tmp_path)
+        output = restored.get(trainer_model_id="actor", rollout_id=3)
+        assert (output.data, output.metadata) == expected
+        assert output.data[0].tokens is output.data[1].tokens is output.metadata["tokens"]
+        assert output.data[0].tokens is not output.data[2].tokens
+        assert output.data[0].tokens is not tokens
+        output.data[0].tokens.append(6)
+        output.data[0].loss_mask[1] = 1
+        output.data[0].rollout_log_probs[1] = -8.0
+        output.data[0].metadata["opd_calls"].clear()
+        output.data[0].train_metadata["loss_mask"].clear()
+        output.metadata["prompt_group_sizes"].clear()
+
+        restored.save(tmp_path)
+        resumed = _RolloutExecutorOutputSnapshotter(args=args)
+        resumed.load(tmp_path)
+        replayed = resumed.get(trainer_model_id="actor", rollout_id=3)
+        assert (replayed.data, replayed.metadata) == expected
+        assert replayed.data[0].tokens is replayed.data[1].tokens is replayed.metadata["tokens"]
+        assert replayed.data[0].tokens is not replayed.data[2].tokens
 
     def test_replayed_outputs_are_isolated_from_later_mutations(self, tmp_path: Path) -> None:
         """A replayed batch is mutated by conversion, and a save before training must not follow."""
