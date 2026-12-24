@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import pytest
 from tests.fast.fixtures.capability_fixtures import FakeBackendCapability
 from tests.fast.ray.rollout.conftest import make_rollout_config
 from tests.fast.utils.external_utils.command_utils.helm_backend.launcher.values.utils import SCALING
@@ -22,7 +23,7 @@ from miles.utils.function_registry import load_function
 from miles.utils.misc import NodeProbeMixin
 from miles.utils.workers.ray_worker_manager import bootstrapped_worker_class
 from miles.utils.workers.serving.utils import parse_serve_worker_config
-from miles.utils.workers.worker_spec import WorkerCtorContext
+from miles.utils.workers.worker_spec import WorkerCtorContext, WorkerLaunchContext
 
 
 def spec_rollout_executor(*, use_session_server: bool = False) -> RolloutExecutorSpec:
@@ -49,6 +50,28 @@ def _layout() -> LaunchPlan:
 
 
 class TestRolloutExecutorSpec:
+    @pytest.mark.parametrize(
+        "loss_type,generate_path,expected",
+        [
+            ("policy_loss", "examples.on_policy_distillation.native_attempt.generate", {"RAY_USE_UVLOOP": "0"}),
+            ("sparse_reverse_kl", "examples.on_policy_distillation.native_attempt.generate", {}),
+            ("policy_loss", None, {}),
+        ],
+    )
+    def test_only_native_rl_uses_the_standard_ray_event_loop(self, loss_type, generate_path, expected):
+        config = make_rollout_config(
+            loss_type=loss_type,
+            custom_generate_function_path=generate_path,
+            use_tis=loss_type == "policy_loss" and generate_path is not None,
+            opd_cohort_overlap=True,
+            opd_early_next_cohort=32,
+        )
+        spec = RolloutExecutorSpec.create(config)
+        context = WorkerLaunchContext(
+            args=spec.args, cell_index=0, worker_in_cell_index=0, num_workers_per_cell=1, gpu_ids=[]
+        )
+        assert spec.env_var(context) == expected
+
     def test_a_run_asks_for_exactly_one_gpuless_worker(self):
         """One executor per run, and it must claim no gpu or the scheduler would reserve a whole slot."""
         spec = spec_rollout_executor()

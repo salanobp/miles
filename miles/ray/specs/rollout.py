@@ -12,7 +12,7 @@ from miles.utils.args.runtime import RolloutConfig
 from miles.utils.workers.backend_capability.base import BackendCapability
 from miles.utils.workers.naming import compute_cell_id, compute_worker_name
 from miles.utils.workers.worker_handle import BaseWorkerHandle
-from miles.utils.workers.worker_spec import BaseServeSpec, SchedulingSpec, WorkerCtorContext
+from miles.utils.workers.worker_spec import BaseServeSpec, SchedulingSpec, WorkerCtorContext, WorkerLaunchContext
 
 ROLLOUT_EXECUTOR_POOL_ID = "rollout-executor"
 ROLLOUT_EXECUTOR_WORKER_CLASS = "miles.ray.rollout.rollout_executor.RolloutExecutor"
@@ -37,6 +37,17 @@ class RolloutExecutorSpec(BaseServeSpec):
             num_cpus_per_worker=1,
             pin_to_head=self.args.pin_rollout_manager_to_head,
         )
+
+    def env_var(self, ctx: WorkerLaunchContext) -> dict[str, str]:
+        generate = ctx.args.custom_generate_function_path
+        if (
+            ctx.args.loss_type == "policy_loss"
+            and generate is not None
+            and generate.path == "examples.on_policy_distillation.native_attempt.generate"
+        ):
+            # Native RL reads each completed attempt in a subprocess. Avoid uvloop's blocking fork of the actor heap.
+            return {"RAY_USE_UVLOOP": "0"}
+        return {}
 
     def ctor_kwargs(self, ctx: WorkerCtorContext) -> dict[str, Any]:
         return dict(
