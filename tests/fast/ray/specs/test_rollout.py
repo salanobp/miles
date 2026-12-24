@@ -56,6 +56,7 @@ class TestRolloutExecutorSpec:
             ("policy_loss", "examples.on_policy_distillation.native_attempt.generate", {"RAY_USE_UVLOOP": "0"}),
             ("sparse_reverse_kl", "examples.on_policy_distillation.native_attempt.generate", {}),
             ("policy_loss", None, {}),
+            ("policy_loss", "miles.rollout.generate_hub.agentic_tool_call.generate", {}),
         ],
     )
     def test_only_native_rl_uses_the_standard_ray_event_loop(self, loss_type, generate_path, expected):
