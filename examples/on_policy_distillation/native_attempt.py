@@ -26,6 +26,7 @@ import time
 from copy import deepcopy
 from pathlib import Path
 
+from examples.on_policy_distillation.golden_sperre import repo_name, reserved
 from examples.on_policy_distillation.native_read import _read_attempt, _vocabulary, follow, pack, recorded_answer
 from miles.rollout.agentic.agent_function import call_agent_function
 from miles.rollout.base_types import GenerateFnInput, GenerateFnOutput
@@ -157,6 +158,9 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
     None when it did not run, its pool died, or the rollout ended first, then only once its executor cleaned it up.
     ``scores`` scores the attempt's answered calls meanwhile."""
     native = Path(state.args.opd_native_dir)
+    # no task of a Golden-reserved repository trains; a missing list ends the run at its first attempt
+    if repo_name(sample.metadata["family"], sample.metadata["task_id"]) in reserved():
+        raise RuntimeError(f"Task {sample.metadata['task_id']} belongs to a Golden-reserved repository")
     if not _students:
         # read once at the start, so that a wrong tokenizer path ends the run instead of each attempt's reading
         _vocabulary(state.args.hf_checkpoint)

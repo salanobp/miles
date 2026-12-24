@@ -652,6 +652,28 @@ def test_a_caller_outlives_one_bad_heartbeat_read_but_not_20_s_of_them(tmp_path,
 
 
 @pytest.mark.parametrize(
+    "family,task_id",
+    [
+        ("swe_smith", "martinblech__xmltodict.0952f382.combine_file__wpu0bspk"),
+        ("swe_rebench_v21", "vivisect__vivisect-447"),
+        ("swe_rebench_v2", "audreyr__cookiecutter-964"),
+    ],
+)
+def test_a_task_of_a_golden_reserved_repository_ends_the_run_before_its_ticket(tmp_path, monkeypatch, family, task_id):
+    """A Golden task, or any task of its repository under another owner, never reaches an executor."""
+    for directory in ("tickets", "done", "stop", "pools"):
+        (tmp_path / directory).mkdir()
+    monkeypatch.setattr(native_attempt, "_students", [])
+    args = SimpleNamespace(opd_native_dir=str(tmp_path), opd_native_students=1, hf_checkpoint=TOKENIZER)
+    attempt = native_attempt.run_attempt(
+        SimpleNamespace(args=args, aborted=False), Sample(index=3, metadata={"family": family, "task_id": task_id}), None
+    )
+    with pytest.raises(RuntimeError, match="Golden-reserved repository"):
+        asyncio.run(attempt)
+    assert not any((tmp_path / "tickets").iterdir())
+
+
+@pytest.mark.parametrize(
     "pool",
     [
         None,
