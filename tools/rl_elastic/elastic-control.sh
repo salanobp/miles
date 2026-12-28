@@ -64,6 +64,7 @@ active_b= active_host= retiring_b= fit_pid= want= earliest_submit=0
 resume_mode=$1
 requested_step=$2
 session=0
+first_a_rollout_seen=0
 refresh_roots=0
 allow_older=0
 if [[ $resume_mode == resume ]]; then
@@ -127,6 +128,12 @@ while :; do
             want=finish
             touch "$RUN/state/save-and-stop"
         fi
+        # A resumed cohort can replay from the checkpoint without opening new tickets.
+        if (( ! first_a_rollout_seen )) &&
+                grep -q 'Rollout generation:' "$session_log/miles.log" 2>/dev/null; then
+            first_a_rollout_seen=1
+            printf '%s First new rollout on A, enabling B\n' "$(date -Is)"
+        fi
         if row=$(b_queue) && decision=$(b_decision "$active_b" "$row" "$now"); then
             read -r action next_id next_node <<< "$decision"
             if [[ $action == lost ]]; then
@@ -134,7 +141,7 @@ while :; do
                 stop_trainer_step
                 break
             fi
-            if [[ -z $want ]] && (( now < hard_save )); then
+            if [[ -z $want ]] && (( now < hard_save && first_a_rollout_seen )); then
                 case $action in
                     submit)
                         if (( now >= earliest_submit )); then
