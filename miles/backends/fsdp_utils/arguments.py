@@ -86,6 +86,9 @@ class FSDPArgs:
     profile_ranks: list[int] = dataclasses.field(default_factory=list)
     tensorboard_dir: str | None = None
 
+    # Checkpoint selection
+    ckpt_step: int | None = None
+
     # YAML bookkeeping
     config: str | None = None
 
