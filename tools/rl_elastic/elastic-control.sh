@@ -1,6 +1,5 @@
 #!/bin/bash
 # Runs inside the primary batch script. One controller owns both layout transitions and B submission.
-source "$launch/elastic-lease.sh"
 exec 9> "$RUN/state/elastic-controller.lock"
 flock -n 9
 load_bound() {
@@ -30,6 +29,7 @@ rebind_pools() {
     mkdir -p "$RUN/native"
     export ELASTIC_ROOTS_FILE=$stage/roots.txt
     rm -f "$RUN/pool-stop"
+    before_hard_stop
     bash "$launch/submit-pools.sh" "$job"
 }
 
@@ -71,6 +71,7 @@ if [[ $resume_mode == resume ]]; then
     if [[ $requested_step == latest-safe ]]; then allow_older=1; else max_step=$requested_step; fi
 fi
 while :; do
+    before_hard_stop
     session=$((session + 1))
     session_log=$logdir/session-$session
     mkdir -p "$session_log"
@@ -88,6 +89,7 @@ while :; do
     fi
     if (( START_STEP == FULL_UPDATES )); then break; fi
     if (( refresh_roots )); then rebind_pools; refresh_roots=0; fi
+    python3 -B "$launch/pool-ready.py" "$RUN" "$POOL_READY_SLOTS"
     endpoint_args=("$RUN" "$LAYOUT" "$job" "$host")
     if [[ -n $active_b ]]; then
         if row=$(b_queue) &&
@@ -107,7 +109,7 @@ while :; do
         ENGINE_ADDRS=$(python3 -B "$launch/publish-layout.py" "$RUN" "$LAYOUT" "$job" "$host")
     fi
     export ENGINE_ADDRS
-    python3 -B "$launch/pool-ready.py" "$RUN" "$POOL_READY_SLOTS"
+    before_hard_stop
     rm -f "$RUN/state/save-and-stop"
     srun -N1 -n1 --overlap --exact -c 96 --mem=600G --gres=gpu:8 \
         bash "$launch/trainer-step.sh" "$launch" "$session_log" > "$session_log/train-step.log" 2>&1 &
@@ -116,15 +118,7 @@ while :; do
     lost=0
     while kill -0 "$fit_pid" 2>/dev/null; do
         now=$(date +%s)
-        if (( now >= hard_stop )); then
-            tracker=unknown
-            if [[ -s $RUN/checkpoints/latest_checkpointed_iteration.txt ]]; then
-                read -r tracker < "$RUN/checkpoints/latest_checkpointed_iteration.txt" || tracker=unknown
-            fi
-            printf '%s hard stop, requested save not confirmed, trainer tracker=%s, session start=%s\n' \
-                "$(date -Is)" "$tracker" "$START_STEP" | tee "$logdir/hard-end-unconfirmed.txt" >&2
-            exit 1
-        fi
+        before_hard_stop
         if [[ -n $retiring_b ]] && grep -q 'External weight publication complete' "$session_log/miles.log" 2>/dev/null; then
             scancel "$retiring_b" 2>/dev/null || true
             retiring_b=
@@ -175,6 +169,7 @@ while :; do
         if [[ -n $active_b ]]; then scancel "$active_b" 2>/dev/null || true; fi
         active_b= active_host=
         refresh_roots=1 resume_mode=resume max_step=$FULL_UPDATES allow_older=1
+        before_hard_stop
         restart_local_students
         continue
     fi
@@ -190,6 +185,7 @@ while :; do
             scancel "${active_b:-$retiring_b}" 2>/dev/null || true
             active_b= active_host= retiring_b=
             resume_mode=resume max_step=$START_STEP earliest_submit=$(( $(date +%s) + 180 ))
+            before_hard_stop
             restart_local_students
             continue
         fi

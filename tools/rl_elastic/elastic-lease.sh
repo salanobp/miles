@@ -1,5 +1,22 @@
 #!/bin/bash
 # Sourced by the A allocation. Slurm's live queue is authoritative for the own B job.
+hard_stop_report() {
+    local tracker=unknown
+    [[ ! -s $logdir/final-checkpoint.json && ! -e $logdir/hard-end-unconfirmed.txt ]] || return 0
+    if [[ -s $RUN/checkpoints/latest_checkpointed_iteration.txt ]]; then
+        read -r tracker < "$RUN/checkpoints/latest_checkpointed_iteration.txt" || tracker=unknown
+    fi
+    printf '%s hard stop, requested save not confirmed, trainer tracker=%s\n' \
+        "$(date -Is)" "$tracker" | tee "$logdir/hard-end-unconfirmed.txt" >&2
+}
+
+before_hard_stop() {
+    if (( $(date +%s) >= hard_stop )); then
+        hard_stop_report
+        return 1
+    fi
+}
+
 b_queue() {
     squeue -h --user "$(id -un)" --name "${RUN##*/}-schueler" --format '%i|%T|%N|%e'
 }
