@@ -1,0 +1,377 @@
+--- a/fit.sh
++++ b/fit.sh
+@@ -5 +5 @@
+-if [[ -n ${LOAD_ROOT:-} ]]; then load=(--load "$LOAD_ROOT"); fi
++if [[ -n ${LOAD_ROOT:-} ]]; then load=(--load "$LOAD_ROOT" --ckpt-step "$START_STEP"); fi
+@@ -7 +7 @@
+-for ((i = 1; i <= STUDENTS; i++)); do engine_addrs+=("$SLURMD_NODENAME:$((PORT_BASE + i))"); done
++read -ra engine_addrs <<< "$ENGINE_ADDRS"
+@@ -26 +26,2 @@
+-    "${load[@]}" --save "$RUN/checkpoints" --save-interval "$SAVE_INTERVAL" --save-trigger-sentinel "$RUN/save-now"
++    "${load[@]}" --save "$RUN/checkpoints" --save-interval "$SAVE_INTERVAL" --save-trigger-sentinel "$RUN/save-now" \
++    --save-and-stop-trigger-sentinel "$RUN/state/save-and-stop"
+--- a/gate.py
++++ b/gate.py
+@@ -117 +117,2 @@
+-        if not all('rollout/solve_rate' in perf.get(s, {}) for s in step_ids):
++        # A replayed cohort was generated and logged by the previous driver.
++        if not all('rollout/solve_rate' in perf.get(s, {}) for s in step_ids if not (first_step and s == first_step)):
+@@ -157 +158 @@
+-            'solve_rate': {s: perf[s]['rollout/solve_rate'] for s in step_ids},
++            'solve_rate': {s: perf[s]['rollout/solve_rate'] for s in step_ids if 'rollout/solve_rate' in perf.get(s, {})},
+--- a/gpu.sbatch
++++ b/gpu.sbatch
+@@ -3,0 +4,2 @@
++role=${2:?primary or secondary}
++resume_mode=${3:-fresh}
+@@ -8,3 +10,7 @@
+-[[ -n ${SLURM_JOB_ID:-} && ${SLURMD_NODENAME:-} == supergpu16 && $SLURMD_NODENAME == "$(hostname -s)" ]]
+-pids=()
+-fit_pid=
++[[ -n ${SLURM_JOB_ID:-} && ${SLURMD_NODENAME:-} == "$(hostname -s)" ]]
++case $role in
++    primary) [[ $SLURMD_NODENAME == supergpu16 ]] ;;
++    secondary) [[ $SLURMD_NODENAME != supergpu16 && $SLURMD_NODENAME != supergpu18 ]] ;;
++    *) exit 1 ;;
++esac
++pids=() students_pids=() fit_pid=
+@@ -12,5 +18,12 @@
+-    touch "$RUN/pool-stop"
+-    if [[ -s $RUN/pool-jobs.txt ]]; then
+-        local pool_jobs
+-        mapfile -t pool_jobs < "$RUN/pool-jobs.txt"
+-        scancel --state=PENDING "${pool_jobs[@]}" 2>/dev/null || true
++    if [[ $role == primary ]]; then
++        touch "$RUN/pool-stop"
++        if [[ -s $RUN/pool-jobs.txt ]]; then
++            mapfile -t job_ids < "$RUN/pool-jobs.txt"
++            scancel --state=PENDING "${job_ids[@]}" 2>/dev/null || true
++        fi
++        if declare -F b_queue >/dev/null && row=$(b_queue); then
++            while IFS='|' read -r own_id _; do
++                [[ ! $own_id =~ ^[0-9]+$ ]] || scancel "$own_id" 2>/dev/null || true
++            done <<< "$row"
++        fi
++        if [[ -n $fit_pid ]]; then kill "$fit_pid" 2>/dev/null || true; fi
+@@ -18,2 +31 @@
+-    if [[ -n $fit_pid ]]; then kill "$fit_pid" 2>/dev/null || true; fi
+-    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
++    for one in "${pids[@]}" "${students_pids[@]}"; do kill "$one" 2>/dev/null || true; done
+@@ -43 +55,2 @@
+-export NCCL_DMABUF_ENABLE=0 NCCL_NET_GDR_LEVEL=LOC NCCL_IB_DISABLE=1 RAY_DEDUP_LOGS=0
++export NCCL_DMABUF_ENABLE=0 NCCL_NET_GDR_LEVEL=LOC RAY_DEDUP_LOGS=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=NET
++if [[ $(ulimit -Hl) == unlimited ]]; then ulimit -Sl unlimited; else export NCCL_IB_DISABLE=1; fi
+@@ -49,3 +62,12 @@
+-sha256sum --strict -c "$REPORT/start-inputs.sha256"
+-[[ ! -e $RUN/checkpoints/latest_checkpointed_iteration.txt ]]
+-bash "$launch/run-gate.sh" | tee "$logdir/kontamination.txt"
++sha256sum --strict -c "$launch/start-inputs.sha256"
++if [[ $role == primary ]]; then
++    export TRAINER_GPUS=$(IFS=,; echo "${gpus[*]:0:TRAINERS}")
++    hard_save=$(date -d "$HARD_END_SAVE_AT" +%s)
++    hard_stop=$(date -d "$HARD_END_STOP_AT" +%s)
++    if [[ $resume_mode == fresh ]]; then
++        [[ ! -e $RUN/checkpoints/latest_checkpointed_iteration.txt ]]
++        bash "$launch/run-gate.sh" | tee "$logdir/kontamination.txt"
++    fi
++else
++    trap 'touch "$logdir/lease-ending"' USR1
++fi
+@@ -53 +75 @@
+-    local role=$1 gpu=$2 port=$3 env=$4 import_path=$5
++    local engine=$1 gpu=$2 port=$3 env=$4 import_path=$5
+@@ -55,2 +77,2 @@
+-    mkdir -p "$MILES_KPI_DIR/request_metrics/$role" "$work/$role"
+-    CUDA_VISIBLE_DEVICES=$gpu TMPDIR=$short/$role PYTHONPATH=$import_path OMP_NUM_THREADS=4 OPD_ENGINE=$role \
++    mkdir -p "$MILES_KPI_DIR/request_metrics/$engine" "$work/$engine"
++    CUDA_VISIBLE_DEVICES=$gpu TMPDIR=$short/$engine PYTHONPATH=$import_path OMP_NUM_THREADS=4 OPD_ENGINE=$engine \
+@@ -59,3 +81,43 @@
+-        --export-metrics-to-file-dir "$MILES_KPI_DIR/request_metrics/$role" "$@" >"$logdir/$role.log" 2>&1 &
+-    pids+=("$!")
+-    printf '%s %s %s %s\n' "$role" "$gpu" "$port" "$!" >> "$logdir/servers.txt"
++        --export-metrics-to-file-dir "$MILES_KPI_DIR/request_metrics/$engine" "$@" >"$engine_logs/$engine.log" 2>&1 &
++    students_pids+=("$!")
++    printf '%s %s %s %s\n' "$engine" "$gpu" "$port" "$!" >> "$engine_logs/servers.txt"
++}
++engine_attempt=0
++start_students() {
++    local first=0 count=4 gpu_offset=$TRAINERS
++    if [[ $role == secondary ]]; then first=4 count=8 gpu_offset=0; fi
++    engine_attempt=$((engine_attempt + 1))
++    engine_logs=$logdir/engines-$engine_attempt
++    mkdir -p "$engine_logs"
++    printf '%s Engines start %s
++' "$(date -Is)" "$role"
++    for ((i = 0; i < count; i++)); do
++        serve "schueler$((first+i))" "${gpus[gpu_offset+i]}" "$((base_port + 1 + i))" "$STUDENT_ENV" "$FLASHINFER_OVERLAY:$STUDENT_SOURCE" \
++            --model-path "$STUDENT_MODEL" --served-model-name Qwen/Qwen3.5-4B --tp-size 1 --dtype bfloat16 \
++            --reasoning-parser qwen3 --tool-call-parser qwen3_coder --context-length 131072 --mem-fraction-static 0.85 \
++            --max-running-requests 128 --cuda-graph-max-bs-decode 128 --tokenizer-worker-num 8 --return-input-ids --return-output-ids --return-output-logprobs \
++            --max-mamba-cache-size 160 --attention-backend flashinfer --page-size 1 --state-passing-segment-length 16384 \
++            --chunked-prefill-size 4096 --disable-radix-cache --disable-overlap-schedule --cuda-graph-backend-decode full \
++            --cuda-graph-backend-prefill disabled --state-passing-segment-cache --state-passing-endpiece-cache \
++            --state-passing-enable-mtp --speculative-algorithm NEXTN --speculative-num-steps 2 --speculative-eagle-topk 1 \
++            --speculative-num-draft-tokens 3 --skip-server-warmup --state-passing-enforce-context-length
++    done
++    local deadline=$((SECONDS + 1500)) engine gpu port pid
++    while read -r engine gpu port pid; do
++        until curl --noproxy '*' -fsS --max-time 4 "http://127.0.0.1:$port/health" >/dev/null 2>&1; do
++            kill -0 "$pid" 2>/dev/null && (( SECONDS < deadline )) || { echo "$engine did not become ready" >&2; return 1; }
++            sleep 4
++        done
++        curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:$port/server_info" > "$engine_logs/$engine-server_info.json"
++    done < "$engine_logs/servers.txt"
++    python3 -B "$launch/serving.py" "$engine_logs" "$host" "$job"
++    cp "$engine_logs/server_info.json" "$logdir/server_info.json.tmp"
++    mv "$logdir/server_info.json.tmp" "$logdir/server_info.json"
++    printf '%s Engines ready %s
++' "$(date -Is)" "$role"
++}
++restart_local_students() {
++    for one in "${students_pids[@]}"; do kill "$one" 2>/dev/null || true; done
++    for one in "${students_pids[@]}"; do wait "$one" 2>/dev/null || true; done
++    students_pids=()
++    start_students
+@@ -63,11 +124,0 @@
+-for ((i = 0; i < STUDENTS; i++)); do
+-    serve "schueler$i" "${gpus[TRAINERS+i]}" "$((base_port + 1 + i))" "$STUDENT_ENV" "$FLASHINFER_OVERLAY:$STUDENT_SOURCE" \
+-        --model-path "$STUDENT_MODEL" --served-model-name Qwen/Qwen3.5-4B --tp-size 1 --dtype bfloat16 \
+-        --reasoning-parser qwen3 --tool-call-parser qwen3_coder --context-length 131072 --mem-fraction-static 0.85 \
+-        --max-running-requests 128 --cuda-graph-max-bs-decode 128 --tokenizer-worker-num 8 --return-input-ids --return-output-ids --return-output-logprobs \
+-        --max-mamba-cache-size 160 --attention-backend flashinfer --page-size 1 --state-passing-segment-length 16384 \
+-        --chunked-prefill-size 4096 --disable-radix-cache --disable-overlap-schedule --cuda-graph-backend-decode full \
+-        --cuda-graph-backend-prefill disabled --state-passing-segment-cache --state-passing-endpiece-cache \
+-        --state-passing-enable-mtp --speculative-algorithm NEXTN --speculative-num-steps 2 --speculative-eagle-topk 1 \
+-        --speculative-num-draft-tokens 3 --skip-server-warmup --state-passing-enforce-context-length
+-done
+@@ -79,5 +130,6 @@
+-server_deadline=$((SECONDS + 1500))
+-while read -r role gpu port pid; do
+-    until curl --noproxy '*' -fsS --max-time 4 "http://127.0.0.1:$port/health" >/dev/null 2>&1; do
+-        kill -0 "$pid" 2>/dev/null && (( SECONDS < server_deadline )) || { echo "$role did not become ready" >&2; exit 1; }
+-        sleep 4
++start_students
++if [[ $role == secondary ]]; then
++    # An unexpected server exit invalidates the B allocation even if its other engines are healthy.
++    while :; do
++        for one in "${students_pids[@]}"; do kill -0 "$one" 2>/dev/null || exit 1; done
++        sleep 5
+@@ -85,41 +137,2 @@
+-    curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:$port/server_info" > "$logdir/$role-server_info.json"
+-done < "$logdir/servers.txt"
+-"$MILES_ENV/bin/python" -B "$launch/serving.py" "$logdir" "$RUN" "$host" "$job"
+-
+-# The production pools become eligible when this allocation starts.
+-python3 -B "$launch/pool-ready.py" "$RUN" "$POOL_READY_SLOTS"
+-trainer_gpus=$(IFS=,; echo "${gpus[*]:0:TRAINERS}")
+-export CUDA_VISIBLE_DEVICES=$trainer_gpus PYTHONPATH=$MILES_SRC:$KPI_SITE RAY_ADDRESS=$host:$((base_port + 20))
+-"$MILES_ENV/bin/ray" start --head --node-ip-address "$host" --port "$((base_port + 20))" \
+-    --node-manager-port "$((base_port + 21))" --object-manager-port "$((base_port + 22))" \
+-    --dashboard-agent-grpc-port "$((base_port + 23))" --dashboard-agent-listen-port "$((base_port + 24))" \
+-    --metrics-export-port "$((base_port + 25))" --runtime-env-agent-port "$((base_port + 26))" \
+-    --ray-client-server-port "$((base_port + 27))" --min-worker-port "$((base_port + 100))" \
+-    --max-worker-port "$((base_port + 199))" --include-dashboard=false --disable-usage-stats \
+-    --num-gpus "$TRAINERS" --num-cpus 64 --object-store-memory 64000000000 --temp-dir "$short/ray" >"$logdir/ray.log" 2>&1
+-
+-# Save the first real optimizer update (functional gate); subsequent saves follow SAVE_INTERVAL.
+-if [[ ! -e $RUN/checkpoints/latest_checkpointed_iteration.txt ]]; then touch "$RUN/save-now"; fi
+-# Hard end before the reservation ends: force a checkpoint, then stop the allocation cleanly.
+-hard_end() {
+-    local save_at stop_at
+-    save_at=$(date -d "$HARD_END_SAVE_AT" +%s)
+-    stop_at=$(date -d "$HARD_END_STOP_AT" +%s)
+-    while (( $(date +%s) < save_at )); do sleep 60; done
+-    touch "$RUN/save-now"
+-    while (( $(date +%s) < stop_at )); do sleep 30; done
+-    echo "Hard end $(date -Is)" > "$RUN/state/hard-end-$job.txt"
+-    kill -TERM $$
+-}
+-hard_end &
+-pids+=("$!")
+-NUM_UPDATES=$FULL_UPDATES LOAD_ROOT= bash "$launch/fit.sh" > "$logdir/miles.log" 2>&1 &
+-fit_pid=$!
+-python3 -B "$launch/gate.py" "$RUN" "$logdir/miles.log" "$fit_pid" "$job" 0 1 &
+-gate_pid=$!
+-pids+=("$gate_pid")
+-wait "$fit_pid"
+-fit_pid=
+-wait "$gate_pid"
+-"$MILES_ENV/bin/python" -B "$launch/verify-cursor.py" "$RUN" "$NUM_UPDATES" "$CONSUMED_TASKS" \
+-    "$ROLLOUTS_PER_TASK" > "$logdir/final-checkpoint.json"
++fi
++source "$launch/elastic-control.sh" "$resume_mode" "${4:-}"
+--- a/make-start-inputs.sh
++++ b/make-start-inputs.sh
+@@ -2 +2 @@
+-# Schreibt $REPORT/start-inputs.sha256; submit.sh prueft es vor dem Einreichen.
++# Schreibt die Eingabebindung neben die eingefrorenen Launch-Skripte.
+@@ -7 +7 @@
+-    ls "$launch"/*.py "$launch"/*.sh "$launch"/*.sbatch "$launch"/*.env
++    ls "$launch"/*.py "$launch"/*.sh "$launch"/*.sbatch "$launch"/*.env "$launch/miles-source"
+@@ -21,2 +21,2 @@
+-} | sort -u | xargs sha256sum > "$REPORT/start-inputs.sha256"
+-wc -l "$REPORT/start-inputs.sha256"
++} | sort -u | xargs sha256sum > "$launch/start-inputs.sha256"
++wc -l "$launch/start-inputs.sha256"
+--- a/pool.sbatch
++++ b/pool.sbatch
+@@ -7 +7 @@
+-mapfile -t roots < "$RUN/roots.txt"
++mapfile -t roots < "${ELASTIC_ROOTS_FILE:-$RUN/roots.txt}"
+--- a/run.env
++++ b/run.env
+@@ -24,2 +24 @@
+-MILES_REV=$(cat "$RUN/miles-commit")
+-MILES_SRC=$RUN/source-${MILES_REV:0:12}
++{ read -r MILES_REV; read -r MILES_SRC; } < "${BASH_SOURCE[0]%/*}/miles-source"
+--- a/serving.py
++++ b/serving.py
+@@ -1 +1 @@
+-"""Verify the bound server profiles and publish the native worker endpoints."""
++"""Verify the bound profiles and publish this node's engine receipt."""
+@@ -7,2 +7,2 @@
+-logs, run = map(Path, sys.argv[1:3])
+-host, job = sys.argv[3:]
++logs = Path(sys.argv[1])
++host, job = sys.argv[2:]
+@@ -33,5 +32,0 @@
+-        endpoint = run / 'native' / f'student-{role[-1]}.json'
+-        temporary = endpoint.with_suffix('.tmp')
+-        temporary.write_text(json.dumps({'base_url': f'http://{host}:{port}', 'model': 'Qwen/Qwen3.5-4B',
+-                                         'job_id': job, 'host': host, 'port': int(port)}) + '\n')
+-        temporary.replace(endpoint)
+@@ -40 +35 @@
+-summary = run / 'state/server_info.json'
++summary = logs / 'server_info.json'
+--- a/sizing.env
++++ b/sizing.env
+@@ -24,0 +25 @@
++POOL_JOB_NAME=rl-opd54-curr-pool
+--- a/submit-pools.sh
++++ b/submit-pools.sh
+@@ -31 +31 @@
+-            --dependency="$dependency" --time="$walltime" --signal=B:TERM@180 --job-name=rl-opd54-curr-pool \
++            --dependency="$dependency" --time="$walltime" --signal=B:TERM@180 --job-name="$POOL_JOB_NAME" \
+--- a/submit.sh
++++ b/submit.sh
+@@ -5,0 +6,6 @@
++mode=${1:-fresh}
++[[ $mode == fresh || $mode == resume ]]
++resume_step=${2:-}
++mkdir -p "$RUN/state"
++exec 9> "$RUN/state/elastic-submit.lock"
++flock -n 9
+@@ -7,2 +13,9 @@
+-[[ ! -e $RUN/gpu-jobs.txt && ! -e $RUN/pool-stop && ! -e $RUN/checkpoints ]]
+-sha256sum --strict -c "$REPORT/start-inputs.sha256"
++if [[ $mode == fresh ]]; then
++    [[ ! -e $RUN/gpu-jobs.txt && ! -e $RUN/pool-stop && ! -e $RUN/checkpoints ]]
++else
++    [[ -s $RUN/checkpoints/latest_checkpointed_iteration.txt ]]
++    [[ $resume_step == latest-safe || $resume_step =~ ^[1-9][0-9]*$ ]]
++    existing=$(squeue -h --user "$(id -un)" --name "${RUN##*/}" --format '%i')
++    [[ -z $existing ]] || { echo "The primary job is still active: $existing" >&2; exit 1; }
++fi
++sha256sum --strict -c "$launch/start-inputs.sha256"
+@@ -16 +29 @@
+-    --output="$RUN/logs/gpu-%j.log" "$launch/gpu.sbatch" "$launch")
++    --output="$RUN/logs/gpu-%j.log" "$launch/gpu.sbatch" "$launch" primary "$mode" "$resume_step")
+@@ -19 +32 @@
+-if ! bash "$launch/submit-pools.sh" "$job" || ! scontrol release "$job"; then
++if { [[ $mode == fresh ]] && ! bash "$launch/submit-pools.sh" "$job"; } || ! scontrol release "$job"; then
+--- a/verify-cursor.py
++++ b/verify-cursor.py
+@@ -1 +1 @@
+-"""Check the real Miles checkpoint at the final prompt cursor."""
++"""Verify the final or latest replayable intermediate cursor for the bound RL run."""
+@@ -7,0 +8 @@
++import argparse
+@@ -8,0 +10 @@
++import pickle
+@@ -11,0 +14 @@
++from miles.utils.output_store.dropped import regenerated_on_restore
+@@ -14,16 +17,68 @@
+-run = Path(sys.argv[1])
+-updates, consumed, samples_per_prompt = map(int, sys.argv[2:])
+-root = run / "checkpoints"
+-iteration = int((root / "latest_checkpointed_iteration.txt").read_text())
+-checkpoint = root / f"iter_{iteration:07d}"
+-metadata = json.loads((checkpoint / "meta.json").read_text())
+-rollout = root / "rollout" / str(metadata["rollout_id"])
+-state = load_simple_checkpoint(directory=rollout / "data_source")
+-executor = load_simple_checkpoint(directory=rollout / "executor")
+-if (iteration != updates or metadata["next_rollout_id"] != updates or state["epoch_id"] != 0
+-        or state["sample_offset"] != consumed or state["sample_group_index"] != consumed
+-        or state["sample_index"] != samples_per_prompt * consumed or executor
+-        or not (checkpoint / "model/.metadata").is_file() or not (checkpoint / "optimizer/.metadata").is_file()):
+-    raise SystemExit("Incomplete checkpoint or unexpected cursor at the final RL cursor")
+-print(json.dumps({"iteration": iteration, "cursor": consumed, "epoch": state["epoch_id"],
+-                  "next_sample_index": state["sample_index"], "executor_batches": len(executor)}))
++
++def verify_checkpoint(root, iteration, updates, batch, samples_per_prompt, prompts, trainers):
++    checkpoint = root / f"iter_{iteration:07d}"
++    metadata = json.loads((checkpoint / "meta.json").read_text())
++    rollout = root / "rollout" / str(iteration - 1)
++    files = [checkpoint / kind / ".metadata" for kind in ("model", "optimizer", "lr_scheduler")]
++    if (metadata["iteration"], metadata["rollout_id"], metadata["next_rollout_id"], metadata["world_size"]) != (
++        iteration, iteration - 1, iteration, trainers
++    ) or not all(path.is_file() for path in [*files, checkpoint / "rng.pt"]):
++        raise ValueError(f"Incomplete checkpoint {iteration}")
++
++    state = load_simple_checkpoint(directory=rollout / "data_source")
++    executor = load_simple_checkpoint(directory=rollout / "executor")
++    if iteration < updates:
++        [(key, (samples, _))] = executor.items()
++        if key != (None, iteration) or regenerated_on_restore(samples, use_output_store=False):
++            raise ValueError("The prefetched cohort would not be replayed")
++        start = iteration * batch * samples_per_prompt
++        stop = (iteration + 1) * batch * samples_per_prompt
++        if {sample.index for sample in samples} != set(range(start, stop)):
++            raise ValueError("The prefetched cohort has the wrong sample IDs")
++        for sample in samples:
++            prompt = prompts[sample.index // samples_per_prompt]
++            if any(sample.metadata.get(key) != prompt[key] for key in ("family", "task_id")):
++                raise ValueError(f"Wrong task for prefetched sample {sample.index}")
++    elif executor:
++        raise ValueError("Unexpected prefetched samples at the final update")
++    cursor = min(iteration + 1, updates) * batch
++    if (state["epoch_id"], state["sample_offset"], state["sample_group_index"], state["sample_index"]) != (
++        0, cursor, cursor, cursor * samples_per_prompt
++    ):
++        raise ValueError("The prompt cursor does not match the saved cohorts")
++    return {"iteration": iteration, "cursor": cursor, "epoch": 0,
++            "next_sample_index": state["sample_index"], "executor_batches": len(executor)}
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("run", type=Path)
++    parser.add_argument("updates", type=int)
++    parser.add_argument("consumed", type=int)
++    parser.add_argument("samples_per_prompt", type=int)
++    parser.add_argument("--at-most", type=int)
++    args = parser.parse_args()
++    root = args.run / "checkpoints"
++    batch = args.consumed // args.updates
++    with (args.run / "prompts.jsonl").open() as stream:
++        prompts = [json.loads(line)["metadata"] for line in stream]
++    if args.at_most is None:
++        candidates = [args.updates]
++    else:
++        candidates = sorted((int(path.name.removeprefix("iter_")) for path in root.glob("iter_[0-9]*")
++                             if path.name.removeprefix("iter_").isdigit()), reverse=True)
++        candidates = [iteration for iteration in candidates if 0 < iteration <= args.at_most]
++    for iteration in candidates:
++        try:
++            receipt = verify_checkpoint(root, iteration, args.updates, batch, args.samples_per_prompt, prompts,
++                                        int(os.environ["TRAINERS"]))
++        except (OSError, ValueError, KeyError, AssertionError, RuntimeError, EOFError, pickle.UnpicklingError) as error:
++            print(f"Checkpoint {iteration}: {error}", file=sys.stderr)
++        else:
++            print(json.dumps(receipt))
++            return
++    raise SystemExit("No checkpoint with consistent trainer state and prompt cursor")
++
++
++if __name__ == "__main__":
++    main()

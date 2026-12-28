@@ -166,6 +166,7 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
         _vocabulary(state.args.hf_checkpoint)
         _students.extend([0] * state.args.opd_native_students)
         threading.Thread(target=_heartbeat, args=(native / "miles.heartbeat",), daemon=True).start()
+        logger.info("First native rollout ticket at sample %d", sample.index)
     student = _students.index(min(_students))
     name = f"{sample.index}.json"
     ticket = native / "tickets" / name

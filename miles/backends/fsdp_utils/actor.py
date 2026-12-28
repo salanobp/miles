@@ -161,7 +161,12 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
         self.global_step = 0
         self.micro_step = 0
 
-        checkpoint_payload = checkpoint.load(self)
+        try:
+            checkpoint_payload = checkpoint.load(self)
+        except BaseException:
+            if self.args.save_and_stop_trigger_sentinel is not None:
+                logger.exception("Strict FSDP checkpoint load failed")
+            raise
 
         # Create separate ref model if needed (kept in CPU until needed)
         self.ref_model = None

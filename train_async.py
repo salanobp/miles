@@ -83,6 +83,8 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
 
     # always update weight first so that sglang has the loaded weights from training.
     await update_weights(args, actor_model, rollout_executor, inference_controller)
+    if switch_sentinel is not None:
+        logger.info("External weight publication complete at rollout %d", args.start_rollout_id)
 
     if args.check_weight_update_equal:
         await inference_controller.check_weights(
