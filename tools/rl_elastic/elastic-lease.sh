@@ -55,5 +55,5 @@ submit_b() {
     sbatch --parsable -A haicu -p gpu_p --qos=gpu_normal --constraint=h100_80gb\&lustre \
         --exclude="$excluded,supergpu16,supergpu18" --no-requeue --time="$wall" --signal=B:USR1@180 \
         -N1 -n1 --gres=gpu:8 -c 112 --mem=650G --job-name="${RUN##*/}-schueler" \
-        --output="$RUN/logs/gpu-%j.log" "$launch/gpu.sbatch" "$launch" secondary
+        --output="$RUN/logs/gpu-%j.log" "$launch/gpu.sbatch" "$launch" secondary "$hard_stop"
 }
