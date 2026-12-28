@@ -36,6 +36,10 @@ class AlgoConfig(BaseConfig):
             )
         ),
     ] = None
+    save_and_stop_trigger_sentinel: A[
+        str | None,
+        Arg(help="Save the full FSDP overlap state and exit when this file exists. Enables strict restart."),
+    ] = None
     keep_recent_checkpoints: A[
         int | None,
         Arg(

@@ -411,6 +411,8 @@ async def update_weights(
             and output.weight_version is not None
         ),
     )
+    if output.failed_cell_ids and getattr(args, "save_and_stop_trigger_sentinel", None) is not None:
+        raise RuntimeError(f"Not all active inference cells received weights: {output.failed_cell_ids}")
     _log_inference_engine_weight_checksums(
         args,
         checksum_results=checksum_results,

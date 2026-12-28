@@ -23,6 +23,11 @@ logger = logging.getLogger(__name__)
 # The framework supports other asynchronous approaches such as fully async (see miles/rollout/fully_async_rollout.py).
 async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
     args = startup_info.args
+    switch_sentinel = args.save_and_stop_trigger_sentinel
+    if switch_sentinel is not None and (
+        args.train_backend != "fsdp" or not args.opd_cohort_overlap or args.use_critic or args.save is None
+    ):
+        raise ValueError("Save-and-stop requires an FSDP actor, cohort overlap and a checkpoint directory")
     assert not args.colocate or args.fully_async, "Colocation is only supported for async training with --fully-async."
     # the rollout ahead stays one update old only if each rollout ends in an update published before the next starts
     assert not args.opd_cohort_overlap or (
@@ -78,6 +83,23 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         await model.save_model(rollout_id, force_sync=force_sync)
         if args.use_critic and args.offload_train:
             await model.offload()
+
+    async def finish_checkpoint(rollout_id, external_save, stop_after_save):
+        await rollout_executor.save(rollout_id)
+        if args.keep_recent_checkpoints is not None:
+            await asyncio.to_thread(
+                checkpoint_decay.prune_checkpoints,
+                args.save,
+                saved_step=rollout_id,
+                keep_recent=args.keep_recent_checkpoints,
+                keep_every=args.keep_checkpoint_every,
+                pin_saved=external_save or stop_after_save,
+            )
+        if external_save:
+            os.remove(args.save_trigger_sentinel)
+        if stop_after_save:
+            os.remove(switch_sentinel)
+            logger.info("Saved and stopped after rollout %d", rollout_id)
 
     async def offload_train():
         if args.use_critic:
@@ -147,25 +169,17 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
         await rollout_executor.release(rollout_id)
 
         external_save = args.save_trigger_sentinel is not None and os.path.exists(args.save_trigger_sentinel)
-        if external_save or should_run_periodic_action(
+        stop_after_save = switch_sentinel is not None and os.path.exists(switch_sentinel)
+        save_due = external_save or stop_after_save or should_run_periodic_action(
             rollout_id, args.save_interval, num_rollout_per_epoch, args.num_rollout
-        ):
-            force_sync = external_save or rollout_id == args.num_rollout - 1
+        )
+        if save_due:
+            force_sync = external_save or switch_sentinel is not None or not has_next_rollout
             await save_training_model(actor_model, rollout_id, force_sync)
             if args.use_critic:
                 await save_training_model(critic_model, rollout_id, force_sync)
-            await rollout_executor.save(rollout_id)
-            if args.keep_recent_checkpoints is not None:
-                await asyncio.to_thread(
-                    checkpoint_decay.prune_checkpoints,
-                    args.save,
-                    saved_step=rollout_id,
-                    keep_recent=args.keep_recent_checkpoints,
-                    keep_every=args.keep_checkpoint_every,
-                    pin_saved=external_save,
-                )
-            if external_save:
-                os.remove(args.save_trigger_sentinel)
+            if switch_sentinel is None:
+                await finish_checkpoint(rollout_id, external_save, stop_after_save)
 
         if args.colocate:
             await offload_train()
@@ -183,6 +197,16 @@ async def train(startup_info: OrchestratorStartupInfo, *, disposer: Disposer):
             await update_weights(args, actor_model, rollout_executor, inference_controller, rollout_id=rollout_id)
             if defer_next_drain and not args.colocate:
                 rollout_data_next_future = await eager_create_task(prepare_and_generate(rollout_id + 1))
+        if save_due and switch_sentinel is not None:
+            # Preserve the prefetched batch that advanced the data cursor. The normal weight publication
+            # above also lets the remaining student requests finish with their usual overlap semantics.
+            if rollout_data_next_future is not None:
+                prefetched = await rollout_data_next_future
+                if prefetched.empty_batch_timeout:
+                    raise RuntimeError("Cannot checkpoint a prefetched cohort that did not finish")
+            await finish_checkpoint(rollout_id, external_save, stop_after_save)
+            if stop_after_save:
+                return
         if args.colocate:
             if args.offload_rollout:
                 await inference_controller.onload_kv()

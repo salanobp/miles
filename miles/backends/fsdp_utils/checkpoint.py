@@ -93,12 +93,15 @@ def load(actor: Any) -> dict[str, Any] | None:
     if load_root is None:
         return None
 
+    strict = getattr(actor.args, "save_and_stop_trigger_sentinel", None) is not None
     root_path = Path(load_root).expanduser()
-    if not root_path.exists():
+    if not strict and not root_path.exists():
         logger.info(f"[FSDP] Checkpoint directory {root_path} not found; skipping load.")
         return None
 
     target_step = actor.args.backend.ckpt_step
+    if strict and (target_step is None or actor.args.backend.no_load_optim or actor.args.backend.no_load_rng):
+        raise ValueError("A strict FSDP restart requires an explicit step and the optimizer and RNG state")
     if target_step is None:
         tracker_file = root_path / CHECKPOINT_TRACKER_FILENAME
         if not tracker_file.exists():
@@ -112,6 +115,18 @@ def load(actor: Any) -> dict[str, Any] | None:
     optimizer_dir = checkpoint_dir / "optimizer"
     lr_scheduler_dir = checkpoint_dir / "lr_scheduler"
 
+    rng_path = checkpoint_dir / "rng.pt"
+    metadata_path = checkpoint_dir / "meta.json"
+    if strict:
+        required = (
+            model_dir / ".metadata",
+            optimizer_dir / ".metadata",
+            lr_scheduler_dir / ".metadata",
+            rng_path,
+            metadata_path,
+        )
+        if missing := [path for path in required if not path.is_file()]:
+            raise FileNotFoundError(f"Incomplete FSDP checkpoint: {missing}")
     if not model_dir.exists():
         logger.info(f"[FSDP] Model checkpoint {model_dir} not found; skipping load.")
         return None
@@ -128,6 +143,8 @@ def load(actor: Any) -> dict[str, Any] | None:
         dcp.load(state_dict=state_dict, checkpoint_id=str(model_dir))
         logger.info(f"[FSDP] Loaded model from {model_dir}")
     except Exception as e:
+        if strict:
+            raise
         logger.error(f"[FSDP] Failed to load model from {model_dir}: {e}")
         return None
 
@@ -161,6 +178,8 @@ def load(actor: Any) -> dict[str, Any] | None:
             )
             logger.info(f"[FSDP] Loaded optimizer from {optimizer_dir}")
         except Exception as e:
+            if strict:
+                raise
             logger.warning(f"[FSDP] Failed to load optimizer from {optimizer_dir}: {e}")
     elif load_optimizer:
         logger.info(f"[FSDP] Optimizer checkpoint not found at {optimizer_dir}, skipping optimizer load.")
@@ -176,6 +195,8 @@ def load(actor: Any) -> dict[str, Any] | None:
             dcp.load(state_dict=lr_scheduler_state_dict, checkpoint_id=str(lr_scheduler_dir))
             logger.info(f"[FSDP] Loaded LR scheduler from {lr_scheduler_dir}")
         except Exception as e:
+            if strict:
+                raise
             logger.warning(f"[FSDP] Failed to load LR scheduler from {lr_scheduler_dir}: {e}")
     elif hasattr(
         actor, "lr_scheduler"
@@ -183,11 +204,12 @@ def load(actor: Any) -> dict[str, Any] | None:
         logger.info(f"[FSDP] LR scheduler checkpoint not found at {lr_scheduler_dir}, skipping LR scheduler load.")
 
     rng_state = None
-    rng_path = checkpoint_dir / "rng.pt"
     if rng_path.exists():
         rng_state = torch.load(rng_path, map_location="cpu")
+        if strict and ("torch" not in rng_state or (torch.cuda.is_available() and "cuda" not in rng_state)):
+            raise ValueError(f"Incomplete RNG state in {rng_path}")
 
-    metadata = _read_checkpoint_metadata(checkpoint_dir / "meta.json")
+    metadata = _read_checkpoint_metadata(metadata_path)
 
     return {
         "rng": rng_state,
