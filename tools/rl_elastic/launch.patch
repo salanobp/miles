@@ -15,6 +15,9 @@
 @@ -18 +18 @@
 -logdir = log.parent
 +session_start = time.strftime("%Y-%m-%d %H:%M:%S")
+@@ -20 +20 @@
+-value = re.compile(r"'([^']+)': (-?[\d.]+(?:e[+-]?\d+)?|[-+]?inf|nan)(?=[,}])", re.I)
++value = re.compile(r"'([^']+)': (-?[\d.]+(?:e[+-]?\d+)?|[-+]?inf|nan)(?=[,}]|$)", re.I)
 @@ -50,5 +50,17 @@
 -    running = queue = 0
 -    for path in logdir.glob('schueler*.log'):
@@ -422,7 +425,18 @@
 +POOL_JOB_NAME=rl-opd54-curr-pool
 --- a/submit-pools.sh
 +++ b/submit-pools.sh
-@@ -31 +31 @@
+@@ -23,2 +22,0 @@
+-    # 28.12. 22:46: auf 512-CPU-Knoten (cpusrv13x) endeten 13 / 13 Versuche mit sandbox_task_limit; Knoten > 128 CPUs meiden
+-    excluded+=,$( { sinfo -p cpu_p -h -N -o "%N %c"; sinfo -p gpu_p -h -N -o "%N %c"; } | awk '$2 > 128 {print $1}' | sort -u | paste -sd,)
+@@ -26 +24 @@
+-    # cpu_preemptible; cpu_normal 304 (208 fuer g2-luna-cpu frei). -c 104 = 48, -c 96 = 44, -c 88 = 40 (96-CPU-Knoten), -c 40 = 16 Plaetze; 13 Pools = 532 Plaetze (Rest bis >= 544 per Zusatzpool, Betreuer)
++    # cpu_preemptible; cpu_normal 304 (208 fuer g2-luna-cpu frei). -c 104 = 48 Plaetze, -c 96 = 44 Plaetze; 12 Pools = 564 Plaetze
+@@ -28,2 +26,2 @@
+-        gpu_p/gpu_preemptible/96 cpu_p/cpu_normal/88 cpu_p/cpu_normal/88 cpu_p/cpu_normal/88 cpu_p/cpu_normal/40 \
+-        cpu_p/cpu_preemptible/88 cpu_p/cpu_preemptible/88 cpu_p/cpu_preemptible/88 cpu_p/cpu_preemptible/88; do
++        gpu_p/gpu_preemptible/96 cpu_p/cpu_normal/104 cpu_p/cpu_normal/104 cpu_p/cpu_normal/96 \
++        cpu_p/cpu_preemptible/104 cpu_p/cpu_preemptible/104 cpu_p/cpu_preemptible/104 cpu_p/cpu_preemptible/96; do
+@@ -33 +31 @@
 -            --dependency="$dependency" --time="$walltime" --signal=B:TERM@180 --job-name=rl-opd54-curr-pool \
 +            --dependency="$dependency" --time="$walltime" --signal=B:TERM@180 --job-name="$POOL_JOB_NAME" \
 --- a/submit.sh
