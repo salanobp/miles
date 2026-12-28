@@ -12,13 +12,135 @@
 +    --save-and-stop-trigger-sentinel "$RUN/state/save-and-stop"
 --- a/gate.py
 +++ b/gate.py
-@@ -117 +117,2 @@
+@@ -57,0 +58,63 @@
++def finish_gate():
++    """The checkpoint can arrive after the final optimizer log line."""
++    step_ids = sorted(parsed)
++    if len(step_ids) < required_updates or not first_checkpoint.is_file():
++        return False
++    # A replayed cohort was generated and logged by the previous driver.
++    if not all('rollout/solve_rate' in perf.get(s, {}) for s in step_ids if not (first_step and s == first_step)):
++        return False
++    try:
++        saved = int(first_checkpoint.read_text().strip())
++    except (OSError, ValueError):
++        return False
++    if saved < first_step + 1:
++        return False
++    checkpoint = run / 'checkpoints' / f'iter_{saved:07d}'
++    try:
++        rollout_id = json.loads((checkpoint / 'meta.json').read_text())['rollout_id']
++    except (OSError, KeyError, ValueError):
++        return False
++    rollout_state = run / 'checkpoints/rollout' / str(rollout_id)
++    if not ((checkpoint / 'model/.metadata').is_file() and (checkpoint / 'optimizer/.metadata').is_file()
++            and (rollout_state / 'data_source/state.pt').is_file()
++            and (rollout_state / 'executor/state.pt').is_file()):
++        return False
++    first_update = {'attempts': cohort_size, 'recorded_attempts': len(cohort), 'groups': groups}
++    if len(cohort) == cohort_size:
++        rewards = [cohort[index][0] for index in sorted(cohort)]
++        mixed = sum(0 < sum(rewards[start:start + attempts_per_group]) < attempts_per_group
++                    for start in range(0, cohort_size, attempts_per_group))
++        solved = sum(rewards)
++        timed_out = unknown_deadline = 0
++        for index, (_, end_state) in cohort.items():
++            if end_state != 'timeout':
++                continue
++            try:
++                done = json.loads((run / 'native/done' / f'{index}.json').read_text())
++                result = json.loads((Path(done['attempt_path']) / 'result.json').read_text())
++            except (OSError, KeyError, ValueError):
++                unknown_deadline += 1
++                continue
++            timed_out += result.get('error') in ('Attempt exceeded total timeout',
++                                                  'Worker terminated at total timeout')
++        first_update.update(solved=solved, passrate=solved / cohort_size, mixed_groups=mixed,
++                            deadline_attempts=timed_out, deadline_fraction=timed_out / cohort_size,
++                            unknown_deadline_attempts=unknown_deadline)
++    else:
++        first_update['note'] = 'Incomplete first-update attempt log, metrics unavailable'
++    seconds = time.monotonic() - rollout_start if rollout_start is not None else None
++    running, queue = engine_load()
++    output = state / f'gate-{job}.json'
++    temporary = output.with_suffix('.tmp')
++    temporary.write_text(json.dumps({
++        'job_id': job, 'layout': os.environ['LAYOUT'], 'updates': parsed,
++        'solve_rate': {s: perf[s]['rollout/solve_rate'] for s in step_ids if 'rollout/solve_rate' in perf.get(s, {})},
++        'first_update': first_update,
++        'elapsed_seconds': seconds, 'packs': packs, 'checkpoint': str(checkpoint),
++        'trainer_peak_memory_mib': peak_memory, 'student_peak_running_req': running,
++        'student_peak_queue_req': queue}, indent=2) + '\n')
++    temporary.replace(output)
++    print('Update 1:', json.dumps(first_update), flush=True)
++    return True
++
++
+@@ -63,0 +127,2 @@
++            if finish_gate():
++                break
+@@ -70 +135 @@
+-                except (subprocess.SubprocessError, ValueError):
++                except (OSError, subprocess.SubprocessError, ValueError):
+@@ -74 +139,2 @@
+-            if first_step_time is not None and time.monotonic() - first_step_time > 900 and not first_checkpoint.is_file():
++            # A joint save includes the in-flight cohort (up to two 25-minute waves).
++            if first_step_time is not None and time.monotonic() - first_step_time > 3600:
+@@ -114,51 +180,3 @@
+-        step_ids = sorted(parsed)
+-        if len(step_ids) < required_updates or not first_checkpoint.is_file():
+-            continue
 -        if not all('rollout/solve_rate' in perf.get(s, {}) for s in step_ids):
-+        # A replayed cohort was generated and logged by the previous driver.
-+        if not all('rollout/solve_rate' in perf.get(s, {}) for s in step_ids if not (first_step and s == first_step)):
-@@ -157 +158 @@
+-            continue
+-        saved = int(first_checkpoint.read_text().strip())
+-        if saved < first_step + 1:
+-            continue
+-        first_update = {'attempts': cohort_size, 'recorded_attempts': len(cohort), 'groups': groups}
+-        if len(cohort) == cohort_size:
+-            rewards = [cohort[index][0] for index in sorted(cohort)]
+-            mixed = sum(0 < sum(rewards[start:start + attempts_per_group]) < attempts_per_group
+-                        for start in range(0, cohort_size, attempts_per_group))
+-            solved = sum(rewards)
+-            timed_out = unknown_deadline = 0
+-            for index, (_, end_state) in cohort.items():
+-                if end_state != 'timeout':
+-                    continue
+-                try:
+-                    done = json.loads((run / 'native/done' / f'{index}.json').read_text())
+-                    result = json.loads((Path(done['attempt_path']) / 'result.json').read_text())
+-                except (OSError, KeyError, ValueError):
+-                    unknown_deadline += 1
+-                    continue
+-                timed_out += result.get('error') in ('Attempt exceeded total timeout',
+-                                                      'Worker terminated at total timeout')
+-            first_update.update(solved=solved, passrate=solved / cohort_size, mixed_groups=mixed,
+-                                deadline_attempts=timed_out, deadline_fraction=timed_out / cohort_size,
+-                                unknown_deadline_attempts=unknown_deadline)
+-        else:
+-            first_update['note'] = 'Incomplete first-update attempt log, metrics unavailable'
+-        checkpoint = run / 'checkpoints' / f'iter_{saved:07d}'
+-        resume_metadata = json.loads((checkpoint / 'meta.json').read_text())
+-        rollout_state = run / 'checkpoints/rollout' / str(resume_metadata['rollout_id'])
+-        if not ((checkpoint / 'model/.metadata').is_file() and (checkpoint / 'optimizer/.metadata').is_file()
+-                and (rollout_state / 'data_source/state.pt').is_file()):
+-            continue
+-        seconds = time.monotonic() - rollout_start if rollout_start is not None else None
+-        running, queue = engine_load()
+-        output = state / f'gate-{job}.json'
+-        temporary = output.with_suffix('.tmp')
+-        temporary.write_text(json.dumps({
+-            'job_id': job, 'layout': os.environ['LAYOUT'], 'updates': parsed,
 -            'solve_rate': {s: perf[s]['rollout/solve_rate'] for s in step_ids},
-+            'solve_rate': {s: perf[s]['rollout/solve_rate'] for s in step_ids if 'rollout/solve_rate' in perf.get(s, {})},
+-            'first_update': first_update,
+-            'elapsed_seconds': seconds, 'packs': packs, 'checkpoint': str(checkpoint),
+-            'trainer_peak_memory_mib': peak_memory, 'student_peak_running_req': running,
+-            'student_peak_queue_req': queue}, indent=2) + '\n')
+-        temporary.replace(output)
+-        print('Update 1:', json.dumps(first_update), flush=True)
+-        break
++        if finish_gate():
++            break
++
 --- a/gpu.sbatch
 +++ b/gpu.sbatch
 @@ -3,0 +4,2 @@
@@ -35,12 +157,17 @@
 +    *) exit 1 ;;
 +esac
 +pids=() students_pids=() fit_pid=
-@@ -12,5 +18,12 @@
+@@ -12,5 +18,2 @@
 -    touch "$RUN/pool-stop"
 -    if [[ -s $RUN/pool-jobs.txt ]]; then
 -        local pool_jobs
 -        mapfile -t pool_jobs < "$RUN/pool-jobs.txt"
 -        scancel --state=PENDING "${pool_jobs[@]}" 2>/dev/null || true
++    if [[ $role == secondary && -n ${logdir:-} ]]; then
++        touch "$logdir/lease-ended"
+@@ -18,2 +21,14 @@
+-    if [[ -n $fit_pid ]]; then kill "$fit_pid" 2>/dev/null || true; fi
+-    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
 +    if [[ $role == primary ]]; then
 +        touch "$RUN/pool-stop"
 +        if [[ -s $RUN/pool-jobs.txt ]]; then
@@ -53,15 +180,13 @@
 +            done <<< "$row"
 +        fi
 +        if [[ -n $fit_pid ]]; then kill "$fit_pid" 2>/dev/null || true; fi
-@@ -18,2 +31 @@
--    if [[ -n $fit_pid ]]; then kill "$fit_pid" 2>/dev/null || true; fi
--    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
++    fi
 +    for one in "${pids[@]}" "${students_pids[@]}"; do kill "$one" 2>/dev/null || true; done
-@@ -43 +55,2 @@
+@@ -43 +58,2 @@
 -export NCCL_DMABUF_ENABLE=0 NCCL_NET_GDR_LEVEL=LOC NCCL_IB_DISABLE=1 RAY_DEDUP_LOGS=0
 +export NCCL_DMABUF_ENABLE=0 NCCL_NET_GDR_LEVEL=LOC RAY_DEDUP_LOGS=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=NET
 +if [[ $(ulimit -Hl) == unlimited ]]; then ulimit -Sl unlimited; else export NCCL_IB_DISABLE=1; fi
-@@ -49,3 +62,12 @@
+@@ -49,3 +65,12 @@
 -sha256sum --strict -c "$REPORT/start-inputs.sha256"
 -[[ ! -e $RUN/checkpoints/latest_checkpointed_iteration.txt ]]
 -bash "$launch/run-gate.sh" | tee "$logdir/kontamination.txt"
@@ -77,15 +202,15 @@
 +else
 +    trap 'touch "$logdir/lease-ending"' USR1
 +fi
-@@ -53 +75 @@
+@@ -53 +78 @@
 -    local role=$1 gpu=$2 port=$3 env=$4 import_path=$5
 +    local engine=$1 gpu=$2 port=$3 env=$4 import_path=$5
-@@ -55,2 +77,2 @@
+@@ -55,2 +80,2 @@
 -    mkdir -p "$MILES_KPI_DIR/request_metrics/$role" "$work/$role"
 -    CUDA_VISIBLE_DEVICES=$gpu TMPDIR=$short/$role PYTHONPATH=$import_path OMP_NUM_THREADS=4 OPD_ENGINE=$role \
 +    mkdir -p "$MILES_KPI_DIR/request_metrics/$engine" "$work/$engine"
 +    CUDA_VISIBLE_DEVICES=$gpu TMPDIR=$short/$engine PYTHONPATH=$import_path OMP_NUM_THREADS=4 OPD_ENGINE=$engine \
-@@ -59,3 +81,43 @@
+@@ -59,3 +84,43 @@
 -        --export-metrics-to-file-dir "$MILES_KPI_DIR/request_metrics/$role" "$@" >"$logdir/$role.log" 2>&1 &
 -    pids+=("$!")
 -    printf '%s %s %s %s\n' "$role" "$gpu" "$port" "$!" >> "$logdir/servers.txt"
@@ -132,7 +257,7 @@
 +    for one in "${students_pids[@]}"; do wait "$one" 2>/dev/null || true; done
 +    students_pids=()
 +    start_students
-@@ -63,11 +124,0 @@
+@@ -63,11 +127,0 @@
 -for ((i = 0; i < STUDENTS; i++)); do
 -    serve "schueler$i" "${gpus[TRAINERS+i]}" "$((base_port + 1 + i))" "$STUDENT_ENV" "$FLASHINFER_OVERLAY:$STUDENT_SOURCE" \
 -        --model-path "$STUDENT_MODEL" --served-model-name Qwen/Qwen3.5-4B --tp-size 1 --dtype bfloat16 \
@@ -144,19 +269,29 @@
 -        --state-passing-enable-mtp --speculative-algorithm NEXTN --speculative-num-steps 2 --speculative-eagle-topk 1 \
 -        --speculative-num-draft-tokens 3 --skip-server-warmup --state-passing-enforce-context-length
 -done
-@@ -79,5 +130,6 @@
+@@ -79,5 +133,16 @@
 -server_deadline=$((SECONDS + 1500))
 -while read -r role gpu port pid; do
 -    until curl --noproxy '*' -fsS --max-time 4 "http://127.0.0.1:$port/health" >/dev/null 2>&1; do
 -        kill -0 "$pid" 2>/dev/null && (( SECONDS < server_deadline )) || { echo "$role did not become ready" >&2; exit 1; }
 -        sleep 4
++# Warm the same Lustre reads that stalled the four original engines before their first log line.
++warm_paths=("$STUDENT_ENV" "$STUDENT_SOURCE" "$FLASHINFER_OVERLAY" "$STUDENT_MODEL" "$CUDA_HOME")
++if [[ $role == primary ]]; then warm_paths+=("$MILES_ENV" "$MILES_SRC/miles"); fi
++printf '%s Lustre pre-read start %s\n' "$(date -Is)" "$role"
++if ! timeout -k 15s 180s bash -o pipefail -c \
++        'find -H "$@" -type f -print0 | xargs -0r -n 16 -P 96 cat >/dev/null' _ "${warm_paths[@]}" \
++        > "$logdir/pre-read.log" 2>&1; then
++    echo 'Lustre pre-read incomplete; starting engines with the available page cache' >&2
++fi
++printf '%s Lustre pre-read end %s\n' "$(date -Is)" "$role"
 +start_students
 +if [[ $role == secondary ]]; then
 +    # An unexpected server exit invalidates the B allocation even if its other engines are healthy.
 +    while :; do
 +        for one in "${students_pids[@]}"; do kill -0 "$one" 2>/dev/null || exit 1; done
 +        sleep 5
-@@ -85,41 +137,2 @@
+@@ -85,41 +150,2 @@
 -    curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:$port/server_info" > "$logdir/$role-server_info.json"
 -done < "$logdir/servers.txt"
 -"$MILES_ENV/bin/python" -B "$launch/serving.py" "$logdir" "$RUN" "$host" "$job"

@@ -12,7 +12,7 @@ b_decision() {
         if [[ -n $active ]]; then echo lost; else echo submit; fi
         return
     fi
-    if [[ -n $active && ( $id != "$active" || $state != RUNNING ) ]]; then
+    if [[ -n $active && ( $id != "$active" || $state != RUNNING || -e $RUN/logs/$id/lease-ended ) ]]; then
         echo lost
         return
     fi
@@ -20,7 +20,8 @@ b_decision() {
     end_epoch=$(date -d "$end" +%s) || return 1
     if [[ -n $active ]]; then
         if (( end_epoch - now <= 10800 )) || [[ -e $RUN/logs/$id/lease-ending ]]; then echo drain; else echo wait; fi
-    elif (( end_epoch - now > 10800 )) && [[ -s $RUN/logs/$id/server_info.json && ! -e $RUN/logs/$id/lease-ending ]]; then
+    elif (( end_epoch - now > 10800 )) && [[ -s $RUN/logs/$id/server_info.json && ! -e $RUN/logs/$id/lease-ending
+        && ! -e $RUN/logs/$id/lease-ended ]]; then
         printf 'grow %s %s\n' "$id" "$host"
     else
         echo wait
@@ -29,8 +30,8 @@ b_decision() {
 
 submit_b() {
     local excluded wall
-    excluded=$(scontrol show reservation haicu_stefan -o | tr ' ' '\n' | sed -n 's/^Nodes=//p')
-    [[ -n $excluded ]]
+    excluded=$(scontrol show reservation haicu_stefan -o | tr ' ' '\n' | sed -n 's/^Nodes=//p') || return 1
+    [[ -n $excluded && $excluded != '(null)' && $excluded != *$'\n'* ]] || return 1
     wall=$(( ($(date -d "$HARD_END_STOP_AT" +%s) - $(date +%s)) / 60 ))
     (( wall > 180 )) || return 0
     (( wall <= 1440 )) || wall=1440

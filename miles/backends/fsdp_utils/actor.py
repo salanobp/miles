@@ -178,7 +178,12 @@ class FSDPTrainRayActor(TorchNativeTrainRayActor):
 
         self.weight_updater = self._build_weight_updater(self.model, FSDPHfWeightIterator.build)
 
-        checkpoint.finalize_load(self, checkpoint_payload)
+        try:
+            checkpoint.finalize_load(self, checkpoint_payload)
+        except BaseException:
+            if self.args.save_and_stop_trigger_sentinel is not None:
+                logger.exception("Strict FSDP checkpoint load failed")
+            raise
         if self.args.save_and_stop_trigger_sentinel is not None:
             # The next publication after restoring iteration N is version N+1, as in the original run.
             self._published_weight_version = self.args.start_rollout_id

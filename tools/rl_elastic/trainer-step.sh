@@ -3,7 +3,8 @@
 set -euo pipefail
 launch=$1
 logdir=$2
-printf '%s.%s\n' "$SLURM_JOB_ID" "$SLURM_STEP_ID" > "$logdir/slurm-step"
+printf '%s.%s\n' "$SLURM_JOB_ID" "$SLURM_STEP_ID" > "$logdir/slurm-step.tmp"
+mv "$logdir/slurm-step.tmp" "$logdir/slurm-step"
 fit_pid= gate_pid= ray_pid=
 stop() {
     for pid in "$fit_pid" "$gate_pid" "$ray_pid"; do
@@ -34,9 +35,10 @@ done
 (( i < 60 ))
 printf '%s Ray ready and Miles start\n' "$(date -Is)"
 touch "$RUN/save-now"
-bash "$launch/fit.sh" > "$logdir/miles.log" 2>&1 &
+: > "$logdir/miles.log"
+bash "$launch/fit.sh" >> "$logdir/miles.log" 2>&1 &
 fit_pid=$!
-python3 -B "$launch/gate.py" "$RUN" "$logdir/miles.log" "$fit_pid" "${logdir##*/}" "$START_STEP" 1 &
+python3 -B "$launch/gate.py" "$RUN" "$logdir/miles.log" "$fit_pid" "$SLURM_JOB_ID-${logdir##*/}" "$START_STEP" 1 &
 gate_pid=$!
 wait "$fit_pid"
 fit_pid=

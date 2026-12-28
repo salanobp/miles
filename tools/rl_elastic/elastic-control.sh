@@ -33,6 +33,32 @@ rebind_pools() {
     bash "$launch/submit-pools.sh" "$job"
 }
 
+stop_trainer_step() {
+    local step= live
+    if [[ -s $session_log/slurm-step ]]; then
+        read -r step < "$session_log/slurm-step"
+        [[ $step =~ ^$job[.][0-9]+$ ]] || return 1
+        scancel "$step" 2>/dev/null || true
+    else
+        kill "$fit_pid" 2>/dev/null || true
+    fi
+    wait "$fit_pid" || true
+    if [[ -z $step && -s $session_log/slurm-step ]]; then
+        read -r step < "$session_log/slurm-step"
+        [[ $step =~ ^$job[.][0-9]+$ ]] || return 1
+        scancel "$step" 2>/dev/null || true
+    fi
+    if [[ -n $step ]]; then
+        while :; do
+            if live=$(squeue --steps -h --jobs "$job" -o '%i') &&
+                    ! grep -Fxq "$step" <<< "$live"; then
+                break
+            fi
+            sleep 2
+        done
+    fi
+}
+
 max_step=$FULL_UPDATES
 active_b= active_host= retiring_b= fit_pid= want= earliest_submit=0
 resume_mode=$1
@@ -64,12 +90,14 @@ while :; do
     if (( refresh_roots )); then rebind_pools; refresh_roots=0; fi
     endpoint_args=("$RUN" "$LAYOUT" "$job" "$host")
     if [[ -n $active_b ]]; then
-        row=$(b_queue)
-        if [[ $row != "$active_b|RUNNING|$active_host|"* ]]; then
-            active_b= active_host=
-        else
+        if row=$(b_queue) &&
+                decision=$(b_decision '' "$row" "$(date +%s)") &&
+                [[ $decision == "grow $active_b $active_host" ]]; then
             endpoint_args=("$RUN" 4-12 "$job" "$host" "$active_b" "$active_host")
             STUDENTS=12 LAYOUT=4-12
+        else
+            printf '%s B no longer eligible after saving, continuing on A\n' "$(date -Is)"
+            active_b= active_host=
         fi
     fi
     if ! ENGINE_ADDRS=$(python3 -B "$launch/publish-layout.py" "${endpoint_args[@]}"); then
@@ -88,7 +116,15 @@ while :; do
     lost=0
     while kill -0 "$fit_pid" 2>/dev/null; do
         now=$(date +%s)
-        if (( now >= hard_stop )); then exit 0; fi
+        if (( now >= hard_stop )); then
+            tracker=unknown
+            if [[ -s $RUN/checkpoints/latest_checkpointed_iteration.txt ]]; then
+                read -r tracker < "$RUN/checkpoints/latest_checkpointed_iteration.txt" || tracker=unknown
+            fi
+            printf '%s hard stop, requested save not confirmed, trainer tracker=%s, session start=%s\n' \
+                "$(date -Is)" "$tracker" "$START_STEP" | tee "$logdir/hard-end-unconfirmed.txt" >&2
+            exit 1
+        fi
         if [[ -n $retiring_b ]] && grep -q 'External weight publication complete' "$session_log/miles.log" 2>/dev/null; then
             scancel "$retiring_b" 2>/dev/null || true
             retiring_b=
@@ -101,8 +137,7 @@ while :; do
             read -r action next_id next_node <<< "$decision"
             if [[ $action == lost ]]; then
                 lost=1
-                [[ ! -s $session_log/slurm-step ]] || scancel "$(cat "$session_log/slurm-step")" || true
-                kill "$fit_pid" 2>/dev/null || true
+                stop_trainer_step
                 break
             fi
             if [[ -z $want ]] && (( now < hard_save )); then
@@ -124,7 +159,16 @@ while :; do
         sleep 10
     done
     status=0
-    wait "$fit_pid" || status=$?
+    if (( ! lost )); then
+        wait "$fit_pid" || status=$?
+        if [[ -n $active_b ]]; then
+            if (( status != 0 )); then sleep 10; fi
+            if row=$(b_queue) && decision=$(b_decision "$active_b" "$row" "$(date +%s)") && [[ $decision == lost ]]; then
+                lost=1
+                stop_trainer_step
+            fi
+        fi
+    fi
     fit_pid=
     if (( lost )); then
         printf '%s B lost, continuing on A\n' "$(date -Is)"
@@ -152,7 +196,15 @@ while :; do
         exit "$status"
     fi
     if [[ $want == finish ]]; then
-        load_bound "$FULL_UPDATES" > "$logdir/final-checkpoint.json"
+        saved=$(load_bound "$FULL_UPDATES")
+        step=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["iteration"])' <<< "$saved")
+        tracker=$(cat "$RUN/checkpoints/latest_checkpointed_iteration.txt")
+        if [[ $step != "$tracker" || -e $RUN/state/save-and-stop ]]; then
+            printf '%s hard stop, requested save not confirmed, last valid iteration=%s\n' \
+                "$(date -Is)" "$step" | tee "$logdir/hard-end-unconfirmed.txt" >&2
+            exit 1
+        fi
+        printf '%s\n' "$saved" > "$logdir/final-checkpoint.json"
         break
     fi
     if [[ -z $want ]]; then break; fi
