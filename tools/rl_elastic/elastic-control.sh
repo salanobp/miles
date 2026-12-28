@@ -130,9 +130,9 @@ while :; do
         fi
         # A resumed cohort can replay from the checkpoint without opening new tickets.
         if (( ! first_a_rollout_seen )) &&
-                grep -q 'Rollout generation:' "$session_log/miles.log" 2>/dev/null; then
+                grep -q 'First native rollout ticket published at sample ' "$session_log/miles.log" 2>/dev/null; then
             first_a_rollout_seen=1
-            printf '%s First new rollout on A, enabling B\n' "$(date -Is)"
+            printf '%s First new rollout ticket published on A, enabling B\n' "$(date -Is)"
         fi
         if row=$(b_queue) && decision=$(b_decision "$active_b" "$row" "$now"); then
             read -r action next_id next_node <<< "$decision"

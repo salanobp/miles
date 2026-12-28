@@ -48,6 +48,7 @@ TRAINED_END_STATES = frozenset({"completed", "truncated", "timeout", "verifier_e
 CALLER = f"{socket.gethostname()}:{os.getpid()}:{time.time_ns()}"
 # running attempts per student engine
 _students: list[int] = []
+_first_ticket_published = False
 # the reward function's arguments, for the args they were computed from
 _rm_config: tuple = (None, None)
 # a waiting ticket fails the run once no executor could take it for this long
@@ -157,6 +158,7 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
     """The done record of the sample's attempt, run by an executor on the student with the fewest running attempts;
     None when it did not run, its pool died, or the rollout ended first, then only once its executor cleaned it up.
     ``scores`` scores the attempt's answered calls meanwhile."""
+    global _first_ticket_published
     native = Path(state.args.opd_native_dir)
     # no task of a Golden-reserved repository trains; a missing list ends the run at its first attempt
     if repo_name(sample.metadata["family"], sample.metadata["task_id"]) in reserved():
@@ -166,7 +168,6 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
         _vocabulary(state.args.hf_checkpoint)
         _students.extend([0] * state.args.opd_native_students)
         threading.Thread(target=_heartbeat, args=(native / "miles.heartbeat",), daemon=True).start()
-        logger.info("First native rollout ticket at sample %d", sample.index)
     student = _students.index(min(_students))
     name = f"{sample.index}.json"
     ticket = native / "tickets" / name
@@ -193,6 +194,9 @@ async def run_attempt(state, sample: Sample, scores: SourceScores | None) -> dic
     agent_end, done = native / "agent_end" / name, native / "done" / name
     try:
         await asyncio.shield(write)
+        if not _first_ticket_published:
+            _first_ticket_published = True
+            logger.info("First native rollout ticket published at sample %d", sample.index)
         if scores is not None:
             early = EARLY_CALL if scores.args.opd_teacher_token_budgets else None
             scores.follow(_answered_calls(native, name, early, state.args.hf_checkpoint))
