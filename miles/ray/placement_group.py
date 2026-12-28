@@ -394,7 +394,10 @@ async def update_weights(
         )
 
     info: UpdatableEngines = await inference_controller.start_update_weights(model_id=trainer_model_id)
+    strict = getattr(args, "save_and_stop_trigger_sentinel", None) is not None
     try:
+        if strict and len(info.rollout_engines) != len(args.rollout_external_engine_addrs):
+            raise RuntimeError("Not all external engines are available for the weight update")
         output: WeightUpdateOutput = await actor_model.update_weights(info=info, rollout_id=rollout_id)
     except BaseException:
         await inference_controller.abort_update_weights()
@@ -411,7 +414,7 @@ async def update_weights(
             and output.weight_version is not None
         ),
     )
-    if output.failed_cell_ids and getattr(args, "save_and_stop_trigger_sentinel", None) is not None:
+    if strict and output.failed_cell_ids:
         raise RuntimeError(f"Not all active inference cells received weights: {output.failed_cell_ids}")
     _log_inference_engine_weight_checksums(
         args,

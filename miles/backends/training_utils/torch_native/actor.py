@@ -488,7 +488,8 @@ class TorchNativeTrainRayActor(TrainRayActor):
         # only memory shared with the rollout engines needs the cached blocks back; otherwise the next step reuses them
         if self.args.colocate or self.args.offload_train:
             clear_memory()
-        return WeightUpdateOutput(weight_version=self._published_weight_version, failed_cell_ids=())
+        failed_cell_ids = self.weight_updater.failed_cell_ids if self.args.save_and_stop_trigger_sentinel else ()
+        return WeightUpdateOutput(weight_version=self._published_weight_version, failed_cell_ids=failed_cell_ids)
 
 
 def _count_step_loss_tokens(args, data_iterator: DataIterator, num_microbatches: list[int]) -> torch.Tensor:

@@ -136,6 +136,12 @@ class WeightUpdater:
         """Return and clear the protocol's metrics; the actor drains them onto the step log."""
         return self.protocol.pop_metrics()
 
+    @property
+    def failed_cell_ids(self) -> tuple[str, ...]:
+        return tuple(
+            sorted(updater.cell_id for updater in self.protocol.cell_updaters_of_cell_id.values() if updater.is_errored)
+        )
+
     @torch.no_grad()
     def update_weights(self, weight_version: int) -> bool:
         """Run one weight sync: session frame + base-bucket stream + adapter pushes for LoRA."""
