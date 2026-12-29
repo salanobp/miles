@@ -11,16 +11,18 @@ rebind_pools() {
     local stage=$RUN/state/roots-$job-${session_log##*/}
     local -a jobs
     touch "$RUN/pool-stop"
+    if [[ -s $ELASTIC_ROOTS_FILE ]]; then touch "${ELASTIC_ROOTS_FILE%/*}/retired"; fi
+    stop_quota_poll
     if [[ -s $RUN/pool-jobs.txt ]]; then
         mapfile -t jobs < "$RUN/pool-jobs.txt"
         scancel --state=PENDING "${jobs[@]}" 2>/dev/null || true
     fi
     # The existing pools drain and publish their old attempt paths before the namespace is replaced.
     local active
-    active=$(squeue -h --name "$POOL_JOB_NAME" --user "$(id -un)")
+    active=$(squeue -h --name "$POOL_JOB_NAME" --user "$(id -un)" -t RUNNING,CONFIGURING,COMPLETING)
     while [[ -n $active ]]; do
         sleep 5
-        active=$(squeue -h --name "$POOL_JOB_NAME" --user "$(id -un)")
+        active=$(squeue -h --name "$POOL_JOB_NAME" --user "$(id -un)" -t RUNNING,CONFIGURING,COMPLETING)
     done
     RUN=$stage RUNTIMES=$RUNTIMES/$job-${session_log##*/} python3 -B "$launch/bind-inputs.py"
     cmp "$stage/prompts.jsonl" "$RUN/prompts.jsonl"
@@ -31,14 +33,11 @@ rebind_pools() {
     rm -f "$RUN/pool-stop"
     before_hard_stop
     bash "$launch/submit-pools.sh" "$job" "$ELASTIC_ROOTS_FILE"
+    pool_poll_at=0
 }
 
 rebalance_pools() {
-    if (( SECONDS >= pool_poll_at )); then
-        pool_poll_at=$((SECONDS + 30))
-        python3 -B "$launch/pool-quota.py" "$launch" "$job" "$ELASTIC_ROOTS_FILE" "$RUN/pool-jobs.txt" ||
-            echo 'Pool quota check failed; keeping existing pools' >&2
-    fi
+    poll_pool_quota python3 -B "$launch/pool_quota.py" "$launch" "$job" "$ELASTIC_ROOTS_FILE" "$RUN/pool-jobs.txt"
 }
 
 stop_trainer_step() {

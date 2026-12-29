@@ -57,3 +57,23 @@ submit_b() {
         -N1 -n1 --gres=gpu:8 -c 112 --mem=650G --job-name="${RUN##*/}-schueler" \
         --output="$RUN/logs/gpu-%j.log" "$launch/gpu.sbatch" "$launch" secondary "$hard_stop"
 }
+
+stop_quota_poll() {
+    if [[ -n ${quota_pid:-} ]]; then
+        kill "$quota_pid" 2>/dev/null || true
+        quota_pid=
+    fi
+}
+
+poll_pool_quota() {
+    if [[ -n ${quota_pid:-} ]]; then
+        if kill -0 "$quota_pid" 2>/dev/null; then return 0; fi
+        wait "$quota_pid" || echo 'Pool quota check failed; keeping existing pools' >&2
+        quota_pid=
+    fi
+    if (( SECONDS >= pool_poll_at )); then
+        pool_poll_at=$((SECONDS + 30))
+        timeout -k 5s 45s "$@" >> "$logdir/pool-quota.log" 2>&1 &
+        quota_pid=$!
+    fi
+}
