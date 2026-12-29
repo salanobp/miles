@@ -78,6 +78,10 @@ while :; do
     session_log=$logdir/session-$session
     mkdir -p "$session_log"
     printf '%s Layout start B=%s\n' "$(date -Is)" "${active_b:-none}" | tee "$session_log/start.log"
+    if [[ -n ${warm_pid:-} ]]; then kill "$warm_pid" 2>/dev/null || true; fi
+    srun -N1 -n1 --overlap --exact -c 2 --mem=8G --gres=none --time=00:35:00 \
+        bash "$launch/trainer-step.sh" --warm "$session_log" > "$session_log/prewarm.log" 2>&1 &
+    warm_pid=$!
     export LOAD_ROOT= START_STEP=0 STUDENTS=4 LAYOUT=4-4 NUM_UPDATES=$FULL_UPDATES
     if [[ $resume_mode == resume ]]; then
         base_resume=()
