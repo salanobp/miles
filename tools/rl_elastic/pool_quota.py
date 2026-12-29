@@ -84,6 +84,12 @@ def replacement_request(group, number, qos):
     return qos, str(cpus), f'{16 + 8 * slots}G', group['walltime']
 
 
+def write_groups(ledger, groups):
+    temporary = ledger.with_suffix('.tmp')
+    temporary.write_text(json.dumps(groups))
+    temporary.replace(ledger)
+
+
 def main(launch, primary, roots, jobfile):
     ids = Path(jobfile).read_text().split()
     if not ids:
@@ -109,6 +115,8 @@ def main(launch, primary, roots, jobfile):
             part = group['parts'][number]
             part['quotas'].pop(0)
             part['job'] = None
+            # The supervisor may time out even while Slurm is handling the submission.
+            write_groups(ledger, groups)
             request = replacement_request(group, number, qos)
             result = subprocess.run(
                 ['bash', str(Path(launch) / 'submit-pools.sh'), primary, roots, *request],
@@ -119,8 +127,10 @@ def main(launch, primary, roots, jobfile):
                 print(f'Pool {old} quota replacement {part["job"]} in {qos}, {request[1]} CPUs, {request[2]} RAM', flush=True)
         elif action in ('retire', 'quota'):
             # Only cancel a still pending ID. A racing RUNNING pool is seen on the next poll.
-            if subprocess.run(['scancel', '--ctld', '--state=PENDING', *args]).returncode == 0 and action == 'retire':
+            if action == 'retire':
                 group['retiring'] = True
+                write_groups(ledger, groups)
+            subprocess.run(['scancel', '--ctld', '--state=PENDING', *args])
         elif action in ('rollback', 'done', 'short'):
             if args and subprocess.run(['scancel', *args]).returncode:
                 continue
@@ -131,9 +141,7 @@ def main(launch, primary, roots, jobfile):
                 print(f'Pool {old} quota replacements lost capacity after retirement', flush=True)
         else:
             continue
-        temporary = ledger.with_suffix('.tmp')
-        temporary.write_text(json.dumps(groups))
-        temporary.replace(ledger)
+        write_groups(ledger, groups)
 
 
 if __name__ == '__main__':
