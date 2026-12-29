@@ -64,11 +64,6 @@ active_b= active_host= retiring_b= fit_pid= want= earliest_submit=0
 resume_mode=$1
 requested_step=$2
 base_through=${3:-}
-allow_b=1
-if [[ $resume_mode == resume-base ]]; then
-    allow_b=0
-    resume_mode=resume
-fi
 session=0
 first_a_rollout_seen=0
 refresh_roots=0
@@ -87,13 +82,16 @@ while :; do
     if [[ $resume_mode == resume ]]; then
         base_resume=()
         if [[ -n $base_through ]]; then
-            base_resume=(--base-resume "$base_through" "$session_log/base-load")
+            base_load_root=$(mktemp -d "$session_log/base-resume.XXXXXX")/checkpoints
+            base_resume=(--base-resume "$base_through" "$base_load_root")
         fi
         receipt=$(load_bound "$max_step" "${base_resume[@]}")
         printf '%s\n' "$receipt" > "$session_log/resume.json"
-        START_STEP=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["iteration"])' <<< "$receipt")
+        read -r START_STEP regenerate <<< "$(python3 -c \
+            'import json, sys; r = json.load(sys.stdin); print(r["iteration"], int(r.get("regenerate", False)))' \
+            <<< "$receipt")"
         LOAD_ROOT=$RUN/checkpoints
-        if [[ -d $session_log/base-load ]]; then LOAD_ROOT=$session_log/base-load; fi
+        if (( regenerate )); then LOAD_ROOT=$base_load_root; fi
         if (( session == 1 )) && [[ $requested_step != latest-safe && $START_STEP != "$requested_step" ]]; then
             echo "Required checkpoint $requested_step was not valid" >&2
             exit 1

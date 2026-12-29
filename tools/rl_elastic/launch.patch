@@ -172,10 +172,15 @@
 +
 --- a/gpu.sbatch
 +++ b/gpu.sbatch
-@@ -3,0 +4,17 @@
+@@ -3,0 +4,22 @@
 +role=${2:?primary or secondary}
 +hard_stop=${3:?absolute stop time}
 +resume_mode=${4:-fresh}
++allow_b=1
++if [[ $resume_mode == resume-base ]]; then
++    allow_b=0
++    resume_mode=resume
++fi
 +job=${SLURM_JOB_ID:?}
 +[[ $job =~ ^[0-9]+$ && $hard_stop =~ ^[0-9]+$ && ${SLURMD_NODENAME:-} == "$(hostname -s)" ]]
 +case $role in
@@ -190,11 +195,11 @@
 +    scancel "$job"
 +) &
 +pids=("$!") students_pids=() fit_pid=
-@@ -8,3 +24,0 @@
+@@ -8,3 +29,0 @@
 -[[ -n ${SLURM_JOB_ID:-} && ${SLURMD_NODENAME:-} == supergpu16 && $SLURMD_NODENAME == "$(hostname -s)" ]]
 -pids=()
 -fit_pid=
-@@ -12,5 +26,2 @@
+@@ -12,5 +31,2 @@
 -    touch "$RUN/pool-stop"
 -    if [[ -s $RUN/pool-jobs.txt ]]; then
 -        local pool_jobs
@@ -202,7 +207,7 @@
 -        scancel --state=PENDING "${pool_jobs[@]}" 2>/dev/null || true
 +    if [[ $role == secondary && -n ${logdir:-} ]]; then
 +        touch "$logdir/lease-ended"
-@@ -18,2 +29,17 @@
+@@ -18,2 +34,17 @@
 -    if [[ -n $fit_pid ]]; then kill "$fit_pid" 2>/dev/null || true; fi
 -    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
 +    if [[ $role == primary ]]; then
@@ -214,7 +219,7 @@
 +            mapfile -t job_ids < "$RUN/pool-jobs.txt"
 +            scancel --state=PENDING "${job_ids[@]}" 2>/dev/null || true
 +        fi
-+        if declare -F b_queue >/dev/null && row=$(b_queue); then
++        if (( allow_b )) && declare -F b_queue >/dev/null && row=$(b_queue); then
 +            while IFS='|' read -r own_id _; do
 +                [[ ! $own_id =~ ^[0-9]+$ ]] || scancel "$own_id" 2>/dev/null || true
 +            done <<< "$row"
@@ -222,19 +227,19 @@
 +        if [[ -n $fit_pid ]]; then kill "$fit_pid" 2>/dev/null || true; fi
 +    fi
 +    for one in "${pids[@]}" "${students_pids[@]}"; do kill "$one" 2>/dev/null || true; done
-@@ -27 +52,0 @@
+@@ -27 +57,0 @@
 -job=$SLURM_JOB_ID
-@@ -30,0 +56,5 @@
+@@ -30,0 +61,5 @@
 +if [[ $role == primary ]]; then
 +    source "$launch/elastic-lease.sh"
 +    hard_save=$(date -d "$HARD_END_SAVE_AT" +%s)
 +    before_hard_stop
 +fi
-@@ -43 +73,2 @@
+@@ -43 +78,2 @@
 -export NCCL_DMABUF_ENABLE=0 NCCL_NET_GDR_LEVEL=LOC NCCL_IB_DISABLE=1 RAY_DEDUP_LOGS=0
 +export NCCL_DMABUF_ENABLE=0 NCCL_NET_GDR_LEVEL=LOC RAY_DEDUP_LOGS=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=NET
 +if [[ $(ulimit -Hl) == unlimited ]]; then ulimit -Sl unlimited; else export NCCL_IB_DISABLE=1; fi
-@@ -49,3 +80,10 @@
+@@ -49,3 +85,10 @@
 -sha256sum --strict -c "$REPORT/start-inputs.sha256"
 -[[ ! -e $RUN/checkpoints/latest_checkpointed_iteration.txt ]]
 -bash "$launch/run-gate.sh" | tee "$logdir/kontamination.txt"
@@ -248,22 +253,33 @@
 +else
 +    trap 'touch "$logdir/lease-ending"' USR1
 +fi
-@@ -53 +91 @@
+@@ -53 +96 @@
 -    local role=$1 gpu=$2 port=$3 env=$4 import_path=$5
 +    local engine=$1 gpu=$2 port=$3 env=$4 import_path=$5
-@@ -55,2 +93,2 @@
+@@ -55,2 +98,2 @@
 -    mkdir -p "$MILES_KPI_DIR/request_metrics/$role" "$work/$role"
 -    CUDA_VISIBLE_DEVICES=$gpu TMPDIR=$short/$role PYTHONPATH=$import_path OMP_NUM_THREADS=4 OPD_ENGINE=$role \
 +    mkdir -p "$MILES_KPI_DIR/request_metrics/$engine" "$work/$engine"
 +    CUDA_VISIBLE_DEVICES=$gpu TMPDIR=$short/$engine PYTHONPATH=$import_path OMP_NUM_THREADS=4 OPD_ENGINE=$engine \
-@@ -59,3 +97,43 @@
+@@ -59,3 +102,3 @@
 -        --export-metrics-to-file-dir "$MILES_KPI_DIR/request_metrics/$role" "$@" >"$logdir/$role.log" 2>&1 &
 -    pids+=("$!")
 -    printf '%s %s %s %s\n' "$role" "$gpu" "$port" "$!" >> "$logdir/servers.txt"
 +        --export-metrics-to-file-dir "$MILES_KPI_DIR/request_metrics/$engine" "$@" >"$engine_logs/$engine.log" 2>&1 &
 +    students_pids+=("$!")
 +    printf '%s %s %s %s\n' "$engine" "$gpu" "$port" "$!" >> "$engine_logs/servers.txt"
-+}
+@@ -63,11 +106,40 @@
+-for ((i = 0; i < STUDENTS; i++)); do
+-    serve "schueler$i" "${gpus[TRAINERS+i]}" "$((base_port + 1 + i))" "$STUDENT_ENV" "$FLASHINFER_OVERLAY:$STUDENT_SOURCE" \
+-        --model-path "$STUDENT_MODEL" --served-model-name Qwen/Qwen3.5-4B --tp-size 1 --dtype bfloat16 \
+-        --reasoning-parser qwen3 --tool-call-parser qwen3_coder --context-length 131072 --mem-fraction-static 0.85 \
+-        --max-running-requests 128 --cuda-graph-max-bs-decode 128 --tokenizer-worker-num 8 --return-input-ids --return-output-ids --return-output-logprobs \
+-        --max-mamba-cache-size 160 --attention-backend flashinfer --page-size 1 --state-passing-segment-length 16384 \
+-        --chunked-prefill-size 4096 --disable-radix-cache --disable-overlap-schedule --cuda-graph-backend-decode full \
+-        --cuda-graph-backend-prefill disabled --state-passing-segment-cache --state-passing-endpiece-cache \
+-        --state-passing-enable-mtp --speculative-algorithm NEXTN --speculative-num-steps 2 --speculative-eagle-topk 1 \
+-        --speculative-num-draft-tokens 3 --skip-server-warmup --state-passing-enforce-context-length
+-done
 +engine_attempt=0
 +start_students() {
 +    local first=0 count=4 gpu_offset=$TRAINERS
@@ -303,19 +319,8 @@
 +    for one in "${students_pids[@]}"; do wait "$one" 2>/dev/null || true; done
 +    students_pids=()
 +    start_students
-@@ -63,11 +140,0 @@
--for ((i = 0; i < STUDENTS; i++)); do
--    serve "schueler$i" "${gpus[TRAINERS+i]}" "$((base_port + 1 + i))" "$STUDENT_ENV" "$FLASHINFER_OVERLAY:$STUDENT_SOURCE" \
--        --model-path "$STUDENT_MODEL" --served-model-name Qwen/Qwen3.5-4B --tp-size 1 --dtype bfloat16 \
--        --reasoning-parser qwen3 --tool-call-parser qwen3_coder --context-length 131072 --mem-fraction-static 0.85 \
--        --max-running-requests 128 --cuda-graph-max-bs-decode 128 --tokenizer-worker-num 8 --return-input-ids --return-output-ids --return-output-logprobs \
--        --max-mamba-cache-size 160 --attention-backend flashinfer --page-size 1 --state-passing-segment-length 16384 \
--        --chunked-prefill-size 4096 --disable-radix-cache --disable-overlap-schedule --cuda-graph-backend-decode full \
--        --cuda-graph-backend-prefill disabled --state-passing-segment-cache --state-passing-endpiece-cache \
--        --state-passing-enable-mtp --speculative-algorithm NEXTN --speculative-num-steps 2 --speculative-eagle-topk 1 \
--        --speculative-num-draft-tokens 3 --skip-server-warmup --state-passing-enforce-context-length
--done
-@@ -79,5 +146,16 @@
++}
+@@ -79,5 +151,16 @@
 -server_deadline=$((SECONDS + 1500))
 -while read -r role gpu port pid; do
 -    until curl --noproxy '*' -fsS --max-time 4 "http://127.0.0.1:$port/health" >/dev/null 2>&1; do
@@ -337,7 +342,7 @@
 +    while :; do
 +        for one in "${students_pids[@]}"; do kill -0 "$one" 2>/dev/null || exit 1; done
 +        sleep 5
-@@ -85,41 +163,2 @@
+@@ -85,41 +168,2 @@
 -    curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:$port/server_info" > "$logdir/$role-server_info.json"
 -done < "$logdir/servers.txt"
 -"$MILES_ENV/bin/python" -B "$launch/serving.py" "$logdir" "$RUN" "$host" "$job"
@@ -482,8 +487,8 @@
 @@ -12 +14,2 @@
 -from miles.utils.simple_checkpointer import load_simple_checkpoint
 +from miles.utils.output_store.dropped import regenerated_on_restore
-+from miles.utils.simple_checkpointer import atomic_save_folder, load_simple_checkpoint, save_simple_checkpoint
-@@ -14,16 +17,98 @@
++from miles.utils.simple_checkpointer import load_simple_checkpoint, save_simple_checkpoint
+@@ -14,16 +17,107 @@
 -run = Path(sys.argv[1])
 -updates, consumed, samples_per_prompt = map(int, sys.argv[2:])
 -root = run / "checkpoints"
@@ -504,7 +509,7 @@
 +BASE_WRITER = "8da47f75c4a5a1bf1aab96e0b7bb212aa38a433d"
 +
 +
-+def verify_checkpoint(root, iteration, updates, batch, samples_per_prompt, prompts, trainers, base_load_root):
++def verify_checkpoint(root, iteration, updates, batch, samples_per_prompt, prompts, trainers, allow_base):
 +    checkpoint = root / f"iter_{iteration:07d}"
 +    metadata = json.loads((checkpoint / "meta.json").read_text())
 +    rollout = root / "rollout" / str(iteration - 1)
@@ -522,21 +527,11 @@
 +    ):
 +        raise ValueError("The prompt cursor does not match the saved cohorts")
 +
-+    if iteration < updates and executor == {} and base_load_root is not None:
-+        # Keep the original checkpoint readable by the base job and save future updates in the original root.
++    if iteration < updates and executor == {} and allow_base:
 +        cursor -= batch
 +        state.update(sample_offset=cursor, sample_group_index=cursor, sample_index=cursor * samples_per_prompt)
-+        with atomic_save_folder(base_load_root) as stage:
-+            target = stage / "rollout" / rollout.name
-+            target.mkdir(parents=True)
-+            (stage / checkpoint.name).symlink_to(checkpoint.resolve(), target_is_directory=True)
-+            (stage / "latest_checkpointed_iteration.txt").write_text(f"{iteration}\n")
-+            for entry in rollout.iterdir():
-+                if entry.name != "data_source":
-+                    (target / entry.name).symlink_to(entry.resolve(), target_is_directory=entry.is_dir())
-+            save_simple_checkpoint(directory=target / "data_source", data=state)
 +        return {"iteration": iteration, "cursor": cursor, "epoch": 0, "next_sample_index": state["sample_index"],
-+                "executor_batches": 0, "regenerate": True}
++                "executor_batches": 0, "regenerate": True}, state
 +
 +    if iteration < updates:
 +        [(key, (samples, _))] = executor.items()
@@ -553,7 +548,22 @@
 +    elif executor:
 +        raise ValueError("Unexpected prefetched samples at the final update")
 +    return {"iteration": iteration, "cursor": cursor, "epoch": 0,
-+            "next_sample_index": state["sample_index"], "executor_batches": len(executor)}
++            "next_sample_index": state["sample_index"], "executor_batches": len(executor)}, None
++
++
++def publish_base_load(root, destination, iteration, state):
++    # The trainer can only read this private path after the verifier has issued its receipt.
++    destination.mkdir()
++    checkpoint_name = f"iter_{iteration:07d}"
++    rollout = root / "rollout" / str(iteration - 1)
++    target = destination / "rollout" / rollout.name
++    target.mkdir(parents=True)
++    (destination / checkpoint_name).symlink_to((root / checkpoint_name).resolve(), target_is_directory=True)
++    (destination / "latest_checkpointed_iteration.txt").write_text(f"{iteration}\n")
++    for entry in rollout.iterdir():
++        if entry.name != "data_source":
++            (target / entry.name).symlink_to(entry.resolve(), target_is_directory=entry.is_dir())
++    save_simple_checkpoint(directory=target / "data_source", data=state)
 +
 +
 +def main():
@@ -565,6 +575,7 @@
 +    parser.add_argument("--at-most", type=int)
 +    parser.add_argument("--base-resume", nargs=2, metavar=("BASIS_BIS", "LOAD_ROOT"))
 +    args = parser.parse_args()
++    root = args.run / "checkpoints"
 +    base_through = 0
 +    base_load_root = None
 +    if args.base_resume:
@@ -573,7 +584,9 @@
 +            parser.error("--base-resume requires bounded resume from the recorded basis writer")
 +        base_through = int(args.base_resume[0])
 +        base_load_root = Path(args.base_resume[1])
-+    root = args.run / "checkpoints"
++        if (base_load_root.is_symlink() or base_load_root.exists()
++                or base_load_root.resolve().is_relative_to(root.resolve())):
++            parser.error("--base-resume needs a new load directory outside the original checkpoint")
 +    batch = args.consumed // args.updates
 +    with (args.run / "prompts.jsonl").open() as stream:
 +        prompts = [json.loads(line)["metadata"] for line in stream]
@@ -585,12 +598,13 @@
 +        candidates = [iteration for iteration in candidates if 0 < iteration <= args.at_most]
 +    for iteration in candidates:
 +        try:
-+            receipt = verify_checkpoint(root, iteration, args.updates, batch, args.samples_per_prompt, prompts,
-+                                        int(os.environ["TRAINERS"]),
-+                                        base_load_root if iteration <= base_through else None)
++            receipt, base_state = verify_checkpoint(root, iteration, args.updates, batch, args.samples_per_prompt,
++                                                    prompts, int(os.environ["TRAINERS"]), iteration <= base_through)
 +        except (OSError, ValueError, KeyError, AssertionError, RuntimeError, EOFError, pickle.UnpicklingError) as error:
 +            print(f"Checkpoint {iteration}: {error}", file=sys.stderr)
 +        else:
++            if base_state is not None:
++                publish_base_load(root, base_load_root, iteration, base_state)
 +            print(json.dumps(receipt))
 +            return
 +    raise SystemExit("No checkpoint with consistent trainer state and prompt cursor")
