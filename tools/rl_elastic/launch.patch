@@ -380,7 +380,7 @@
 -"$MILES_ENV/bin/python" -B "$launch/verify-cursor.py" "$RUN" "$NUM_UPDATES" "$CONSUMED_TASKS" \
 -    "$ROLLOUTS_PER_TASK" > "$logdir/final-checkpoint.json"
 +fi
-+source "$launch/elastic-control.sh" "$resume_mode" "${5:-}"
++source "$launch/elastic-control.sh" "$resume_mode" "${5:-}" "${6:-}"
 --- a/make-start-inputs.sh
 +++ b/make-start-inputs.sh
 @@ -2 +2 @@
@@ -405,6 +405,9 @@
 -MILES_REV=$(cat "$RUN/miles-commit")
 -MILES_SRC=$RUN/source-${MILES_REV:0:12}
 +{ read -r MILES_REV; read -r MILES_SRC; } < "${BASH_SOURCE[0]%/*}/miles-source"
+@@ -29 +28 @@
+-WANDB_RUN_ID=rl-opd54-curr-20261228-4x4a
++WANDB_RUN_ID=rl-opd54-curr-20261228-4x4b
 --- a/serving.py
 +++ b/serving.py
 @@ -1 +1 @@
@@ -438,14 +441,16 @@
 +        cpu_p/cpu_preemptible/88 cpu_p/cpu_preemptible/88 cpu_p/cpu_preemptible/88 cpu_p/cpu_preemptible/88 cpu_p/cpu_preemptible/40; do
 --- a/submit.sh
 +++ b/submit.sh
-@@ -5,0 +6,6 @@
+@@ -5,0 +6,8 @@
 +mode=${1:-fresh}
-+[[ $mode == fresh || $mode == resume ]]
++[[ $mode == fresh || $mode == resume || $mode == resume-base ]]
 +resume_step=${2:-}
++base_through=${3:-}
++[[ -z $base_through || ( $mode != fresh && $base_through =~ ^[1-9][0-9]*$ ) ]]
 +mkdir -p "$RUN/state"
 +exec 9> "$RUN/state/elastic-submit.lock"
 +flock -n 9
-@@ -7,2 +13,9 @@
+@@ -7,2 +15,9 @@
 -[[ ! -e $RUN/gpu-jobs.txt && ! -e $RUN/pool-stop && ! -e $RUN/checkpoints ]]
 -sha256sum --strict -c "$REPORT/start-inputs.sha256"
 +if [[ $mode == fresh ]]; then
@@ -457,12 +462,12 @@
 +    [[ -z $existing ]] || { echo "The primary job is still active: $existing" >&2; exit 1; }
 +fi
 +sha256sum --strict -c "$launch/start-inputs.sha256"
-@@ -12,0 +26 @@
+@@ -12,0 +28 @@
 +hard_stop=$(date -d "$HARD_END_STOP_AT" +%s)
-@@ -16 +30 @@
+@@ -16 +32 @@
 -    --output="$RUN/logs/gpu-%j.log" "$launch/gpu.sbatch" "$launch")
-+    --output="$RUN/logs/gpu-%j.log" "$launch/gpu.sbatch" "$launch" primary "$hard_stop" "$mode" "$resume_step")
-@@ -19 +33 @@
++    --output="$RUN/logs/gpu-%j.log" "$launch/gpu.sbatch" "$launch" primary "$hard_stop" "$mode" "$resume_step" "$base_through")
+@@ -19 +35 @@
 -if ! bash "$launch/submit-pools.sh" "$job" || ! scontrol release "$job"; then
 +if { [[ $mode == fresh ]] && ! bash "$launch/submit-pools.sh" "$job"; } || ! scontrol release "$job"; then
 --- a/verify-cursor.py
@@ -474,9 +479,11 @@
 +import argparse
 @@ -8,0 +10 @@
 +import pickle
-@@ -11,0 +14 @@
+@@ -12 +14,2 @@
+-from miles.utils.simple_checkpointer import load_simple_checkpoint
 +from miles.utils.output_store.dropped import regenerated_on_restore
-@@ -14,16 +17,68 @@
++from miles.utils.simple_checkpointer import atomic_save_folder, load_simple_checkpoint, save_simple_checkpoint
+@@ -14,16 +17,98 @@
 -run = Path(sys.argv[1])
 -updates, consumed, samples_per_prompt = map(int, sys.argv[2:])
 -root = run / "checkpoints"
@@ -494,7 +501,10 @@
 -print(json.dumps({"iteration": iteration, "cursor": consumed, "epoch": state["epoch_id"],
 -                  "next_sample_index": state["sample_index"], "executor_batches": len(executor)}))
 +
-+def verify_checkpoint(root, iteration, updates, batch, samples_per_prompt, prompts, trainers):
++BASE_WRITER = "8da47f75c4a5a1bf1aab96e0b7bb212aa38a433d"
++
++
++def verify_checkpoint(root, iteration, updates, batch, samples_per_prompt, prompts, trainers, base_load_root):
 +    checkpoint = root / f"iter_{iteration:07d}"
 +    metadata = json.loads((checkpoint / "meta.json").read_text())
 +    rollout = root / "rollout" / str(iteration - 1)
@@ -506,6 +516,28 @@
 +
 +    state = load_simple_checkpoint(directory=rollout / "data_source")
 +    executor = load_simple_checkpoint(directory=rollout / "executor")
++    cursor = min(iteration + 1, updates) * batch
++    if (state["epoch_id"], state["sample_offset"], state["sample_group_index"], state["sample_index"]) != (
++        0, cursor, cursor, cursor * samples_per_prompt
++    ):
++        raise ValueError("The prompt cursor does not match the saved cohorts")
++
++    if iteration < updates and executor == {} and base_load_root is not None:
++        # Keep the original checkpoint readable by the base job and save future updates in the original root.
++        cursor -= batch
++        state.update(sample_offset=cursor, sample_group_index=cursor, sample_index=cursor * samples_per_prompt)
++        with atomic_save_folder(base_load_root) as stage:
++            target = stage / "rollout" / rollout.name
++            target.mkdir(parents=True)
++            (stage / checkpoint.name).symlink_to(checkpoint.resolve(), target_is_directory=True)
++            (stage / "latest_checkpointed_iteration.txt").write_text(f"{iteration}\n")
++            for entry in rollout.iterdir():
++                if entry.name != "data_source":
++                    (target / entry.name).symlink_to(entry.resolve(), target_is_directory=entry.is_dir())
++            save_simple_checkpoint(directory=target / "data_source", data=state)
++        return {"iteration": iteration, "cursor": cursor, "epoch": 0, "next_sample_index": state["sample_index"],
++                "executor_batches": 0, "regenerate": True}
++
 +    if iteration < updates:
 +        [(key, (samples, _))] = executor.items()
 +        if key != (None, iteration) or regenerated_on_restore(samples, use_output_store=False):
@@ -520,11 +552,6 @@
 +                raise ValueError(f"Wrong task for prefetched sample {sample.index}")
 +    elif executor:
 +        raise ValueError("Unexpected prefetched samples at the final update")
-+    cursor = min(iteration + 1, updates) * batch
-+    if (state["epoch_id"], state["sample_offset"], state["sample_group_index"], state["sample_index"]) != (
-+        0, cursor, cursor, cursor * samples_per_prompt
-+    ):
-+        raise ValueError("The prompt cursor does not match the saved cohorts")
 +    return {"iteration": iteration, "cursor": cursor, "epoch": 0,
 +            "next_sample_index": state["sample_index"], "executor_batches": len(executor)}
 +
@@ -536,7 +563,16 @@
 +    parser.add_argument("consumed", type=int)
 +    parser.add_argument("samples_per_prompt", type=int)
 +    parser.add_argument("--at-most", type=int)
++    parser.add_argument("--base-resume", nargs=2, metavar=("BASIS_BIS", "LOAD_ROOT"))
 +    args = parser.parse_args()
++    base_through = 0
++    base_load_root = None
++    if args.base_resume:
++        marker = args.run / "miles-commit"
++        if args.at_most is None or not marker.is_file() or marker.read_text().strip() != BASE_WRITER:
++            parser.error("--base-resume requires bounded resume from the recorded basis writer")
++        base_through = int(args.base_resume[0])
++        base_load_root = Path(args.base_resume[1])
 +    root = args.run / "checkpoints"
 +    batch = args.consumed // args.updates
 +    with (args.run / "prompts.jsonl").open() as stream:
@@ -550,7 +586,8 @@
 +    for iteration in candidates:
 +        try:
 +            receipt = verify_checkpoint(root, iteration, args.updates, batch, args.samples_per_prompt, prompts,
-+                                        int(os.environ["TRAINERS"]))
++                                        int(os.environ["TRAINERS"]),
++                                        base_load_root if iteration <= base_through else None)
 +        except (OSError, ValueError, KeyError, AssertionError, RuntimeError, EOFError, pickle.UnpicklingError) as error:
 +            print(f"Checkpoint {iteration}: {error}", file=sys.stderr)
 +        else:

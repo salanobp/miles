@@ -4,7 +4,7 @@ exec 9> "$RUN/state/elastic-controller.lock"
 flock -n 9
 load_bound() {
     PYTHONPATH=$MILES_SRC "$MILES_ENV/bin/python" -B "$launch/verify-cursor.py" \
-        "$RUN" "$FULL_UPDATES" "$CONSUMED_TASKS" "$ROLLOUTS_PER_TASK" --at-most "$1"
+        "$RUN" "$FULL_UPDATES" "$CONSUMED_TASKS" "$ROLLOUTS_PER_TASK" --at-most "$1" "${@:2}"
 }
 
 rebind_pools() {
@@ -63,6 +63,12 @@ max_step=$FULL_UPDATES
 active_b= active_host= retiring_b= fit_pid= want= earliest_submit=0
 resume_mode=$1
 requested_step=$2
+base_through=${3:-}
+allow_b=1
+if [[ $resume_mode == resume-base ]]; then
+    allow_b=0
+    resume_mode=resume
+fi
 session=0
 first_a_rollout_seen=0
 refresh_roots=0
@@ -79,10 +85,15 @@ while :; do
     printf '%s Layout start B=%s\n' "$(date -Is)" "${active_b:-none}" | tee "$session_log/start.log"
     export LOAD_ROOT= START_STEP=0 STUDENTS=4 LAYOUT=4-4 NUM_UPDATES=$FULL_UPDATES
     if [[ $resume_mode == resume ]]; then
-        receipt=$(load_bound "$max_step")
+        base_resume=()
+        if [[ -n $base_through ]]; then
+            base_resume=(--base-resume "$base_through" "$session_log/base-load")
+        fi
+        receipt=$(load_bound "$max_step" "${base_resume[@]}")
         printf '%s\n' "$receipt" > "$session_log/resume.json"
         START_STEP=$(python3 -c 'import json, sys; print(json.load(sys.stdin)["iteration"])' <<< "$receipt")
         LOAD_ROOT=$RUN/checkpoints
+        if [[ -d $session_log/base-load ]]; then LOAD_ROOT=$session_log/base-load; fi
         if (( session == 1 )) && [[ $requested_step != latest-safe && $START_STEP != "$requested_step" ]]; then
             echo "Required checkpoint $requested_step was not valid" >&2
             exit 1
@@ -134,7 +145,7 @@ while :; do
             first_a_rollout_seen=1
             printf '%s First new rollout ticket published on A, enabling B\n' "$(date -Is)"
         fi
-        if row=$(b_queue) && decision=$(b_decision "$active_b" "$row" "$now"); then
+        if (( allow_b )) && row=$(b_queue) && decision=$(b_decision "$active_b" "$row" "$now"); then
             read -r action next_id next_node <<< "$decision"
             if [[ $action == lost ]]; then
                 lost=1
@@ -225,7 +236,7 @@ while :; do
     else
         active_b=$next_b active_host=$next_host
     fi
-    max_step=$step resume_mode=resume allow_older=0
+    max_step=$step resume_mode=resume allow_older=0 base_through=
 done
 if [[ $want != finish && -e $RUN/checkpoints/latest_checkpointed_iteration.txt ]]; then
     PYTHONPATH=$MILES_SRC "$MILES_ENV/bin/python" -B "$launch/verify-cursor.py" \
