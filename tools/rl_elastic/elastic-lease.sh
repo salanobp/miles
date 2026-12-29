@@ -77,3 +77,16 @@ poll_pool_quota() {
         quota_pid=$!
     fi
 }
+
+cancel_retired_quota_pools() {
+    local generation=${ELASTIC_ROOTS_FILE%/*} rows id tag
+    local -a pending=()
+    [[ -e $generation/retired ]] || return 0
+    rows=$(timeout -k 2s 5s squeue -h --user "$(id -u)" --name "$POOL_JOB_NAME" -t PENDING -o '%i|%k') || return 0
+    while IFS='|' read -r id tag; do
+        if [[ $id =~ ^[0-9]+$ && $tag == "elastic-pool:${generation##*/}:"* ]]; then pending+=("$id"); fi
+    done <<< "$rows"
+    if (( ${#pending[@]} )); then
+        timeout -k 2s 5s scancel --ctld --state=PENDING "${pending[@]}" || true
+    fi
+}

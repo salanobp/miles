@@ -1,6 +1,7 @@
 """Move quota-blocked capacity between tracked pools in the current root generation."""
 
 import json
+import os
 from collections import namedtuple
 from pathlib import Path
 import subprocess
@@ -68,6 +69,8 @@ def next_change(original, group, rows, slots):
                     continue
                 return 'rollback', tuple(p['job'] for p in parts if p['job'] in rows)
             return 'submit', (number, part['quotas'][0])
+        if current.state == 'PENDING' and current.reason == 'JobHeldUser':
+            return 'release', (part['job'],)
         if quota_blocked(current):
             # Keep its ID until Slurm shows it left the queue. It could have started meanwhile.
             return 'quota', (part['job'],)
@@ -90,24 +93,57 @@ def write_groups(ledger, groups):
     temporary.replace(ledger)
 
 
-def main(launch, primary, roots, jobfile):
-    ids = Path(jobfile).read_text().split()
-    if not ids:
+def recover_parts(groups, rows, prefix):
+    """Find held replacements even when sbatch returned no ID before a timeout."""
+    tags = {}
+    for job, pool in rows.items():
+        if pool.comment.startswith(prefix):
+            tags.setdefault(pool.comment, []).append(job)
+    observed, redundant = [], []
+    for original, group in groups.items():
+        for number, part in enumerate(group['parts']):
+            candidates = tags.get(f'{prefix}{original}:{number}', [])
+            if not candidates:
+                continue
+            observed.extend(candidates)
+            if not group.get('closed') and part['job'] not in candidates:
+                part['job'] = next((job for job in candidates if rows[job].state == 'RUNNING'), min(candidates, key=int))
+            redundant.extend(job for job in candidates if group.get('closed') == 'rollback' or job != part['job'])
+    return observed, redundant
+
+
+def main(launch, primary, roots, jobfile, pool_name):
+    ledger = Path(roots).with_name('pool-quota.json')
+    if ledger.with_name('retired').exists():
         return
+    jobfile = Path(jobfile)
+    ids = set(jobfile.read_text().split())
     output = subprocess.check_output(
-        ['squeue', '-h', '-j', ','.join(ids), '-o', '%i|%T|%r|%C|%q|%l|%k|%E'],
+        ['squeue', '-h', '-u', str(os.getuid()), '--name', pool_name, '-o', '%i|%T|%r|%C|%q|%l|%k|%E'],
         text=True, timeout=15,
     )
     rows = queue_rows(output)
-    slots = pool_slots(Path(jobfile).parent / 'native/pools')
-    ledger = Path(roots).with_name('pool-quota.json')
+    slots = pool_slots(jobfile.parent / 'native/pools')
+    if ledger.with_name('retired').exists():
+        return
     groups = json.loads(ledger.read_text()) if ledger.exists() else {}
+    prefix = f'elastic-pool:{ledger.parent.name}:'
+    observed, redundant = recover_parts(groups, rows, prefix)
+    if observed:
+        with jobfile.open('a') as tracked:
+            for job in observed:
+                if job not in ids:
+                    print(job, file=tracked)
+        write_groups(ledger, groups)
+    if redundant:
+        subprocess.run(['scancel', *redundant])
+    owned = ids.union(observed).difference(redundant)
+    rows = {job: pool for job, pool in rows.items() if job in owned}
     for old, pool in rows.items():
-        if quota_blocked(pool) and pool.comment != 'elastic-pool-replacement':
-            if old not in groups:
-                groups[old] = pool_parts(int(pool.cpus), pool.qos, pool.walltime)
+        if quota_blocked(pool) and not pool.comment.startswith('elastic-pool:') and old not in groups:
+            groups[old] = pool_parts(int(pool.cpus), pool.qos, pool.walltime)
     for old, group in list(groups.items()):
-        if group is None:
+        if group.get('closed'):
             continue
         action, args = next_change(old, group, rows, slots)
         if action == 'submit':
@@ -119,12 +155,14 @@ def main(launch, primary, roots, jobfile):
             write_groups(ledger, groups)
             request = replacement_request(group, number, qos)
             result = subprocess.run(
-                ['bash', str(Path(launch) / 'submit-pools.sh'), primary, roots, *request],
+                ['bash', str(Path(launch) / 'submit-pools.sh'), primary, roots, *request, f'{prefix}{old}:{number}'],
                 stdout=subprocess.PIPE, text=True,
             )
             if result.returncode == 0:
                 part['job'] = result.stdout.strip()
                 print(f'Pool {old} quota replacement {part["job"]} in {qos}, {request[1]} CPUs, {request[2]} RAM', flush=True)
+        elif action == 'release':
+            subprocess.run(['scontrol', 'release', *args])
         elif action in ('retire', 'quota'):
             # Only cancel a still pending ID. A racing RUNNING pool is seen on the next poll.
             if action == 'retire':
@@ -134,7 +172,7 @@ def main(launch, primary, roots, jobfile):
         elif action in ('rollback', 'done', 'short'):
             if args and subprocess.run(['scancel', *args]).returncode:
                 continue
-            groups[old] = None
+            group['closed'] = action
             if action == 'rollback':
                 print(f'Pool {old} quota replacement released, original retained', flush=True)
             elif action == 'short':

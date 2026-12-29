@@ -13,6 +13,7 @@ rebind_pools() {
     touch "$RUN/pool-stop"
     if [[ -s $ELASTIC_ROOTS_FILE ]]; then touch "${ELASTIC_ROOTS_FILE%/*}/retired"; fi
     stop_quota_poll
+    cancel_retired_quota_pools
     if [[ -s $RUN/pool-jobs.txt ]]; then
         mapfile -t jobs < "$RUN/pool-jobs.txt"
         scancel --state=PENDING "${jobs[@]}" 2>/dev/null || true
@@ -37,7 +38,7 @@ rebind_pools() {
 }
 
 rebalance_pools() {
-    poll_pool_quota python3 -B "$launch/pool_quota.py" "$launch" "$job" "$ELASTIC_ROOTS_FILE" "$RUN/pool-jobs.txt"
+    poll_pool_quota python3 -B "$launch/pool_quota.py" "$launch" "$job" "$ELASTIC_ROOTS_FILE" "$RUN/pool-jobs.txt" "$POOL_JOB_NAME"
 }
 
 stop_trainer_step() {

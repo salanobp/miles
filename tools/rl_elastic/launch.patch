@@ -207,7 +207,7 @@
 -        scancel --state=PENDING "${pool_jobs[@]}" 2>/dev/null || true
 +    if [[ $role == secondary && -n ${logdir:-} ]]; then
 +        touch "$logdir/lease-ended"
-@@ -18,2 +34,23 @@
+@@ -18,2 +34,24 @@
 -    if [[ -n $fit_pid ]]; then kill "$fit_pid" 2>/dev/null || true; fi
 -    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
 +    if [[ $role == primary ]]; then
@@ -215,10 +215,11 @@
 +            hard_stop_report || true
 +        fi
 +        touch "$RUN/pool-stop"
-+        if [[ -n ${ELASTIC_ROOTS_FILE:-} && -s $ELASTIC_ROOTS_FILE ]]; then
++        if [[ ${ELASTIC_ROOTS_FILE:-} == "$RUN/state/roots-$job-session-"*/roots.txt && -s $ELASTIC_ROOTS_FILE ]]; then
 +            touch "${ELASTIC_ROOTS_FILE%/*}/retired"
++            stop_quota_poll
++            cancel_retired_quota_pools
 +        fi
-+        if declare -F stop_quota_poll >/dev/null; then stop_quota_poll; fi
 +        if [[ -s $RUN/pool-jobs.txt ]]; then
 +            mapfile -t job_ids < "$RUN/pool-jobs.txt"
 +            scancel --state=PENDING "${job_ids[@]}" 2>/dev/null || true
@@ -233,19 +234,19 @@
 +        if [[ -n ${pool_gate_pid:-} ]]; then kill "$pool_gate_pid" 2>/dev/null || true; fi
 +    fi
 +    for one in "${pids[@]}" "${students_pids[@]}"; do kill "$one" 2>/dev/null || true; done
-@@ -27 +63,0 @@
+@@ -27 +64,0 @@
 -job=$SLURM_JOB_ID
-@@ -30,0 +67,5 @@
+@@ -30,0 +68,5 @@
 +if [[ $role == primary ]]; then
 +    source "$launch/elastic-lease.sh"
 +    hard_save=$(date -d "$HARD_END_SAVE_AT" +%s)
 +    before_hard_stop
 +fi
-@@ -43 +84,2 @@
+@@ -43 +85,2 @@
 -export NCCL_DMABUF_ENABLE=0 NCCL_NET_GDR_LEVEL=LOC NCCL_IB_DISABLE=1 RAY_DEDUP_LOGS=0
 +export NCCL_DMABUF_ENABLE=0 NCCL_NET_GDR_LEVEL=LOC RAY_DEDUP_LOGS=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=NET
 +if [[ $(ulimit -Hl) == unlimited ]]; then ulimit -Sl unlimited; else export NCCL_IB_DISABLE=1; fi
-@@ -49,3 +91,10 @@
+@@ -49,3 +92,10 @@
 -sha256sum --strict -c "$REPORT/start-inputs.sha256"
 -[[ ! -e $RUN/checkpoints/latest_checkpointed_iteration.txt ]]
 -bash "$launch/run-gate.sh" | tee "$logdir/kontamination.txt"
@@ -259,22 +260,22 @@
 +else
 +    trap 'touch "$logdir/lease-ending"' USR1
 +fi
-@@ -53 +102 @@
+@@ -53 +103 @@
 -    local role=$1 gpu=$2 port=$3 env=$4 import_path=$5
 +    local engine=$1 gpu=$2 port=$3 env=$4 import_path=$5
-@@ -55,2 +104,2 @@
+@@ -55,2 +105,2 @@
 -    mkdir -p "$MILES_KPI_DIR/request_metrics/$role" "$work/$role"
 -    CUDA_VISIBLE_DEVICES=$gpu TMPDIR=$short/$role PYTHONPATH=$import_path OMP_NUM_THREADS=4 OPD_ENGINE=$role \
 +    mkdir -p "$MILES_KPI_DIR/request_metrics/$engine" "$work/$engine"
 +    CUDA_VISIBLE_DEVICES=$gpu TMPDIR=$short/$engine PYTHONPATH=$import_path OMP_NUM_THREADS=4 OPD_ENGINE=$engine \
-@@ -59,3 +108,3 @@
+@@ -59,3 +109,3 @@
 -        --export-metrics-to-file-dir "$MILES_KPI_DIR/request_metrics/$role" "$@" >"$logdir/$role.log" 2>&1 &
 -    pids+=("$!")
 -    printf '%s %s %s %s\n' "$role" "$gpu" "$port" "$!" >> "$logdir/servers.txt"
 +        --export-metrics-to-file-dir "$MILES_KPI_DIR/request_metrics/$engine" "$@" >"$engine_logs/$engine.log" 2>&1 &
 +    students_pids+=("$!")
 +    printf '%s %s %s %s\n' "$engine" "$gpu" "$port" "$!" >> "$engine_logs/servers.txt"
-@@ -63,11 +112,40 @@
+@@ -63,11 +113,40 @@
 -for ((i = 0; i < STUDENTS; i++)); do
 -    serve "schueler$i" "${gpus[TRAINERS+i]}" "$((base_port + 1 + i))" "$STUDENT_ENV" "$FLASHINFER_OVERLAY:$STUDENT_SOURCE" \
 -        --model-path "$STUDENT_MODEL" --served-model-name Qwen/Qwen3.5-4B --tp-size 1 --dtype bfloat16 \
@@ -326,7 +327,7 @@
 +    students_pids=()
 +    start_students
 +}
-@@ -79,5 +157,16 @@
+@@ -79,5 +158,16 @@
 -server_deadline=$((SECONDS + 1500))
 -while read -r role gpu port pid; do
 -    until curl --noproxy '*' -fsS --max-time 4 "http://127.0.0.1:$port/health" >/dev/null 2>&1; do
@@ -348,7 +349,7 @@
 +    while :; do
 +        for one in "${students_pids[@]}"; do kill -0 "$one" 2>/dev/null || exit 1; done
 +        sleep 5
-@@ -85,41 +174,2 @@
+@@ -85,41 +175,2 @@
 -    curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:$port/server_info" > "$logdir/$role-server_info.json"
 -done < "$logdir/servers.txt"
 -"$MILES_ENV/bin/python" -B "$launch/serving.py" "$logdir" "$RUN" "$host" "$job"
@@ -454,13 +455,13 @@
 +        --constraint=lustre --exclude="${excluded:+$excluded,}cpusrv13,cpusrv133" -N1 -n1 --gres=none
 +        -c "$cpus" --mem="$memory" --dependency="$dependency" --time="$walltime" --signal=B:TERM@180
 +        --job-name="$POOL_JOB_NAME" --output="$RUN/logs/pool-%j.log" "$launch/pool.sbatch" "$launch" 4500)
++    if [[ -n ${replacement:-} ]]; then pool_args=(--hold --comment="$replacement" "${pool_args[@]}"); fi
 +}
 +
 +submit_pool() {
 +    local id jobfile
 +    [[ ! -e ${ELASTIC_ROOTS_FILE%/*}/retired ]] || return 1
 +    pool_submit_args "$@"
-+    if (( replacement )); then pool_args=(--comment=elastic-pool-replacement "${pool_args[@]}"); fi
 +    # Keep the old recording inode if a rebind races with this submission.
 +    exec {jobfile}>> "$RUN/pool-jobs.txt"
 +    if [[ -e $RUN/pool-stop || -e ${ELASTIC_ROOTS_FILE%/*}/retired ]] || ! id=$(sbatch "${pool_args[@]}"); then
@@ -488,9 +489,9 @@
 +# The Sandbox fails on nodes with more than 128 CPUs.
 +large=$( { sinfo -p cpu_p -h -N -o "%N %c"; sinfo -p gpu_p -h -N -o "%N %c"; } | awk '$2 > 128 {print $1}' | sort -u | paste -sd,)
 +excluded=${excluded:+$excluded${large:+,}}$large
-+replacement=0
++replacement=
 +if (( $# > 2 )); then
-+    replacement=1
++    replacement=${7:?Replacement scheduler label required}
 +    submit_pool "$3" "$4" "$5" "after:$gpu_job" "$6"
 +    exit
 +fi
