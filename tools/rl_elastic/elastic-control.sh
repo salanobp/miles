@@ -30,7 +30,15 @@ rebind_pools() {
     export ELASTIC_ROOTS_FILE=$stage/roots.txt
     rm -f "$RUN/pool-stop"
     before_hard_stop
-    bash "$launch/submit-pools.sh" "$job"
+    bash "$launch/submit-pools.sh" "$job" "$ELASTIC_ROOTS_FILE"
+}
+
+rebalance_pools() {
+    if (( SECONDS >= pool_poll_at )); then
+        pool_poll_at=$((SECONDS + 30))
+        python3 -B "$launch/pool-quota.py" "$launch" "$job" "$ELASTIC_ROOTS_FILE" "$RUN/pool-jobs.txt" ||
+            echo 'Pool quota check failed; keeping existing pools' >&2
+    fi
 }
 
 stop_trainer_step() {
@@ -67,7 +75,8 @@ base_through=${3:-}
 session=0
 first_a_rollout_seen=0
 refresh_roots=0
-allow_older=0
+allow_older=0 pool_poll_at=0
+export ELASTIC_ROOTS_FILE=$RUN/state/roots-$job-session-1/roots.txt
 if [[ $resume_mode == resume ]]; then
     refresh_roots=1
     if [[ $requested_step == latest-safe ]]; then allow_older=1; else max_step=$requested_step; fi
@@ -103,7 +112,15 @@ while :; do
     fi
     if (( START_STEP == FULL_UPDATES )); then break; fi
     if (( refresh_roots )); then rebind_pools; refresh_roots=0; fi
-    python3 -B "$launch/pool-ready.py" "$RUN" "$POOL_READY_SLOTS"
+    python3 -B "$launch/pool-ready.py" "$RUN" "$POOL_READY_SLOTS" &
+    pool_gate_pid=$!
+    while kill -0 "$pool_gate_pid" 2>/dev/null; do
+        before_hard_stop
+        rebalance_pools
+        sleep 5
+    done
+    wait "$pool_gate_pid"
+    pool_gate_pid=
     endpoint_args=("$RUN" "$LAYOUT" "$job" "$host")
     if [[ -n $active_b ]]; then
         if row=$(b_queue) &&
@@ -133,6 +150,7 @@ while :; do
     while kill -0 "$fit_pid" 2>/dev/null; do
         now=$(date +%s)
         before_hard_stop
+        rebalance_pools
         if [[ -n $retiring_b ]] && grep -q 'External weight publication complete' "$session_log/miles.log" 2>/dev/null; then
             scancel "$retiring_b" 2>/dev/null || true
             retiring_b=

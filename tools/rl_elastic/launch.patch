@@ -207,7 +207,7 @@
 -        scancel --state=PENDING "${pool_jobs[@]}" 2>/dev/null || true
 +    if [[ $role == secondary && -n ${logdir:-} ]]; then
 +        touch "$logdir/lease-ended"
-@@ -18,2 +34,18 @@
+@@ -18,2 +34,19 @@
 -    if [[ -n $fit_pid ]]; then kill "$fit_pid" 2>/dev/null || true; fi
 -    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
 +    if [[ $role == primary ]]; then
@@ -226,21 +226,22 @@
 +        fi
 +        if [[ -n $fit_pid ]]; then kill "$fit_pid" 2>/dev/null || true; fi
 +        if [[ -n ${warm_pid:-} ]]; then kill "$warm_pid" 2>/dev/null || true; fi
++        if [[ -n ${pool_gate_pid:-} ]]; then kill "$pool_gate_pid" 2>/dev/null || true; fi
 +    fi
 +    for one in "${pids[@]}" "${students_pids[@]}"; do kill "$one" 2>/dev/null || true; done
-@@ -27 +58,0 @@
+@@ -27 +59,0 @@
 -job=$SLURM_JOB_ID
-@@ -30,0 +62,5 @@
+@@ -30,0 +63,5 @@
 +if [[ $role == primary ]]; then
 +    source "$launch/elastic-lease.sh"
 +    hard_save=$(date -d "$HARD_END_SAVE_AT" +%s)
 +    before_hard_stop
 +fi
-@@ -43 +79,2 @@
+@@ -43 +80,2 @@
 -export NCCL_DMABUF_ENABLE=0 NCCL_NET_GDR_LEVEL=LOC NCCL_IB_DISABLE=1 RAY_DEDUP_LOGS=0
 +export NCCL_DMABUF_ENABLE=0 NCCL_NET_GDR_LEVEL=LOC RAY_DEDUP_LOGS=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=NET
 +if [[ $(ulimit -Hl) == unlimited ]]; then ulimit -Sl unlimited; else export NCCL_IB_DISABLE=1; fi
-@@ -49,3 +86,10 @@
+@@ -49,3 +87,10 @@
 -sha256sum --strict -c "$REPORT/start-inputs.sha256"
 -[[ ! -e $RUN/checkpoints/latest_checkpointed_iteration.txt ]]
 -bash "$launch/run-gate.sh" | tee "$logdir/kontamination.txt"
@@ -254,22 +255,22 @@
 +else
 +    trap 'touch "$logdir/lease-ending"' USR1
 +fi
-@@ -53 +97 @@
+@@ -53 +98 @@
 -    local role=$1 gpu=$2 port=$3 env=$4 import_path=$5
 +    local engine=$1 gpu=$2 port=$3 env=$4 import_path=$5
-@@ -55,2 +99,2 @@
+@@ -55,2 +100,2 @@
 -    mkdir -p "$MILES_KPI_DIR/request_metrics/$role" "$work/$role"
 -    CUDA_VISIBLE_DEVICES=$gpu TMPDIR=$short/$role PYTHONPATH=$import_path OMP_NUM_THREADS=4 OPD_ENGINE=$role \
 +    mkdir -p "$MILES_KPI_DIR/request_metrics/$engine" "$work/$engine"
 +    CUDA_VISIBLE_DEVICES=$gpu TMPDIR=$short/$engine PYTHONPATH=$import_path OMP_NUM_THREADS=4 OPD_ENGINE=$engine \
-@@ -59,3 +103,3 @@
+@@ -59,3 +104,3 @@
 -        --export-metrics-to-file-dir "$MILES_KPI_DIR/request_metrics/$role" "$@" >"$logdir/$role.log" 2>&1 &
 -    pids+=("$!")
 -    printf '%s %s %s %s\n' "$role" "$gpu" "$port" "$!" >> "$logdir/servers.txt"
 +        --export-metrics-to-file-dir "$MILES_KPI_DIR/request_metrics/$engine" "$@" >"$engine_logs/$engine.log" 2>&1 &
 +    students_pids+=("$!")
 +    printf '%s %s %s %s\n' "$engine" "$gpu" "$port" "$!" >> "$engine_logs/servers.txt"
-@@ -63,11 +107,40 @@
+@@ -63,11 +108,40 @@
 -for ((i = 0; i < STUDENTS; i++)); do
 -    serve "schueler$i" "${gpus[TRAINERS+i]}" "$((base_port + 1 + i))" "$STUDENT_ENV" "$FLASHINFER_OVERLAY:$STUDENT_SOURCE" \
 -        --model-path "$STUDENT_MODEL" --served-model-name Qwen/Qwen3.5-4B --tp-size 1 --dtype bfloat16 \
@@ -321,7 +322,7 @@
 +    students_pids=()
 +    start_students
 +}
-@@ -79,5 +152,16 @@
+@@ -79,5 +153,16 @@
 -server_deadline=$((SECONDS + 1500))
 -while read -r role gpu port pid; do
 -    until curl --noproxy '*' -fsS --max-time 4 "http://127.0.0.1:$port/health" >/dev/null 2>&1; do
@@ -343,7 +344,7 @@
 +    while :; do
 +        for one in "${students_pids[@]}"; do kill -0 "$one" 2>/dev/null || exit 1; done
 +        sleep 5
-@@ -85,41 +169,2 @@
+@@ -85,41 +170,2 @@
 -    curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:$port/server_info" > "$logdir/$role-server_info.json"
 -done < "$logdir/servers.txt"
 -"$MILES_ENV/bin/python" -B "$launch/serving.py" "$logdir" "$RUN" "$host" "$job"
@@ -402,9 +403,10 @@
 +wc -l "$launch/start-inputs.sha256"
 --- a/pool.sbatch
 +++ b/pool.sbatch
-@@ -7 +7 @@
+@@ -7 +7,2 @@
 -mapfile -t roots < "$RUN/roots.txt"
-+mapfile -t roots < "${ELASTIC_ROOTS_FILE:-$RUN/roots.txt}"
++[[ ${ELASTIC_ROOTS_FILE:?Missing pool session roots} == "$RUN/state/roots-"*/roots.txt ]]
++mapfile -t roots < "$ELASTIC_ROOTS_FILE"
 --- a/run.env
 +++ b/run.env
 @@ -24,2 +24 @@
@@ -439,12 +441,67 @@
 +POOL_JOB_NAME=rl-opd54-curr-pool
 --- a/submit-pools.sh
 +++ b/submit-pools.sh
-@@ -26 +26 @@
+@@ -2,0 +3,23 @@
++pool_submit_args() {
++    local qos=$1 cpus=$2 memory=$3 dependency=$4 walltime=$5 part=cpu_p
++    [[ $qos != gpu_* ]] || part=gpu_p
++    pool_args=(--parsable --export="ALL,ELASTIC_ROOTS_FILE=$ELASTIC_ROOTS_FILE" -A haicu -p "$part" --qos="$qos"
++        --constraint=lustre --exclude="${excluded:+$excluded,}cpusrv13,cpusrv133" -N1 -n1 --gres=none
++        -c "$cpus" --mem="$memory" --dependency="$dependency" --time="$walltime" --signal=B:TERM@180
++        --job-name="$POOL_JOB_NAME" --output="$RUN/logs/pool-%j.log" "$launch/pool.sbatch" "$launch" 4500)
++}
++
++submit_pool() {
++    local id
++    pool_submit_args "$@"
++    if (( replacement )); then pool_args=(--comment=elastic-pool-replacement "${pool_args[@]}"); fi
++    id=$(sbatch "${pool_args[@]}") || return
++    id=${id%%;*}
++    if ! printf '%s\n' "$id" >> "$RUN/pool-jobs.txt"; then
++        scancel "$id"
++        return 1
++    fi
++    printf '%s\n' "$id"
++}
++
++[[ ${BASH_SOURCE[0]} == "$0" ]] || return 0
+@@ -7 +30,3 @@
+-test -s "$RUN/roots.txt"
++export ELASTIC_ROOTS_FILE=${2:?Pool session roots required}
++[[ $ELASTIC_ROOTS_FILE == "$RUN/state/roots-$gpu_job-session-"*/roots.txt ]]
++test -s "$ELASTIC_ROOTS_FILE"
+@@ -8,0 +34,10 @@
++excluded=$(sinfo -p gpu_p -h -N -o "%N" | awk '/^supergpu(16|18)$|^gpusrv(69|70)$/ {print}' | sort -u | paste -sd,)
++# The Sandbox fails on nodes with more than 128 CPUs.
++large=$( { sinfo -p cpu_p -h -N -o "%N %c"; sinfo -p gpu_p -h -N -o "%N %c"; } | awk '$2 > 128 {print $1}' | sort -u | paste -sd,)
++excluded=${excluded:+$excluded${large:+,}}$large
++replacement=0
++if (( $# > 2 )); then
++    replacement=1
++    submit_pool "$3" "$4" "$5" "after:$gpu_job" "$6"
++    exit
++fi
+@@ -22,14 +57,6 @@
+-    excluded=$(sinfo -p gpu_p -h -N -o "%N" | awk '/^supergpu(16|18)$|^gpusrv(69|70)$/ {print}' | sort -u | paste -sd,)
+-    # 28.12. 22:46: auf 512-CPU-Knoten (cpusrv13x) endeten 13 / 13 Versuche mit sandbox_task_limit; Knoten > 128 CPUs meiden
+-    excluded+=,$( { sinfo -p cpu_p -h -N -o "%N %c"; sinfo -p gpu_p -h -N -o "%N %c"; } | awk '$2 > 128 {print $1}' | sort -u | paste -sd,)
+-    # QoS-Grenzen (Orchestrator 28.12. 22:01: kein gpu_normal; RL-CPUs haben Vorrang): je 512 CPUs in gpu_preemptible,
 -    # cpu_preemptible; cpu_normal 304 (208 fuer g2-luna-cpu frei). -c 104 = 48, -c 96 = 44, -c 88 = 40 (96-CPU-Knoten), -c 40 = 16 Plaetze; 13 Pools = 532 Plaetze (Rest bis >= 544 per Zusatzpool, Betreuer)
-+    # cpu_preemptible; cpu_normal 304 (208 fuer g2-luna-cpu frei). -c 104 = 48, -c 96 = 44, -c 88 = 40 (96-CPU-Knoten), -c 40 = 16 Plaetze; 14 Pools = 548 Plaetze inklusive eines CPU-preemptible-Zusatzpools
-@@ -29 +29 @@
+-    for placement in gpu_p/gpu_preemptible/104 gpu_p/gpu_preemptible/104 gpu_p/gpu_preemptible/104 gpu_p/gpu_preemptible/104 \
+-        gpu_p/gpu_preemptible/96 cpu_p/cpu_normal/88 cpu_p/cpu_normal/88 cpu_p/cpu_normal/88 cpu_p/cpu_normal/40 \
 -        cpu_p/cpu_preemptible/88 cpu_p/cpu_preemptible/88 cpu_p/cpu_preemptible/88 cpu_p/cpu_preemptible/88; do
-+        cpu_p/cpu_preemptible/88 cpu_p/cpu_preemptible/88 cpu_p/cpu_preemptible/88 cpu_p/cpu_preemptible/88 cpu_p/cpu_preemptible/40; do
+-        IFS=/ read -r part qos cpus <<< "$placement"
+-        id=$(sbatch --parsable -A haicu -p "$part" --qos="$qos" --constraint=lustre \
+-            --exclude="${excluded:+$excluded,}cpusrv13,cpusrv133" -N1 -n1 -c "$cpus" --mem=400G \
+-            --dependency="$dependency" --time="$walltime" --signal=B:TERM@180 --job-name=rl-opd54-curr-pool \
+-            --output="$RUN/logs/pool-%j.log" "$launch/pool.sbatch" "$launch" 4500)
+-        printf '%s\n' "${id%%;*}" >> "$RUN/pool-jobs.txt"
++    # Original three waves. Each offers 548 slots before quota and node placement.
++    for placement in gpu_preemptible/104 gpu_preemptible/104 gpu_preemptible/104 gpu_preemptible/104 \
++        gpu_preemptible/96 cpu_normal/88 cpu_normal/88 cpu_normal/88 cpu_normal/40 \
++        cpu_preemptible/88 cpu_preemptible/88 cpu_preemptible/88 cpu_preemptible/88 cpu_preemptible/40; do
++        IFS=/ read -r qos cpus <<< "$placement"
++        submit_pool "$qos" "$cpus" 400G "$dependency" "$walltime" >/dev/null
 --- a/submit.sh
 +++ b/submit.sh
 @@ -5,0 +6,8 @@
@@ -473,9 +530,13 @@
 @@ -16 +32 @@
 -    --output="$RUN/logs/gpu-%j.log" "$launch/gpu.sbatch" "$launch")
 +    --output="$RUN/logs/gpu-%j.log" "$launch/gpu.sbatch" "$launch" primary "$hard_stop" "$mode" "$resume_step" "$base_through")
-@@ -19 +35 @@
+@@ -19 +35,5 @@
 -if ! bash "$launch/submit-pools.sh" "$job" || ! scontrol release "$job"; then
-+if { [[ $mode == fresh ]] && ! bash "$launch/submit-pools.sh" "$job"; } || ! scontrol release "$job"; then
++roots_dir=$RUN/state/roots-$job-session-1
++if { [[ $mode == fresh ]] && ! {
++    mkdir -p "$roots_dir" && cp "$RUN/roots.txt" "$roots_dir/roots.txt" &&
++        bash "$launch/submit-pools.sh" "$job" "$roots_dir/roots.txt"
++}; } || ! scontrol release "$job"; then
 --- a/verify-cursor.py
 +++ b/verify-cursor.py
 @@ -1 +1 @@

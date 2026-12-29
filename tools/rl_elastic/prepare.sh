@@ -11,7 +11,7 @@ target=$4
 mkdir -p "$target/launch" "$target/source"
 while read -r _ filename; do cp -p "$base_launch/$filename" "$target/launch/$filename"; done < "$tools_dir/launch-base.sha256"
 patch --batch --forward -p1 -d "$target/launch" < "$tools_dir/launch.patch"
-cp -p "$tools_dir"/{elastic-control.sh,elastic-lease.sh,publish-layout.py,trainer-step.sh} "$target/launch/"
+cp -p "$tools_dir"/{elastic-control.sh,elastic-lease.sh,pool-quota.py,publish-layout.py,trainer-step.sh} "$target/launch/"
 git -C "$main_checkout" archive "$commit" | tar -xf - -C "$target/source"
 printf '%s\n%s\n' "$commit" "$target/source" > "$target/launch/miles-source"
 printf 'commit=%s\ncheckout=%s\nlaunch_base=%s\n' "$commit" "$main_checkout" "$base_launch" > "$target/PROVENANCE"
