@@ -172,10 +172,11 @@
 +
 --- a/gpu.sbatch
 +++ b/gpu.sbatch
-@@ -3,0 +4,22 @@
+@@ -3,0 +4,23 @@
 +role=${2:?primary or secondary}
 +hard_stop=${3:?absolute stop time}
 +resume_mode=${4:-fresh}
++resume_step=${5:-}
 +allow_b=1
 +if [[ $resume_mode == resume-base ]]; then
 +    allow_b=0
@@ -195,11 +196,11 @@
 +    scancel "$job"
 +) &
 +pids=("$!") students_pids=() fit_pid=
-@@ -8,3 +29,0 @@
+@@ -8,3 +30,0 @@
 -[[ -n ${SLURM_JOB_ID:-} && ${SLURMD_NODENAME:-} == supergpu16 && $SLURMD_NODENAME == "$(hostname -s)" ]]
 -pids=()
 -fit_pid=
-@@ -12,5 +31,2 @@
+@@ -12,5 +32,2 @@
 -    touch "$RUN/pool-stop"
 -    if [[ -s $RUN/pool-jobs.txt ]]; then
 -        local pool_jobs
@@ -207,7 +208,7 @@
 -        scancel --state=PENDING "${pool_jobs[@]}" 2>/dev/null || true
 +    if [[ $role == secondary && -n ${logdir:-} ]]; then
 +        touch "$logdir/lease-ended"
-@@ -18,2 +34,24 @@
+@@ -18,2 +35,24 @@
 -    if [[ -n $fit_pid ]]; then kill "$fit_pid" 2>/dev/null || true; fi
 -    for pid in "${pids[@]}"; do kill "$pid" 2>/dev/null || true; done
 +    if [[ $role == primary ]]; then
@@ -234,19 +235,24 @@
 +        if [[ -n ${pool_gate_pid:-} ]]; then kill "$pool_gate_pid" 2>/dev/null || true; fi
 +    fi
 +    for one in "${pids[@]}" "${students_pids[@]}"; do kill "$one" 2>/dev/null || true; done
-@@ -27 +64,0 @@
+@@ -27 +65,0 @@
 -job=$SLURM_JOB_ID
-@@ -30,0 +68,5 @@
+@@ -30,0 +69,10 @@
 +if [[ $role == primary ]]; then
 +    source "$launch/elastic-lease.sh"
++    boot=$(batch_prefix)
++    if [[ -n $boot && -s $RUN/checkpoints/latest_checkpointed_iteration.txt ]]; then
++        resume_step=$(cat "$RUN/checkpoints/latest_checkpointed_iteration.txt")
++        resume_mode=resume
++    fi
 +    hard_save=$(date -d "$HARD_END_SAVE_AT" +%s)
 +    before_hard_stop
 +fi
-@@ -43 +85,2 @@
+@@ -43 +91,2 @@
 -export NCCL_DMABUF_ENABLE=0 NCCL_NET_GDR_LEVEL=LOC NCCL_IB_DISABLE=1 RAY_DEDUP_LOGS=0
 +export NCCL_DMABUF_ENABLE=0 NCCL_NET_GDR_LEVEL=LOC RAY_DEDUP_LOGS=0 NCCL_DEBUG=INFO NCCL_DEBUG_SUBSYS=NET
 +if [[ $(ulimit -Hl) == unlimited ]]; then ulimit -Sl unlimited; else export NCCL_IB_DISABLE=1; fi
-@@ -49,3 +92,10 @@
+@@ -49,3 +98,10 @@
 -sha256sum --strict -c "$REPORT/start-inputs.sha256"
 -[[ ! -e $RUN/checkpoints/latest_checkpointed_iteration.txt ]]
 -bash "$launch/run-gate.sh" | tee "$logdir/kontamination.txt"
@@ -260,22 +266,22 @@
 +else
 +    trap 'touch "$logdir/lease-ending"' USR1
 +fi
-@@ -53 +103 @@
+@@ -53 +109 @@
 -    local role=$1 gpu=$2 port=$3 env=$4 import_path=$5
 +    local engine=$1 gpu=$2 port=$3 env=$4 import_path=$5
-@@ -55,2 +105,2 @@
+@@ -55,2 +111,2 @@
 -    mkdir -p "$MILES_KPI_DIR/request_metrics/$role" "$work/$role"
 -    CUDA_VISIBLE_DEVICES=$gpu TMPDIR=$short/$role PYTHONPATH=$import_path OMP_NUM_THREADS=4 OPD_ENGINE=$role \
 +    mkdir -p "$MILES_KPI_DIR/request_metrics/$engine" "$work/$engine"
 +    CUDA_VISIBLE_DEVICES=$gpu TMPDIR=$short/$engine PYTHONPATH=$import_path OMP_NUM_THREADS=4 OPD_ENGINE=$engine \
-@@ -59,3 +109,3 @@
+@@ -59,3 +115,3 @@
 -        --export-metrics-to-file-dir "$MILES_KPI_DIR/request_metrics/$role" "$@" >"$logdir/$role.log" 2>&1 &
 -    pids+=("$!")
 -    printf '%s %s %s %s\n' "$role" "$gpu" "$port" "$!" >> "$logdir/servers.txt"
 +        --export-metrics-to-file-dir "$MILES_KPI_DIR/request_metrics/$engine" "$@" >"$engine_logs/$engine.log" 2>&1 &
 +    students_pids+=("$!")
 +    printf '%s %s %s %s\n' "$engine" "$gpu" "$port" "$!" >> "$engine_logs/servers.txt"
-@@ -63,11 +113,40 @@
+@@ -63,11 +119,40 @@
 -for ((i = 0; i < STUDENTS; i++)); do
 -    serve "schueler$i" "${gpus[TRAINERS+i]}" "$((base_port + 1 + i))" "$STUDENT_ENV" "$FLASHINFER_OVERLAY:$STUDENT_SOURCE" \
 -        --model-path "$STUDENT_MODEL" --served-model-name Qwen/Qwen3.5-4B --tp-size 1 --dtype bfloat16 \
@@ -292,7 +298,7 @@
 +    local first=0 count=4 gpu_offset=$TRAINERS
 +    if [[ $role == secondary ]]; then first=4 count=8 gpu_offset=0; fi
 +    engine_attempt=$((engine_attempt + 1))
-+    engine_logs=$logdir/engines-$engine_attempt
++    engine_logs=$logdir/engines-${boot:-}$engine_attempt
 +    mkdir -p "$engine_logs"
 +    printf '%s Engines start %s
 +' "$(date -Is)" "$role"
@@ -327,7 +333,7 @@
 +    students_pids=()
 +    start_students
 +}
-@@ -79,5 +158,16 @@
+@@ -79,5 +164,16 @@
 -server_deadline=$((SECONDS + 1500))
 -while read -r role gpu port pid; do
 -    until curl --noproxy '*' -fsS --max-time 4 "http://127.0.0.1:$port/health" >/dev/null 2>&1; do
@@ -349,7 +355,7 @@
 +    while :; do
 +        for one in "${students_pids[@]}"; do kill -0 "$one" 2>/dev/null || exit 1; done
 +        sleep 5
-@@ -85,41 +175,2 @@
+@@ -85,41 +181,2 @@
 -    curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:$port/server_info" > "$logdir/$role-server_info.json"
 -done < "$logdir/servers.txt"
 -"$MILES_ENV/bin/python" -B "$launch/serving.py" "$logdir" "$RUN" "$host" "$job"
@@ -392,7 +398,7 @@
 -"$MILES_ENV/bin/python" -B "$launch/verify-cursor.py" "$RUN" "$NUM_UPDATES" "$CONSUMED_TASKS" \
 -    "$ROLLOUTS_PER_TASK" > "$logdir/final-checkpoint.json"
 +fi
-+source "$launch/elastic-control.sh" "$resume_mode" "${5:-}" "${6:-}"
++source "$launch/elastic-control.sh" "$resume_mode" "$resume_step" "${6:-}"
 --- a/make-start-inputs.sh
 +++ b/make-start-inputs.sh
 @@ -2 +2 @@

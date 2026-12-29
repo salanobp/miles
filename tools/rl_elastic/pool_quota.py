@@ -93,6 +93,19 @@ def write_groups(ledger, groups):
     temporary.replace(ledger)
 
 
+def retired_held_jobs(state, rows):
+    jobs = []
+    for job, pool in rows.items():
+        tag = pool.comment.split(':')
+        if (
+            pool.state == 'PENDING' and pool.reason == 'JobHeldUser' and len(tag) == 4
+            and tag[0] == 'elastic-pool' and '/' not in tag[1] and tag[1].startswith('roots-')
+            and (state / tag[1] / 'retired').exists()
+        ):
+            jobs.append(job)
+    return jobs
+
+
 def recover_parts(groups, rows, prefix):
     """Find held replacements even when sbatch returned no ID before a timeout."""
     tags = {}
@@ -123,6 +136,9 @@ def main(launch, primary, roots, jobfile, pool_name):
         text=True, timeout=15,
     )
     rows = queue_rows(output)
+    late = retired_held_jobs(ledger.parent.parent, rows)
+    if late:
+        subprocess.run(['scancel', '--ctld', '--state=PENDING', *late])
     slots = pool_slots(jobfile.parent / 'native/pools')
     if ledger.with_name('retired').exists():
         return

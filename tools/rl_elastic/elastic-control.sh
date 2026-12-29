@@ -11,9 +11,8 @@ rebind_pools() {
     local stage=$RUN/state/roots-$job-${session_log##*/}
     local -a jobs
     touch "$RUN/pool-stop"
-    if [[ -s $ELASTIC_ROOTS_FILE ]]; then touch "${ELASTIC_ROOTS_FILE%/*}/retired"; fi
+    retire_pool_roots "$RUN/state" "$job"
     stop_quota_poll
-    cancel_retired_quota_pools
     if [[ -s $RUN/pool-jobs.txt ]]; then
         mapfile -t jobs < "$RUN/pool-jobs.txt"
         scancel --state=PENDING "${jobs[@]}" 2>/dev/null || true
@@ -76,7 +75,9 @@ session=0
 first_a_rollout_seen=0
 refresh_roots=0
 allow_older=0 pool_poll_at=0
-export ELASTIC_ROOTS_FILE=$RUN/state/roots-$job-session-1/roots.txt
+boot=$(batch_prefix)
+export ELASTIC_ROOTS_FILE=$RUN/state/roots-$job-session-${boot}1/roots.txt
+if [[ -n $boot ]]; then refresh_roots=1; fi
 if [[ $resume_mode == resume ]]; then
     refresh_roots=1
     if [[ $requested_step == latest-safe ]]; then allow_older=1; else max_step=$requested_step; fi
@@ -84,7 +85,7 @@ fi
 while :; do
     before_hard_stop
     session=$((session + 1))
-    session_log=$logdir/session-$session
+    session_log=$logdir/session-$boot$session
     mkdir -p "$session_log"
     printf '%s Layout start B=%s\n' "$(date -Is)" "${active_b:-none}" | tee "$session_log/start.log"
     if [[ -n ${warm_pid:-} ]]; then kill "$warm_pid" 2>/dev/null || true; fi
