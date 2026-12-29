@@ -242,7 +242,7 @@
 +    source "$launch/elastic-lease.sh"
 +    boot=$(batch_prefix)
 +    if [[ -n $boot && -s $RUN/checkpoints/latest_checkpointed_iteration.txt ]]; then
-+        resume_step=$(cat "$RUN/checkpoints/latest_checkpointed_iteration.txt")
++        resume_step=latest-safe
 +        resume_mode=resume
 +    fi
 +    hard_save=$(date -d "$HARD_END_SAVE_AT" +%s)
